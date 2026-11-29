@@ -109,6 +109,7 @@ def wrap_agent_for_testing(
                 recipient_list=[],
                 message_history=[process_entry],
                 session_state=session_state,
+                is_error_message=error_message,
             )
 
             results.append(msg)
