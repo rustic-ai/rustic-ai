@@ -132,6 +132,24 @@ class TestAgentSpec:
                 properties={"prop1": "value1", "prop2": 2},
             )
 
+    def test_agent_without_properties_accepts_launcher_reserved_keys(self, client_properties):
+        spec = AgentSpec(
+            name="Agent1",
+            description="First agent",
+            class_name=get_qualified_class_name(SimpleAgent),
+            properties={"_forge_dependency_profiles": ["filesystem"]},
+        )
+        assert type(spec.properties) is BaseAgentProps
+
+    def test_agent_without_properties_rejects_reserved_keys_mixed_with_others(self, client_properties):
+        with pytest.raises(ValidationError, match="does not accept properties"):
+            AgentSpec(
+                name="Agent1",
+                description="First agent",
+                class_name=get_qualified_class_name(SimpleAgent),
+                properties={"_forge_dependency_profiles": ["filesystem"], "prop1": "value1"},
+            )
+
     def test_create_agent_spec_with_invalid_properties_type(self, client_properties):
         with pytest.raises(ValidationError):
             AgentSpec(
