@@ -1,10 +1,12 @@
 """
 LocalSERPAgent: web search without an API key, by driving a real browser on the user's own machine.
 
-A drop-in replacement for `SERPAgent` (same `SERPQuery` / `SERPResults` / `SearchError` messages) for guilds that run
-locally: searches come from the user's own IP, installed Chrome and a persistent browser profile, just like ordinary
-browsing. Use `SERPAgent` on shared or hosted infrastructure. To let a guild choose between the two at launch, use
-`WebSearchAgent` with a `search` dependency (`rustic_ai.serpapi.search`).
+Deprecated: use `WebSearchAgent` (`rustic_ai.serpapi.search`) with the `LocalBrowserSearchResolver` for its `search`
+dependency, which takes the same settings. It sends the same messages and lets a guild switch to SerpAPI without
+changing its routes.
+
+Searches come from the user's own IP, installed Chrome and a persistent browser profile, just like ordinary browsing.
+Use SerpAPI on shared or hosted infrastructure.
 
 Modes (the `headless` property):
 
@@ -12,8 +14,9 @@ Modes (the `headless` property):
 - `headless=False`: a real Chrome window kept minimized. Engines trust it more, and when one shows a CAPTCHA the window
   is brought forward so the user can solve it (`captcha_wait_s`). Falls back to headless when there is no display.
 
-When a search cannot be completed, the agent sends a `SearchError` whose `response` holds `engine`, `reason` (see
-`SearchFailureReason`) and a human-readable `error`; retrying on another engine is left to the guild.
+When a search cannot be completed, the agent sends a `SearchError` on the error transport (`send_error`). Its
+`response` holds `provider` ("local_browser"), `code` (the `SearchFailureReason`), `engine`, `reason` (the same value
+as `code`) and a human-readable `error`; retrying on another engine is left to the guild.
 
 Run `python -m rustic_ai.serpapi.local_setup` once to accept consent pages / solve a CAPTCHA / sign in on the profile.
 """
@@ -41,7 +44,7 @@ class LocalSERPAgent(Agent[LocalSERPConfig]):
             self.config,
             self.logger,
             create_browser=self._create_browser,
-            user_poll_s=lambda: type(self)._user_poll_s,
+            user_poll_s=lambda: self._user_poll_s,
         )
 
     @agent.processor(SERPQuery)
@@ -49,20 +52,16 @@ class LocalSERPAgent(Agent[LocalSERPConfig]):
         query = ctx.payload
         self.logger.debug(f"Received local search query: {query.query} for engine: {query.engine}")
         try:
-            results = self._search_results(query)
+            results: SERPResults = self._search.search(query)
         except LocalSearchFailure as failure:
+            error: SearchError = LocalBrowserSearch.error_message(query, failure)
             self.logger.warning(f"Local search on {query.engine} failed ({failure.reason.value}): {failure}")
-            ctx.send(self._error_message(query, failure))
+            ctx.send_error(error)
             return
         ctx.send(results, new_thread=True)
 
-    # The agent metaclass reads these annotations to list the messages `search` sends.
-    def _search_results(self, query: SERPQuery) -> SERPResults:
-        return self._search.search(query)
-
-    @staticmethod
-    def _error_message(query: SERPQuery, failure: LocalSearchFailure) -> SearchError:
-        return LocalBrowserSearch.error_message(query, failure)
+    def on_shutdown(self) -> None:
+        self._search.close()
 
     def _create_browser(self) -> LocalBrowser:
         return create_local_browser(self.config, self.logger, private_profile_id=self.id)

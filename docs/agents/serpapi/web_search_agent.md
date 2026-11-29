@@ -27,17 +27,28 @@ pip install "rusticai-serpapi[local]"   # adds the local browser provider
 
 The `search` dependency can also come from the guild's `dependency_map`, or from a deployment's dependency profiles, which lets a launcher offer the provider as a choice.
 
-The messages are the same as [`SERPAgent`](serp_agent.md) and [`LocalSERPAgent`](local_serp_agent.md):
+The messages are the same as [`SERPAgent`](serp_agent.md) and [`LocalSERPAgent`](local_serp_agent.md), which are deprecated in favour of this agent. All three name their handler `search` and send errors the same way, so a guild can switch by changing `class_name` and adding the `search` dependency.
 
 - **Input:** `SERPQuery(engine, query, id, num, start)`.
 - **Output:** `SERPResults`, each result a `MediaLink`.
-- **Errors:** `SearchError`, sent on the error transport. Its `response` comes from the provider: SerpAPI failures carry a `code` (`search_timeout`, `search_unavailable`, `search_provider_error`, `search_rejected`, `invalid_provider_response`), and local browser failures carry `engine` and `reason` (see [LocalSERPAgent errors](local_serp_agent.md#errors)).
+- **Errors:** `SearchError`, sent with `send_error`: it reaches the guild's error topic and any route for `SearchError`. Every provider sets the same fields in its `response`:
+
+| Field | Meaning |
+|---|---|
+| `status` | Always `"Error"`. |
+| `provider` | `serpapi` or `local_browser`. |
+| `code` | Why the search failed. SerpAPI: `search_timeout`, `search_unavailable`, `search_provider_error`, `search_rejected`, `invalid_provider_response`, `unsupported_engine`. Local browser: `captcha`, `consent`, `timeout`, `unsupported_engine`, `browser_error` (see [LocalSERPAgent errors](local_serp_agent.md#errors)). |
+| `error` | A human-readable message. SerpAPI errors never include the client's own message, which can contain the API key. |
+
+The local browser provider also sets `engine` and `reason` (the same value as `code`).
+
+If the `search` dependency itself cannot be created, the agent does not start: for example, `SerpApiSearchResolver` checks that its key is set.
 
 ## Providers
 
 | Resolver | Provider | Settings |
 |---|---|---|
-| `rustic_ai.serpapi.search.SerpApiSearchResolver` | SerpAPI | `api_key_env`: the environment variable holding the key, `SERP_API_KEY` by default. Resolution fails when it is not set. |
+| `rustic_ai.serpapi.search.SerpApiSearchResolver` | SerpAPI | `api_key_env`: the environment variable holding the key, `SERP_API_KEY` by default. The agent fails to start when it is not set. |
 | `rustic_ai.serpapi.search.LocalBrowserSearchResolver` | A real browser on the user's machine, with no API key | The [LocalSERPAgent configuration](local_serp_agent.md#configuration): `headless`, `captcha_wait_s`, `browser_channel`, `user_data_dir` and the rest. Requires the `local` extra. |
 
 The local browser provider has the same limits as `LocalSERPAgent`: it is for one user running Rustic AI on their own computer, and each agent gets its own browser, which is closed when the resolver shuts down. Use the SerpAPI provider on shared or hosted infrastructure.
@@ -54,7 +65,7 @@ from rustic_ai.serpapi.search import SearchProvider, SearchProviderError
 
 class MySearch(SearchProvider):
     def search(self, query: SERPQuery) -> SERPResults:
-        ...  # raise SearchProviderError({"status": "Error", "code": "...", "error": "..."}) on failure
+        ...  # on failure: raise SearchProviderError({"status": "Error", "provider": "my_search", "code": "...", "error": "..."})
 
 
 class MySearchResolver(DependencyResolver[SearchProvider]):

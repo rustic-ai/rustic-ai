@@ -14,8 +14,10 @@ Web search behind one dependency, so a guild can choose its search provider with
 }
 ```
 
-The messages are the same as `SERPAgent` and `LocalSERPAgent` send, so a guild can switch to `WebSearchAgent` by
-changing its `class_name` and adding the `search` dependency.
+The messages are the same as the deprecated `SERPAgent` and `LocalSERPAgent` send. All three name their handler
+`search` and send `SearchError` with `send_error`, so a guild can switch to `WebSearchAgent` by changing its
+`class_name` and adding the `search` dependency. Every provider's `SearchError.response` carries `status`, `provider`,
+`code` and `error`.
 """
 
 from abc import ABC, abstractmethod
@@ -37,6 +39,8 @@ from rustic_ai.serpapi.agent import (
     serpapi_error,
     serpapi_search,
 )
+
+_local_browser_logger = logging.getLogger(f"{__name__}.local_browser")
 
 
 class SearchProviderError(Exception):
@@ -75,12 +79,17 @@ class SerpApiSearchResolver(DependencyResolver[SearchProvider]):
     def __init__(self, api_key_env: str = "SERP_API_KEY"):
         super().__init__()
         self.api_key_env = api_key_env
+        # Checked when the agent starts, so a missing key stops the agent instead of failing every search.
+        self._api_key()
 
-    def resolve(self, org_id: str, guild_id: str, agent_id: str) -> SearchProvider:
+    def _api_key(self) -> str:
         api_key = os.getenv(self.api_key_env, "")
         if not api_key:
             raise ValueError(f"{self.api_key_env} environment variable not set")
-        return SerpApiSearchProvider(api_key)
+        return api_key
+
+    def resolve(self, org_id: str, guild_id: str, agent_id: str) -> SearchProvider:
+        return SerpApiSearchProvider(self._api_key())
 
 
 class LocalBrowserSearchProvider(SearchProvider):
@@ -122,7 +131,7 @@ class LocalBrowserSearchResolver(DependencyResolver[SearchProvider]):
             create_local_browser,
         )
 
-        logger = logging.getLogger(f"{__name__}.local_browser.{agent_id}")
+        logger = logging.LoggerAdapter(_local_browser_logger, {"agent_id": agent_id})
         config = self.config
         local_search = LocalBrowserSearch(
             config,
@@ -137,31 +146,24 @@ class LocalBrowserSearchResolver(DependencyResolver[SearchProvider]):
                 provider.close()
             except Exception:  # pragma: no cover - a browser that fails to close must not block shutdown
                 logging.getLogger(__name__).exception("Failed to close a local search browser")
+        self.cache.clear()
 
 
 class WebSearchAgent(Agent):
     """Answers `SERPQuery` with the guild's chosen `SearchProvider` (the `search` dependency)."""
 
-    @agent.processor(SERPQuery, depends_on=["search"])
-    def run_search(self, ctx: agent.ProcessContext[SERPQuery], search: SearchProvider) -> None:
+    @agent.processor(SERPQuery, depends_on=["search:provider"])
+    def search(self, ctx: agent.ProcessContext[SERPQuery], provider: SearchProvider) -> None:
         query = ctx.payload
         self.logger.debug(f"Received search query: {query.query} for engine: {query.engine}")
         try:
-            results = self._search_results(search, query)
-        except SearchProviderError as error:
-            self.logger.warning(f"Search on {query.engine} failed: {error.response}")
-            ctx.send_error(self._search_error(query, error))
+            results: SERPResults = provider.search(query)
+        except SearchProviderError as failure:
+            error: SearchError = SearchError(id=query.id, response=failure.response)
+            self.logger.warning(f"Search on {query.engine} failed: {failure.response.get('code')}")
+            ctx.send_error(error)
             return
         ctx.send(results, new_thread=True)
-
-    # The agent metaclass reads these annotations to list the messages `run_search` sends.
-    @staticmethod
-    def _search_results(search: SearchProvider, query: SERPQuery) -> SERPResults:
-        return search.search(query)
-
-    @staticmethod
-    def _search_error(query: SERPQuery, error: SearchProviderError) -> SearchError:
-        return SearchError(id=query.id, response=error.response)
 
 
 __all__ = [

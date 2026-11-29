@@ -26,22 +26,32 @@ from rustic_ai.testing.helpers import wrap_agent_for_testing
 
 
 class TestSERPAgent:
-    def test_search_errors_use_error_transport(self):
-        ctx = MagicMock()
-        ctx.payload = SERPQuery(engine="google", query="multi-agent AI", id="query-1")
-
-        SERPAgent._send_search_error(ctx, "search_timeout")
-
-        ctx.send.assert_not_called()
-        ctx.send_error.assert_called_once_with(
-            SearchError(
-                id="query-1",
-                response={
-                    "status": "Error",
-                    "code": "search_timeout",
-                    "error": "The search provider could not complete the request.",
-                },
+    def test_search_errors_use_error_transport(self, generator, monkeypatch):
+        monkeypatch.setenv("SERP_API_KEY", "test-key")
+        serp_agent, results = wrap_agent_for_testing(
+            AgentBuilder(SERPAgent).set_name("TestSerpAgent").set_id("test_agent").set_description("Serp").build_spec()
+        )
+        with patch("serpapi.Client.search", side_effect=TimeoutError("timed out")):
+            serp_agent._on_message(
+                Message(
+                    topics="default_topic",
+                    sender=AgentTag(id="testerId", name="tester"),
+                    format=get_qualified_class_name(SERPQuery),
+                    payload={"engine": "google", "query": "multi-agent AI", "id": "query-1"},
+                    id_obj=generator.get_id(Priority.NORMAL),
+                )
             )
+
+        assert len(results) == 1
+        assert results[0].is_error_message
+        assert SearchError.model_validate(results[0].payload) == SearchError(
+            id="query-1",
+            response={
+                "status": "Error",
+                "provider": "serpapi",
+                "code": "search_timeout",
+                "error": "The search provider could not complete the request.",
+            },
         )
 
     @pytest.mark.skipif(os.getenv("SERP_API_KEY") is None, reason="SERP_API_KEY environment variable not set")
@@ -121,6 +131,7 @@ class TestSERPAgent:
             error = SearchError.model_validate(results[0].payload)
             assert error.response == {
                 "status": "Error",
+                "provider": "serpapi",
                 "code": "search_rejected",
                 "error": "The search provider could not complete the request.",
             }
@@ -233,3 +244,15 @@ class TestSERPAgent:
         error = SearchError.model_validate(results[0].payload)
         assert error.response["code"] == "invalid_provider_response"
         assert "test-key" not in str(results[0].payload)
+
+
+def test_catalog_lists_the_messages_serp_agent_sends():
+    from rustic_ai.core.guild.metaprog.agent_registry import AgentRegistry
+
+    entry = AgentRegistry.get_agent(get_qualified_class_name(SERPAgent))
+    assert entry is not None
+    sent = {(call.call_type, call.message_type) for call in entry.message_handlers["search"].send_message_calls}
+    assert sent == {
+        ("send", get_qualified_class_name(SERPResults)),
+        ("send_error", get_qualified_class_name(SearchError)),
+    }

@@ -1,5 +1,7 @@
 # SERPAgent
 
+> **Deprecated.** Use [`WebSearchAgent`](web_search_agent.md) with the `SerpApiSearchResolver` for its `search` dependency. It sends the same messages, and the guild can switch to the key-free local browser without changing its routes. `SERPAgent` keeps working as before.
+
 The `SERPAgent` provides search engine capabilities to a Rustic AI guild by integrating with the [SerpAPI](https://serpapi.com/) service, which offers access to search results from various search engines.
 
 ## Purpose
@@ -86,8 +88,10 @@ Sent when a search fails:
 ```python
 class SearchError(BaseModel):
     id: str = ""  # ID from the original request
-    response: JsonDict  # Error details from SerpAPI
+    response: JsonDict  # {"status": "Error", "provider": "serpapi", "code": ..., "error": ...}
 ```
+
+It is sent with `send_error`, so it goes to the guild's error topic as well as any route for `SearchError`. `code` is one of `search_timeout`, `search_unavailable`, `search_provider_error`, `search_rejected`, `invalid_provider_response` or `unsupported_engine`. The SerpAPI client's own message is never included, because it can contain request parameters such as the API key.
 
 ## Behavior
 

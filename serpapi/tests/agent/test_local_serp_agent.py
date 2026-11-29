@@ -356,3 +356,36 @@ class TestConfig:
     def test_invalid_delays_rejected(self):
         with pytest.raises(Exception, match="max_delay_s"):
             make_agent(min_delay_s=3, max_delay_s=1)
+
+
+class TestDeprecatedAlias:
+    """LocalSERPAgent keeps its settings and messages, and behaves like WebSearchAgent with the local provider."""
+
+    def test_failures_use_the_error_transport_and_the_shared_fields(self, generator, browser):
+        browser.pages["www.bing.com"] = "bing_captcha.html"
+        agent, results = make_agent()
+        search(generator, agent, engine="bing")
+
+        assert len(results) == 1
+        assert results[0].is_error_message
+        response = SearchError.model_validate(results[0].payload).response
+        assert response["provider"] == "local_browser"
+        assert response["code"] == response["reason"] == "captcha"
+
+    def test_shutdown_closes_the_browser(self, generator, browser):
+        agent, _ = make_agent()
+        search(generator, agent, engine="bing", num=1)
+        agent.on_shutdown()
+
+        assert browser.closed == 1
+
+    def test_catalog_lists_the_messages_it_sends(self):
+        from rustic_ai.core.guild.metaprog.agent_registry import AgentRegistry
+
+        entry = AgentRegistry.get_agent(get_qualified_class_name(LocalSERPAgent))
+        assert entry is not None
+        sent = {(call.call_type, call.message_type) for call in entry.message_handlers["search"].send_message_calls}
+        assert sent == {
+            ("send", get_qualified_class_name(SERPResults)),
+            ("send_error", get_qualified_class_name(SearchError)),
+        }

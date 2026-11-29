@@ -18,7 +18,7 @@ from enum import StrEnum
 import logging
 import random
 import time
-from typing import Callable, List, Optional, Set, Tuple
+from typing import Callable, List, Optional, Set, Tuple, Union
 
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from pydantic import Field, model_validator
@@ -41,6 +41,9 @@ from rustic_ai.serpapi.local_engines import (
 
 # Extra time the caller waits beyond the search's own deadline, so the search can cancel itself cleanly first.
 _DEADLINE_SLACK_S = 15.0
+LOCAL_BROWSER_PROVIDER = "local_browser"
+# A logger, or an adapter that adds context such as the agent id to every record.
+SearchLogger = Union[logging.Logger, logging.LoggerAdapter]
 
 
 class SearchFailureReason(StrEnum):
@@ -104,7 +107,7 @@ class LocalSERPConfig(BaseAgentProps):
         return self
 
 
-def create_local_browser(config: LocalSERPConfig, logger: logging.Logger, private_profile_id: str) -> LocalBrowser:
+def create_local_browser(config: LocalSERPConfig, logger: SearchLogger, private_profile_id: str) -> LocalBrowser:
     """The browser `LocalBrowserSearch` uses for `config`; `private_profile_id` names its fallback profile."""
     options = BrowserOptions(
         headless=config.headless,
@@ -130,7 +133,7 @@ class LocalBrowserSearch:
     def __init__(
         self,
         config: LocalSERPConfig,
-        logger: logging.Logger,
+        logger: SearchLogger,
         create_browser: Callable[[], LocalBrowser],
         user_poll_s: Callable[[], float] = lambda: 1.0,
     ):
@@ -153,8 +156,14 @@ class LocalBrowserSearch:
         return self.results_message(query, results, total_results)
 
     def close(self) -> None:
+        """Close the browser once any search in progress has finished, or given up at its deadline."""
         if self._browser is not None:
-            self._loop_thread.run_coroutine(self._browser.close(), timeout=_DEADLINE_SLACK_S)
+            self._loop_thread.run_coroutine(self._close(), timeout=self.deadline_s() + 2 * _DEADLINE_SLACK_S)
+
+    async def _close(self) -> None:
+        async with self._search_lock:
+            if self._browser is not None:
+                await self._browser.close()
 
     # ------------------------------------------------------------------ messages
 
@@ -180,7 +189,14 @@ class LocalBrowserSearch:
     def error_message(query: SERPQuery, failure: LocalSearchFailure) -> SearchError:
         return SearchError(
             id=query.id,
-            response={"status": "Error", "engine": query.engine, "reason": failure.reason.value, "error": str(failure)},
+            response={
+                "status": "Error",
+                "provider": LOCAL_BROWSER_PROVIDER,
+                "code": failure.reason.value,
+                "engine": query.engine,
+                "reason": failure.reason.value,
+                "error": str(failure),
+            },
         )
 
     @staticmethod
