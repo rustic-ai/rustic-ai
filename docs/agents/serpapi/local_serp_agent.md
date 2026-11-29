@@ -1,8 +1,10 @@
 # LocalSERPAgent
 
-`LocalSERPAgent` is a drop-in replacement for [`SERPAgent`](serp_agent.md) for guilds that run on a user's own machine. It needs no SerpAPI key. Instead, it drives a real browser locally: the user's installed Google Chrome, with a persistent profile. Searches therefore come from the user's own IP address and browser, like ordinary browsing.
+> **Deprecated.** Use [`WebSearchAgent`](web_search_agent.md) with the `LocalBrowserSearchResolver` for its `search` dependency. It takes the same settings and sends the same messages, and the guild can switch to SerpAPI without changing its routes. `LocalSERPAgent` keeps working; see [Changes](#changes) for the one difference in how it sends errors.
 
-> **Local use only.** `LocalSERPAgent` is meant for one user running Rustic AI on their own computer. Use `SERPAgent` on shared or hosted infrastructure.
+`LocalSERPAgent` searches for guilds that run on a user's own machine. It needs no SerpAPI key. Instead, it drives a real browser locally: the user's installed Google Chrome, with a persistent profile. Searches therefore come from the user's own IP address and browser, like ordinary browsing.
+
+> **Local use only.** `LocalSERPAgent` is meant for one user running Rustic AI on their own computer. Use SerpAPI on shared or hosted infrastructure.
 
 ## Installation
 
@@ -34,10 +36,12 @@ The messages are the same as `SERPAgent`'s, so switching agents only means chang
 When a search can't be completed, `SearchError.response` is:
 
 ```json
-{"status": "Error", "engine": "google", "reason": "captcha", "error": "google showed a captcha page"}
+{"status": "Error", "provider": "local_browser", "code": "captcha", "engine": "google", "reason": "captcha", "error": "google showed a captcha page"}
 ```
 
-| `reason` | Meaning |
+`code` and `reason` hold the same value; `code` is the field every search provider sets.
+
+| `code` / `reason` | Meaning |
 |---|---|
 | `captcha` | The engine showed a bot check. In headed mode, this also means the user didn't solve it within `captcha_wait_s`. |
 | `consent` | The engine showed a consent page that couldn't be dismissed. |
@@ -94,3 +98,9 @@ Close the window when you're done. Stop any running `LocalSERPAgent` first, beca
 - Google's result links point to encrypted `/goto?url=...` redirects. The agent resolves them to the real URLs using the browser's session, and only for the results it returns.
 - Bing and DuckDuckGo are paginated by clicking "Next". A large `start` therefore costs extra page loads and is limited by `max_pages`.
 - If another browser already has the shared profile open, the agent uses a separate profile of its own.
+
+## Changes
+
+- `SearchError` is now sent with `send_error`, as `SERPAgent` and `WebSearchAgent` send it. It reaches the guild's error topic and any route for `SearchError`. A guild that relied on it arriving on the default route needs a route for `rustic_ai.serpapi.agent.SearchError`.
+- `SearchError.response` gained `provider` and `code`. The existing fields are unchanged.
+- The agent closes its browser when it shuts down.

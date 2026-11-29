@@ -1010,6 +1010,40 @@ class ProcessorHelper:
             return resolver.get_or_resolve(org_id=org_id, guild_id=guild_id, agent_id=agent_id)
 
     @staticmethod
+    def resolve_dependencies(
+        agent: "Agent", deps: List[AgentDependency], context: "ProcessContext", processor_name: str
+    ) -> Optional[Dict[str, Any]]:
+        """Resolve a processor's dependencies, or report the first that fails and return None.
+
+        A dependency that cannot be resolved (a missing setting, an unreachable service, a nested dependency that is
+        not configured) is reported like a processor failure, so the sender gets an error instead of waiting for a
+        reply that never comes.
+        """
+        dependencies: Dict[str, Any] = {}
+        for dep in deps:
+            try:
+                dependencies[dep.variable_name] = ProcessorHelper.resolve_dependency(
+                    agent._dependency_resolvers[dep.dependency_key],
+                    dep,
+                    agent.get_organization(),
+                    agent.guild_id,
+                    agent.id,
+                )
+            except Exception as e:
+                logging.exception(
+                    f"Could not resolve dependency '{dep.dependency_key}' for processor {processor_name}: {e}"
+                )
+                context.send_error(
+                    ErrorMessage(
+                        agent_type=agent.get_qualified_class_name(),
+                        error_type="DEPENDENCY_UNAVAILABLE",
+                        error_message=f"Dependency '{dep.dependency_key}' could not be resolved: {e}",
+                    )
+                )
+                return None
+        return dependencies
+
+    @staticmethod
     def run_coroutine_blocking(self, func, dependencies, context):
         async def _runner():
             return await func(self, context, **dependencies)
@@ -1133,25 +1167,18 @@ def processor(
                     )
                     return
 
-                dependencies = {
-                    dep.variable_name: ProcessorHelper.resolve_dependency(
-                        self._dependency_resolvers[dep.dependency_key],
-                        dep,
-                        self.get_organization(),
-                        self.guild_id,
-                        self.id,
-                    )
-                    for dep in deps
-                }
-
-                logging.debug("Processor [%s] running for message %s (%s)", func.__name__, msg.id, msg.format)
-
                 send_fixtures = ProcessorHelper.get_on_send_fixtures(self.__class__)
                 error_fixtures = ProcessorHelper.get_on_error_fixtures(self.__class__)
                 mod_fixtures = ProcessorHelper.get_message_mod_fixtures(self.__class__)
                 context = self._make_process_context(
                     msg, func.__name__, clz, send_fixtures, error_fixtures, mod_fixtures
                 )
+
+                dependencies = ProcessorHelper.resolve_dependencies(self, deps, context, func.__name__)
+                if dependencies is None:
+                    return
+
+                logging.debug("Processor [%s] running for message %s (%s)", func.__name__, msg.id, msg.format)
 
                 ProcessorHelper.execute_before_fixtures(self, context)
 

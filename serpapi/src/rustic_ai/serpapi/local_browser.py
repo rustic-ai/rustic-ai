@@ -76,7 +76,7 @@ class BrowserOptions:
 class LocalBrowser:
     """One persistent-profile browser with a single long-lived tab; launched lazily, relaunched after it closes."""
 
-    def __init__(self, options: BrowserOptions, logger: logging.Logger):
+    def __init__(self, options: BrowserOptions, logger: "logging.Logger | logging.LoggerAdapter"):
         self._options = options
         self._logger = logger
         self._playwright: Optional[Playwright] = None

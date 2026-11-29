@@ -4,8 +4,9 @@ This section contains documentation for Rustic AI's SerpAPI integration, which p
 
 ## Available Agents
 
-- [SERPAgent](serp_agent.md) - Retrieve search engine results via the SerpAPI service
-- [LocalSERPAgent](local_serp_agent.md) - Key-free search through a browser on the user's own machine (local use only)
+- [WebSearchAgent](web_search_agent.md) - Web search through a provider chosen as a dependency: SerpAPI, or a browser on the user's own machine with no API key
+- [SERPAgent](serp_agent.md) - Deprecated: WebSearchAgent with the SerpAPI provider
+- [LocalSERPAgent](local_serp_agent.md) - Deprecated: WebSearchAgent with the local browser provider
 
 ## Overview
 
@@ -26,4 +27,4 @@ To use SerpAPI agents, you'll need:
 1. A SerpAPI API key (available from [serpapi.com](https://serpapi.com))
 2. Proper configuration of the SerpAPI agent in your guild
 
-Refer to the [SERPAgent](serp_agent.md) documentation for detailed implementation instructions. 
+Refer to the [WebSearchAgent](web_search_agent.md) documentation for detailed implementation instructions. 

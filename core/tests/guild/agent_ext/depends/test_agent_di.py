@@ -2,6 +2,7 @@ import time
 from typing import Optional
 import uuid
 
+from rustic_ai.core.agents.commons.message_formats import ErrorMessage
 from rustic_ai.core.agents.testutils.probe_agent import ProbeAgent
 from rustic_ai.core.guild.agent import Agent, ProcessContext, processor
 from rustic_ai.core.guild.agent_ext.depends.dependency_resolver import (
@@ -10,9 +11,10 @@ from rustic_ai.core.guild.agent_ext.depends.dependency_resolver import (
     DependencyResolver,
 )
 from rustic_ai.core.guild.builders import AgentBuilder, GuildBuilder
-from rustic_ai.core.guild.dsl import AgentSpec, DependencySpec
+from rustic_ai.core.guild.dsl import AgentSpec, DependencySpec, GuildTopics
 from rustic_ai.core.messaging.core import JsonDict
 from rustic_ai.core.messaging.core.message import MessageConstants
+from rustic_ai.core.utils.basic_class_utils import get_qualified_class_name
 from rustic_ai.core.utils.priority import Priority
 
 
@@ -711,3 +713,60 @@ class TestDependencyScopePrecedence:
         assert dep_agent.org_level is False
         assert dep_agent.guild_level is False
         assert dep_agent.agent_level is True
+
+
+class UnavailableResolver(DependencyResolver):
+    def resolve(self, org_id: str, guild_id: str, agent_id: Optional[str] = None) -> str:
+        raise ValueError("SERVICE_TOKEN environment variable not set")
+
+
+class AgentWithUnavailableDependency(Agent):
+    processed = False
+
+    @processor(clz=JsonDict, depends_on=["service"])
+    def process(self, ctx: ProcessContext, service: str):
+        AgentWithUnavailableDependency.processed = True
+        ctx.send_dict({"service": service})
+
+
+class TestUnavailableDependency:
+    def test_sender_gets_an_error_when_a_dependency_cannot_be_resolved(self, probe_spec, org_id):
+        agent_spec = (
+            AgentBuilder(AgentWithUnavailableDependency)
+            .set_name("Unavailable")
+            .set_description("Agent whose dependency fails to resolve")
+            .build_spec()
+        )
+        guild_id = f"test_di_unavailable_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}"
+        guild = (
+            GuildBuilder(guild_id, "Unavailable dependency guild", "Dependency resolution failures")
+            .add_agent_spec(agent_spec)
+            .add_dependency_resolver(
+                "service", DependencySpec(class_name=UnavailableResolver.get_qualified_class_name())
+            )
+            .launch(organization_id=org_id)
+        )
+        probe_spec.additional_topics = [GuildTopics.ERROR_TOPIC]
+        probe_agent: ProbeAgent = guild._add_local_agent(probe_spec)  # type: ignore
+
+        probe_agent.publish_dict(
+            topic="default_topic",
+            payload={"message": "Test message"},
+            format=MessageConstants.RAW_JSON_FORMAT,
+            priority=Priority.NORMAL,
+        )
+
+        slept = 0
+        while len(probe_agent.get_messages()) == 0 and slept < 50:
+            time.sleep(0.1)
+            slept += 1
+
+        messages = probe_agent.get_messages()
+        assert len(messages) == 1
+        assert messages[0].format == get_qualified_class_name(ErrorMessage)
+        error = ErrorMessage.model_validate(messages[0].payload)
+        assert error.error_type == "DEPENDENCY_UNAVAILABLE"
+        assert "service" in error.error_message
+        assert "SERVICE_TOKEN" in error.error_message
+        assert AgentWithUnavailableDependency.processed is False
+        guild.shutdown()

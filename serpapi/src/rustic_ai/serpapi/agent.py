@@ -6,6 +6,7 @@ from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field
 import serpapi
+from serpapi.core import Client
 from serpapi.exceptions import (
     HTTPConnectionError,
     HTTPError,
@@ -104,7 +105,108 @@ def build_result_link(
     )
 
 
+class SerpApiSearchFailure(Exception):
+    """A SerpAPI search could not be completed; `code` says why."""
+
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+SERPAPI_PROVIDER = "serpapi"
+
+
+def serpapi_error(query_id: str, code: str) -> SearchError:
+    """The `SearchError` for a failed SerpAPI search. It never includes the provider's own message, which can hold
+    request parameters such as the API key."""
+    return SearchError(
+        id=query_id,
+        response={
+            "status": "Error",
+            "provider": SERPAPI_PROVIDER,
+            "code": code,
+            "error": "The search provider could not complete the request.",
+        },
+    )
+
+
+def serpapi_search(client: Client, search_query: SERPQuery) -> SERPResults:
+    """Run `search_query` through SerpAPI; raises `SerpApiSearchFailure` when the search cannot be completed."""
+    try:
+        engine = SearchEngines[search_query.engine]
+    except KeyError:
+        raise SerpApiSearchFailure("unsupported_engine")
+    search_params = engine.get_query(search_query.query)
+
+    try:
+        results = client.search(
+            params=search_params,
+            engine=search_query.engine,
+            num=search_query.num,
+            start=search_query.start,
+        )
+    except TimeoutError:
+        raise SerpApiSearchFailure("search_timeout")
+    except HTTPConnectionError:
+        raise SerpApiSearchFailure("search_unavailable")
+    except (HTTPError, SerpApiError):
+        raise SerpApiSearchFailure("search_provider_error")
+
+    if not isinstance(results, Mapping):
+        raise SerpApiSearchFailure("invalid_provider_response")
+
+    provider_results = dict(results)
+    metadata = provider_results.get("search_metadata")
+    if not isinstance(metadata, Mapping) or not isinstance(metadata.get("status"), str):
+        raise SerpApiSearchFailure("invalid_provider_response")
+    if metadata["status"] != "Success":
+        raise SerpApiSearchFailure("search_rejected")
+
+    search_results = provider_results.get("organic_results", [])
+    if not isinstance(search_results, list) or any(not isinstance(result, Mapping) for result in search_results):
+        raise SerpApiSearchFailure("invalid_provider_response")
+
+    result_links = []
+    for provider_result in search_results:
+        result = dict(provider_result)
+        result.update({"search_parameters": search_params})
+        try:
+            link = build_result_link(
+                url=result["link"],
+                title=result["title"],
+                snippet=result["snippet"],
+                position=result["position"],
+                query_id=search_query.id,
+                favicon=result.get("favicon", ""),
+                date=result.get("date", ""),
+            )
+        except (KeyError, TypeError):
+            raise SerpApiSearchFailure("invalid_provider_response")
+        result_links.append(link)
+
+    total_results = None
+    search_information = provider_results.get("search_information")
+    if isinstance(search_information, Mapping) and "total_results" in search_information:
+        total_results = search_information["total_results"]
+
+    return SERPResults(
+        count=len(result_links),
+        results=result_links,
+        total_results=total_results,
+        id=search_query.id,
+        query=search_query.query,
+        engine=search_query.engine,
+    )
+
+
 class SERPAgent(Agent):
+    """
+    Searches with SerpAPI, using the key in the `SERP_API_KEY` environment variable.
+
+    Deprecated: use `WebSearchAgent` (`rustic_ai.serpapi.search`) with the `SerpApiSearchResolver` for its `search`
+    dependency. It sends the same messages and lets a guild switch providers without changing its routes.
+    """
+
     def __init__(self):
         self.serp_api_key = os.getenv("SERP_API_KEY", "")
         assert self.serp_api_key, "SERP_API_KEY environment variable not set"
@@ -112,106 +214,17 @@ class SERPAgent(Agent):
 
     @agent.processor(SERPQuery)
     def search(self, ctx: agent.ProcessContext[SERPQuery]) -> None:
-        """
-        Handles the received message.
-
-        Args:
-            message (Message): The received message.
-        """
-        search_query = ctx.payload
-        self.logger.debug(f"Received search query: {search_query.query} for engine: {search_query.engine}")
-
-        # Use the message.payload as search parameters
-        search_params = SearchEngines[search_query.engine].get_query(search_query.query)
-
-        # Execute asynchronous search and add it to the queue
+        query = ctx.payload
+        self.logger.debug(f"Received search query: {query.query} for engine: {query.engine}")
         try:
-            results = self.client.search(
-                params=search_params,
-                engine=search_query.engine,
-                num=search_query.num,
-                start=search_query.start,
-            )
-        except TimeoutError:
-            self._send_search_error(ctx, "search_timeout")
+            results: SERPResults = serpapi_search(self.client, query)
+        except SerpApiSearchFailure as failure:
+            error: SearchError = serpapi_error(query.id, failure.code)
+            self.logger.warning(f"Search on {query.engine} failed: {failure.code}")
+            ctx.send_error(error)
             return
-        except HTTPConnectionError:
-            self._send_search_error(ctx, "search_unavailable")
-            return
-        except (HTTPError, SerpApiError):
-            self._send_search_error(ctx, "search_provider_error")
-            return
-
-        if not isinstance(results, Mapping):
-            self._send_search_error(ctx, "invalid_provider_response")
-            return
-
-        provider_results = dict(results)
-        metadata = provider_results.get("search_metadata")
-        if not isinstance(metadata, Mapping) or not isinstance(metadata.get("status"), str):
-            self._send_search_error(ctx, "invalid_provider_response")
-            return
-
-        if metadata["status"] == "Success":
-            # Get the search results
-            search_results = provider_results.get("organic_results", [])
-            if not isinstance(search_results, list) or any(
-                not isinstance(result, Mapping) for result in search_results
-            ):
-                self._send_search_error(ctx, "invalid_provider_response")
-                return
-
-            result_links = []
-
-            # Publish the message
-            for provider_result in search_results:
-                result = dict(provider_result)
-                result.update({"search_parameters": search_params})
-
-                link = build_result_link(
-                    url=result["link"],
-                    title=result["title"],
-                    snippet=result["snippet"],
-                    position=result["position"],
-                    query_id=search_query.id,
-                    favicon=result.get("favicon", ""),
-                    date=result.get("date", ""),
-                )
-
-                result_links.append(link)
-
-            total_results = None
-            search_information = provider_results.get("search_information")
-            if isinstance(search_information, Mapping) and "total_results" in search_information:
-                total_results = search_information["total_results"]
-
-            self.logger.debug(
-                f"Publishing {len(result_links)} search results for query: {search_query.query} with total results: {total_results}"
-            )
-
-            ctx.send(
-                SERPResults(
-                    count=len(result_links),
-                    results=result_links,
-                    total_results=total_results,
-                    id=search_query.id,
-                    query=search_query.query,
-                    engine=search_query.engine,
-                ),
-                new_thread=True,
-            )
-        else:
-            self._send_search_error(ctx, "search_rejected")
-
-    @staticmethod
-    def _send_search_error(ctx: agent.ProcessContext[SERPQuery], code: str) -> None:
-        ctx.send_error(
-            SearchError(
-                id=ctx.payload.id,
-                response={
-                    "status": "Error",
-                    "code": code,
-                    "error": "The search provider could not complete the request.",
-                },
-            )
+        self.logger.debug(
+            f"Publishing {results.count} search results for query: {query.query} "
+            f"with total results: {results.total_results}"
         )
+        ctx.send(results, new_thread=True)
