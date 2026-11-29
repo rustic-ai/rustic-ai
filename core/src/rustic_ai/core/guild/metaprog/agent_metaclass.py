@@ -16,6 +16,7 @@ from typing import (
     Type,
     TypeVar,
     get_args,
+    get_type_hints,
 )
 
 from pydantic import BaseModel
@@ -512,6 +513,7 @@ class AgentCodeAnalyzer(ast.NodeVisitor):
 
         self.nested_calls_to_analyze: dict = {}
         self.variable_assignments: dict = {}
+        self.variable_annotations: dict = {}
         self.module_tree = module_tree
 
     def visit_Import(self, node):
@@ -531,6 +533,14 @@ class AgentCodeAnalyzer(ast.NodeVisitor):
         if isinstance(node.targets[0], ast.Name):
             var_name = node.targets[0].id
             self.variable_assignments[var_name] = node.value
+        self.generic_visit(node)
+
+    def visit_AnnAssign(self, node):
+        # `results: SERPResults = ...` declares the type of what is later sent
+        if isinstance(node.target, ast.Name):
+            self.variable_annotations[node.target.id] = node.annotation
+            if node.value is not None:
+                self.variable_assignments[node.target.id] = node.value
         self.generic_visit(node)
 
     def visit_ClassDef(self, node):
@@ -698,9 +708,9 @@ class AgentCodeAnalyzer(ast.NodeVisitor):
         elif node.func.attr == "send_dict":
             for kw in node.keywords:
                 if kw.arg == "format":
-                    return self._resolve_type(kw.value)
+                    return self._resolve_format(kw.value)
             if len(node.args) > 2:
-                return self._resolve_type(node.args[2])
+                return self._resolve_format(node.args[2])
         return None
 
     def _resolve_type(self, node):
@@ -710,6 +720,10 @@ class AgentCodeAnalyzer(ast.NodeVisitor):
         elif isinstance(node, ast.Name):
             # Direct reference to a type or variable
             var_name = node.id
+            if var_name in self.variable_annotations:
+                annotated = self._resolve_annotation(self.variable_annotations[var_name])
+                if annotated:
+                    return annotated
             if var_name in self.variable_assignments:
                 return self._resolve_type(self.variable_assignments[var_name])
 
@@ -731,6 +745,9 @@ class AgentCodeAnalyzer(ast.NodeVisitor):
                 return self._resolve_type(value) + f".{node.attr}"
 
         elif isinstance(node, ast.Call):
+            returned = self._declared_call_type(node)
+            if returned:
+                return returned
             # Handle class instantiations like "ClassName(...)"
             if isinstance(node.func, ast.Name):
                 if node.func.id in self.classes:
@@ -743,6 +760,70 @@ class AgentCodeAnalyzer(ast.NodeVisitor):
                     return self._infer_return_type(method_type, node)
 
         return None  # Fallback if we can't resolve the type
+
+    def _declared_call_type(self, node: ast.Call) -> Optional[str]:
+        """The type a call returns according to its annotation.
+
+        Covers the agent's own methods (`self.method(...)`) and module-level functions.
+        """
+        func = node.func
+        if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "self":
+            return self._declared_return_type(getattr(self.cls, func.attr, None)) if self.cls is not None else None
+        if isinstance(func, ast.Name):
+            function = self._module_namespace().get(func.id)
+            if callable(function) and not inspect.isclass(function):
+                return self._declared_return_type(function)
+        return None
+
+    def _resolve_format(self, node: ast.expr):
+        """A `send_dict` format: `get_qualified_class_name(Model)` names `Model`."""
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == get_qualified_class_name.__name__
+            and len(node.args) == 1
+        ):
+            return self._resolve_type(node.args[0])
+        return self._resolve_type(node)
+
+    def _module_namespace(self) -> dict:
+        module = sys.modules.get(self.cls.__module__) if self.cls is not None else None
+        return vars(module) if module is not None else {}
+
+    @staticmethod
+    def _type_name(value) -> Optional[str]:
+        # Message payloads are pydantic models; any other class (str, dict, ...) says nothing about the format.
+        return get_qualified_class_name(value) if inspect.isclass(value) and issubclass(value, BaseModel) else None
+
+    def _declared_return_type(self, function) -> Optional[str]:
+        """The qualified name of the class `function`'s return annotation names, if it names one."""
+        if function is None:
+            return None
+        try:
+            return self._type_name(get_type_hints(function).get("return"))
+        except Exception as e:
+            logging.debug(f"Could not read the return type of {function}: {e}")
+            return None
+
+    def _resolve_annotation(self, annotation: ast.expr) -> Optional[str]:
+        """The qualified name of the class a variable annotation names, looked up in the agent's module.
+
+        Only names, dotted names and their string forms are followed; nothing in the annotation is executed.
+        """
+        if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
+            try:
+                annotation = ast.parse(annotation.value, mode="eval").body
+            except SyntaxError:
+                return None
+        return self._type_name(self._lookup(annotation))
+
+    def _lookup(self, node: ast.expr):
+        if isinstance(node, ast.Name):
+            return self._module_namespace().get(node.id)
+        if isinstance(node, ast.Attribute):
+            owner = self._lookup(node.value)
+            return getattr(owner, node.attr, None) if owner is not None else None
+        return None
 
     def _infer_return_type(self, method_type, call_node):
         # Try to find the method definition in the AST
