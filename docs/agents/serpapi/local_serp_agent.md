@@ -2,6 +2,8 @@
 
 `LocalSERPAgent` is a drop-in replacement for [`SERPAgent`](serp_agent.md) for guilds that run on a user's own machine. It needs no SerpAPI key. Instead, it drives a real browser locally: the user's installed Google Chrome, with a persistent profile. Searches therefore come from the user's own IP address and browser, like ordinary browsing.
 
+> To let a guild choose between SerpAPI and the local browser, use [`WebSearchAgent`](web_search_agent.md) with the `LocalBrowserSearchResolver` provider; it takes the same settings.
+
 > **Local use only.** `LocalSERPAgent` is meant for one user running Rustic AI on their own computer. Use `SERPAgent` on shared or hosted infrastructure.
 
 ## Installation

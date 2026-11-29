@@ -104,6 +104,85 @@ def build_result_link(
     )
 
 
+class SerpApiSearchFailure(Exception):
+    """A SerpAPI search could not be completed; `code` says why."""
+
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+def serpapi_error(query_id: str, code: str) -> SearchError:
+    return SearchError(
+        id=query_id,
+        response={"status": "Error", "code": code, "error": "The search provider could not complete the request."},
+    )
+
+
+def serpapi_search(client: serpapi.Client, search_query: SERPQuery) -> SERPResults:
+    """Run `search_query` through SerpAPI; raises `SerpApiSearchFailure` when the search cannot be completed."""
+    # Use the message.payload as search parameters
+    search_params = SearchEngines[search_query.engine].get_query(search_query.query)
+
+    try:
+        results = client.search(
+            params=search_params,
+            engine=search_query.engine,
+            num=search_query.num,
+            start=search_query.start,
+        )
+    except TimeoutError:
+        raise SerpApiSearchFailure("search_timeout")
+    except HTTPConnectionError:
+        raise SerpApiSearchFailure("search_unavailable")
+    except (HTTPError, SerpApiError):
+        raise SerpApiSearchFailure("search_provider_error")
+
+    if not isinstance(results, Mapping):
+        raise SerpApiSearchFailure("invalid_provider_response")
+
+    provider_results = dict(results)
+    metadata = provider_results.get("search_metadata")
+    if not isinstance(metadata, Mapping) or not isinstance(metadata.get("status"), str):
+        raise SerpApiSearchFailure("invalid_provider_response")
+    if metadata["status"] != "Success":
+        raise SerpApiSearchFailure("search_rejected")
+
+    search_results = provider_results.get("organic_results", [])
+    if not isinstance(search_results, list) or any(not isinstance(result, Mapping) for result in search_results):
+        raise SerpApiSearchFailure("invalid_provider_response")
+
+    result_links = []
+    for provider_result in search_results:
+        result = dict(provider_result)
+        result.update({"search_parameters": search_params})
+        result_links.append(
+            build_result_link(
+                url=result["link"],
+                title=result["title"],
+                snippet=result["snippet"],
+                position=result["position"],
+                query_id=search_query.id,
+                favicon=result.get("favicon", ""),
+                date=result.get("date", ""),
+            )
+        )
+
+    total_results = None
+    search_information = provider_results.get("search_information")
+    if isinstance(search_information, Mapping) and "total_results" in search_information:
+        total_results = search_information["total_results"]
+
+    return SERPResults(
+        count=len(result_links),
+        results=result_links,
+        total_results=total_results,
+        id=search_query.id,
+        query=search_query.query,
+        engine=search_query.engine,
+    )
+
+
 class SERPAgent(Agent):
     def __init__(self):
         self.serp_api_key = os.getenv("SERP_API_KEY", "")
@@ -120,88 +199,20 @@ class SERPAgent(Agent):
         """
         search_query = ctx.payload
         self.logger.debug(f"Received search query: {search_query.query} for engine: {search_query.engine}")
-
-        # Use the message.payload as search parameters
-        search_params = SearchEngines[search_query.engine].get_query(search_query.query)
-
-        # Execute asynchronous search and add it to the queue
         try:
-            results = self.client.search(
-                params=search_params,
-                engine=search_query.engine,
-                num=search_query.num,
-                start=search_query.start,
-            )
-        except TimeoutError:
-            self._send_search_error(ctx, "search_timeout")
+            results = self._search_results(search_query)
+        except SerpApiSearchFailure as failure:
+            self._send_search_error(ctx, failure.code)
             return
-        except HTTPConnectionError:
-            self._send_search_error(ctx, "search_unavailable")
-            return
-        except (HTTPError, SerpApiError):
-            self._send_search_error(ctx, "search_provider_error")
-            return
+        self.logger.debug(
+            f"Publishing {results.count} search results for query: {search_query.query} "
+            f"with total results: {results.total_results}"
+        )
+        ctx.send(results, new_thread=True)
 
-        if not isinstance(results, Mapping):
-            self._send_search_error(ctx, "invalid_provider_response")
-            return
-
-        provider_results = dict(results)
-        metadata = provider_results.get("search_metadata")
-        if not isinstance(metadata, Mapping) or not isinstance(metadata.get("status"), str):
-            self._send_search_error(ctx, "invalid_provider_response")
-            return
-
-        if metadata["status"] == "Success":
-            # Get the search results
-            search_results = provider_results.get("organic_results", [])
-            if not isinstance(search_results, list) or any(
-                not isinstance(result, Mapping) for result in search_results
-            ):
-                self._send_search_error(ctx, "invalid_provider_response")
-                return
-
-            result_links = []
-
-            # Publish the message
-            for provider_result in search_results:
-                result = dict(provider_result)
-                result.update({"search_parameters": search_params})
-
-                link = build_result_link(
-                    url=result["link"],
-                    title=result["title"],
-                    snippet=result["snippet"],
-                    position=result["position"],
-                    query_id=search_query.id,
-                    favicon=result.get("favicon", ""),
-                    date=result.get("date", ""),
-                )
-
-                result_links.append(link)
-
-            total_results = None
-            search_information = provider_results.get("search_information")
-            if isinstance(search_information, Mapping) and "total_results" in search_information:
-                total_results = search_information["total_results"]
-
-            self.logger.debug(
-                f"Publishing {len(result_links)} search results for query: {search_query.query} with total results: {total_results}"
-            )
-
-            ctx.send(
-                SERPResults(
-                    count=len(result_links),
-                    results=result_links,
-                    total_results=total_results,
-                    id=search_query.id,
-                    query=search_query.query,
-                    engine=search_query.engine,
-                ),
-                new_thread=True,
-            )
-        else:
-            self._send_search_error(ctx, "search_rejected")
+    # The agent metaclass reads these annotations to list the messages `search` sends.
+    def _search_results(self, search_query: SERPQuery) -> SERPResults:
+        return serpapi_search(self.client, search_query)
 
     @staticmethod
     def _send_search_error(ctx: agent.ProcessContext[SERPQuery], code: str) -> None:
