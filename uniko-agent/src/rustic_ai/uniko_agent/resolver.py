@@ -16,6 +16,7 @@ from rustic_ai.core.guild.agent_ext.depends.filesystem import FileSystem
 from rustic_ai.core.guild.agent_ext.depends.filesystem.utils import get_uri
 
 from .deployment import validate_deployment
+from .llm_mapping import uniko_llm_spec_from_dependency
 from .runtime import MemoryHandle, MemoryRuntime
 
 
@@ -38,6 +39,10 @@ class UnikoResolver(DependencyResolver[uniko.Agent]):
     Attributes:
         storage_path: Location within the agent filesystem. None selects in-memory storage.
         llm_spec: Native Uniko LLM configuration with provider, alias and model_id.
+        llm_dependency: Name of a chat-model dependency (a LiteLLM profile) that
+            Uniko answers with. Takes precedence over llm_spec when the agent has it.
+        llm_key_env: Key variable for an OpenAI-compatible server reached
+            through llm_dependency's base_url.
         config: Partial native Uniko configuration, merged onto SDK defaults.
         embedding: Native embedding preset or partial configuration.
         nlp: Native NLP preset or partial configuration.
@@ -59,12 +64,17 @@ class UnikoResolver(DependencyResolver[uniko.Agent]):
         nlp: Optional[Union[str, Dict[str, Any]]] = None,
         reranker: Optional[Union[str, Dict[str, Any], bool]] = None,
         readiness_policy: Literal["sdk_default", "require_verified"] = "sdk_default",
+        llm_dependency: Optional[str] = None,
+        llm_key_env: Optional[str] = None,
     ):
         """Initialize the UnikoResolver.
 
         Args:
             storage_path: Location within the agent filesystem. None = in-memory storage.
             llm_spec: Optional LLM configuration dict for answer generation.
+            llm_dependency: Optional chat-model dependency name; when the agent
+                has it, Uniko answers with that model instead of llm_spec.
+            llm_key_env: Optional key variable for llm_dependency's base_url.
             streaming: Enable streaming mode for background processing.
             scope_to_agent: If True, restrict visibility to the Uniko agent.
             config: Partial Uniko config, validated by the native SDK.
@@ -82,6 +92,8 @@ class UnikoResolver(DependencyResolver[uniko.Agent]):
         self.readiness_policy = readiness_policy
         self.storage_path = storage_path
         self.llm_spec = llm_spec
+        self.llm_dependency = llm_dependency
+        self.llm_key_env = llm_key_env
         self.streaming = streaming
         self.scope_to_agent = scope_to_agent
         self.config = config
@@ -146,10 +158,10 @@ class UnikoResolver(DependencyResolver[uniko.Agent]):
             else:
                 builder = builder.in_memory()
 
-            # Configure LLM if provided
-            if self.llm_spec:
-                llm = self._build_llm_spec(self.llm_spec)
-                builder = builder.llm(llm)
+            # Configure LLM: the chosen chat-model dependency, else llm_spec
+            llm_spec = self._effective_llm_spec()
+            if llm_spec:
+                builder = builder.llm(self._build_llm_spec(llm_spec))
 
             # Configure streaming mode
             if self.streaming:
@@ -170,6 +182,12 @@ class UnikoResolver(DependencyResolver[uniko.Agent]):
         # Use guild_id as the uniko agent ID (unless scoped to individual agents)
         memory_agent_id = agent_id if self.scope_to_agent else guild_id
         return cast(uniko.Agent, MemoryHandle(uni.agent(memory_agent_id), self._runtimes[cache_key]))
+
+    def _effective_llm_spec(self) -> Optional[Dict[str, Any]]:
+        """The LLM spec to build: from llm_dependency when the agent has it."""
+        if self.llm_dependency and self.llm_dependency in self._dependency_specs:
+            return uniko_llm_spec_from_dependency(self._dependency_specs[self.llm_dependency], self.llm_key_env)
+        return self.llm_spec
 
     def _build_llm_spec(self, spec: Dict[str, Any]) -> Any:
         """Validate native SDK modes, preserving the established OpenAI input."""
