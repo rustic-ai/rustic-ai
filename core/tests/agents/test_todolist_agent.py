@@ -997,3 +997,52 @@ class TestTodoListGuild:
         assert result["nullable_field"] is None
         assert result["boolean_field"] is True
         assert result["integer_field"] == 42
+
+    @pytest.mark.asyncio
+    async def test_tasks_added_together_are_all_kept(self, todolist_guild: Guild):
+        """Adds sent before the agent sees the previous result must not overwrite each other."""
+        generator = GemstoneGenerator(19)
+        probe_spec = (
+            AgentBuilder(ProbeAgent)
+            .set_id("test_agent_batch")
+            .set_name("Test Agent Batch")
+            .set_description("A test probe agent for batched adds")
+            .add_additional_topic(GuildTopics.SYSTEM_TOPIC)
+            .add_additional_topic(UserProxyAgent.BROADCAST_TOPIC)
+            .add_additional_topic(UserProxyAgent.get_user_notifications_topic("test_user_batch"))
+            .build_spec()
+        )
+        probe_agent: ProbeAgent = todolist_guild._add_local_agent(probe_spec)  # type: ignore
+        probe_agent.publish_dict(
+            topic=GuildTopics.SYSTEM_TOPIC,
+            payload=UserAgentCreationRequest(user_id="test_user_batch", user_name="test_user_batch").model_dump(),
+            format=UserAgentCreationRequest,
+        )
+        await asyncio.sleep(2)
+        probe_agent.clear_messages()
+
+        def publish(payload, format):
+            probe_agent.publish(
+                topic=UserProxyAgent.get_user_inbox_topic("test_user_batch"),
+                payload=Message(
+                    id_obj=generator.get_id(Priority.NORMAL),
+                    topics="default_topic",
+                    payload=payload,
+                    format=get_qualified_class_name(format),
+                    sender=AgentTag(id="test_agent_batch"),
+                ),
+            )
+
+        # No IDs or start times, and a deadline without a time zone.
+        for todo in ["Buy milk", "Write the release notes", "Book flights"]:
+            publish({"todo": todo, "deadline": "2099-01-01"}, AddTaskRequest)
+
+        await asyncio.sleep(5)
+        probe_agent.clear_messages()
+        publish(ListTasksRequest().model_dump(), ListTasksRequest)
+
+        response = await self.wait_for_message(probe_agent, lambda m: "ListTasksResponse" in m.format)
+        assert response.payload["refresh"] is False
+        tasks = response.payload["tasks"]
+        assert sorted(t["todo"] for t in tasks) == ["Book flights", "Buy milk", "Write the release notes"]
+        assert len({t["id"] for t in tasks}) == 3
