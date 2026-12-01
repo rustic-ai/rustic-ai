@@ -1,16 +1,16 @@
+import logging
 import os
 from typing import List, Optional, Tuple
 
+import spacy
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 from pydantic import BaseModel, Field
-import spacy
-from spacytextblob.spacytextblob import SpacyTextBlob  # noqa: F401
-
 from rustic_ai.core import Agent
 from rustic_ai.core.guild import agent
 from rustic_ai.core.guild.agent import ProcessContext
 from rustic_ai.core.ui_protocol.types import TextFormat
+from spacytextblob.spacytextblob import SpacyTextBlob  # noqa: F401
 
 
 class Publisher(BaseModel):
@@ -52,7 +52,9 @@ class FactCheckerAgent(Agent):
             self.service = build("factchecktools", "v1alpha1", developerKey=self._key)
         else:
             # Local guilds should still launch when Google Fact Check is not configured.
+            # Without a key nothing is checked, so nothing is reported either.
             self.service = None
+            logging.info("Fact checking is off: GOOGLE_CLOUD_API_KEY is not set.")
 
         try:
             self.nlp = spacy.load("en_core_web_sm")
@@ -225,20 +227,24 @@ class FactCheckerAgent(Agent):
 
         return md
 
-    @agent.processor(TextFormat)
-    def process(self, ctx: ProcessContext[TextFormat]):
-        query = ctx.payload.text
+    def fact_check(self, query: str) -> List[BaseModel]:
+        """The messages to send for a claim. Without a Google Fact Check key
+        there is nothing to report, so nothing is sent."""
+        if self.service is None:
+            return []
 
         claims_response = self.get_claims(query=query)
         if claims_response and claims_response.claims:
             final_verdict, urls = self.calculate_verdict_and_supporting_urls(claims_response=claims_response)
-            response = self.render_verdict_markdown(query, final_verdict, urls)
-
-            ctx.send(TextFormat(text=response))
-            ctx.send(
+            return [
+                TextFormat(text=self.render_verdict_markdown(query, final_verdict, urls)),
                 FactCheckResponse(
                     query=query, claims=claims_response.claims, nextPageToken=claims_response.nextPageToken
-                )
-            )
-        else:
-            ctx.send(TextFormat(text=f"🔍 No claims found for this claim: {query}<br>"))
+                ),
+            ]
+        return [TextFormat(text=f"🔍 No claims found for this claim: {query}<br>")]
+
+    @agent.processor(TextFormat)
+    def process(self, ctx: ProcessContext[TextFormat]):
+        for message in self.fact_check(ctx.payload.text):
+            ctx.send(message)
