@@ -178,7 +178,9 @@ def test_debate_routes_bounded_turns_and_fact_checks(conversation, monkeypatch):
     from rustic_ai.fact_checker.agent import FactCheckerAgent
 
     claims = []
-    monkeypatch.delenv("GOOGLE_CLOUD_API_KEY", raising=False)
+    # A configured key, with the Google client and lookups stubbed.
+    monkeypatch.setenv("GOOGLE_CLOUD_API_KEY", "test-key")
+    monkeypatch.setattr("rustic_ai.fact_checker.agent.build", lambda *args, **kwargs: object())
 
     def check(self, query):
         claims.append(query)
@@ -195,6 +197,21 @@ def test_debate_routes_bounded_turns_and_fact_checks(conversation, monkeypatch):
     assert len(claims) == 10
     assert any(m.format.endswith("CanvasFormat") for m in outputs(probe))
     assert "Harbor" in calls[-1][1].model_dump_json()
+
+
+def test_debate_runs_without_fact_checks_when_no_key_is_set(conversation, monkeypatch):
+    from rustic_ai.fact_checker.agent import FactCheckerAgent
+
+    monkeypatch.delenv("GOOGLE_CLOUD_API_KEY", raising=False)
+    looked_up = []
+    monkeypatch.setattr(FactCheckerAgent, "get_claims", lambda self, query: looked_up.append(query))
+    _, probe, calls = conversation("debate_simulator_blueprint.json")
+    send(probe, "Should Harbor publish its budget?")
+    wait_until(lambda: len(calls) >= 11)
+    time.sleep(0.5)
+    assert Counter(role for role, _ in calls) == {"actor_1_agent": 6, "actor_2_agent": 5}
+    assert looked_up == []
+    assert not any(m.sender.name == "Fact Checker Agent" for m in outputs(probe))
 
 
 def test_ui_catalog_routes_all_component_messages_through_user_entry(conversation):

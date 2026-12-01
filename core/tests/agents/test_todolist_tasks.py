@@ -1,0 +1,109 @@
+"""Fast checks of the todo task model and how the agent saves tasks."""
+
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from rustic_ai.core.agents.planners.todolist_agent import (
+    ListTasksResponse,
+    Task,
+    TodoListAgent,
+    build_task,
+    parse_task_time,
+)
+from rustic_ai.core.state.models import StateOwner, StateUpdateFormat
+
+
+def test_times_with_and_without_a_zone_compare():
+    assert parse_task_time("2026-12-01") < parse_task_time("2026-12-01T02:29:14.918Z")
+    assert parse_task_time("2026-12-01T10:00:00") == parse_task_time("2026-12-01T10:00:00+00:00")
+
+
+@pytest.mark.parametrize(
+    ("start_time", "deadline"),
+    [
+        ("2026-12-01T02:29:14.918Z", "2026-12-02"),
+        ("2026-12-01T10:00:00", "2026-12-02T09:00:00-07:00"),
+    ],
+)
+def test_a_later_deadline_is_accepted_whatever_the_zones(start_time, deadline):
+    task = build_task({"todo": "Buy milk", "start_time": start_time, "deadline": deadline})
+    assert task.deadline == deadline
+
+
+def test_an_earlier_deadline_is_rejected_with_a_readable_reason():
+    with pytest.raises(ValueError) as err:
+        build_task({"todo": "Buy milk", "start_time": "2026-12-02", "deadline": "2026-12-01T00:00:00Z"})
+    assert str(err.value) == "The deadline must be after the start time."
+
+
+def test_an_unreadable_date_is_rejected_with_a_readable_reason():
+    with pytest.raises(ValueError) as err:
+        build_task({"todo": "Buy milk", "start_time": "tomorrow"})
+    assert str(err.value) == "'tomorrow' is not an ISO 8601 date or time."
+
+
+def test_each_task_gets_its_own_id_and_start_time():
+    first = Task(todo="a")
+    second = Task(todo="b")
+    assert first.id != second.id
+    assert parse_task_time(first.start_time) <= parse_task_time(second.start_time)
+    assert parse_task_time(first.start_time).tzinfo is not None
+
+
+def agent_with_state(state: dict) -> TodoListAgent:
+    agent = object.__new__(TodoListAgent)
+    agent.id = "todo_agent"
+    agent.get_agent_state = Mock(return_value=state)  # type: ignore[method-assign]
+    agent.update_state = Mock()  # type: ignore[method-assign]
+    return agent
+
+
+def written_patch(agent: TodoListAgent) -> dict:
+    kwargs = agent.update_state.call_args.kwargs  # type: ignore[attr-defined]
+    assert kwargs["update_format"] == StateUpdateFormat.JSON_MERGE_PATCH
+    return kwargs["update"]
+
+
+def test_a_change_writes_only_the_tasks_it_touches():
+    saved = Task(id="t1", todo="Book flights").model_dump()
+    agent = agent_with_state({"tasks": {"t1": saved}})
+    added = Task(id="t2", todo="Renew passport")
+
+    agent._write_tasks(Mock(), changed=[added], deleted=["t0"])
+
+    assert written_patch(agent) == {"tasks": {"t2": added.model_dump(), "t0": None}}
+
+
+def test_tasks_saved_as_a_list_are_saved_by_id():
+    first = Task(id="t1", todo="Book flights").model_dump()
+    second = Task(id="t2", todo="Buy milk").model_dump()
+    agent = agent_with_state({"tasks": [first, second]})
+    added = Task(id="t3", todo="Renew passport")
+
+    assert [t.id for t in agent.get_tasks()] == ["t1", "t2"]
+    agent._write_tasks(Mock(), changed=[added], deleted=["t2"])
+
+    assert written_patch(agent) == {"tasks": {"t1": first, "t3": added.model_dump()}}
+
+
+def test_state_changes_are_sent_as_a_refresh():
+    agent = agent_with_state({"tasks": {"t1": Task(id="t1", todo="Book flights").model_dump()}})
+    ctx = Mock()
+    ctx.payload = SimpleNamespace(state_owner=StateOwner.AGENT, agent_id="todo_agent")
+
+    agent.on_state_updated({}, ctx)
+
+    response = ctx.send.call_args.args[0]
+    assert isinstance(response, ListTasksResponse)
+    assert response.refresh is True
+    assert [t.id for t in response.tasks] == ["t1"]
+    assert ListTasksResponse(tasks=[]).refresh is False
+
+
+def test_a_missing_task_is_reported_by_id():
+    agent = agent_with_state({"tasks": {}})
+    with pytest.raises(ValueError) as err:
+        agent._find_task("no-such-task")
+    assert str(err.value) == "Task no-such-task was not found."

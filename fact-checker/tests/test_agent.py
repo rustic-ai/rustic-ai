@@ -52,3 +52,49 @@ def test_calculate_verdict_and_supporting_urls():
 
     assert verdict == "False"
     assert urls == ["https://example.com/review"]
+
+
+def agent_with_service(service):
+    agent = FactCheckerAgent.__new__(FactCheckerAgent)
+    agent.service = service
+    agent.nlp = MagicMock()
+    return agent
+
+
+def test_without_a_key_nothing_is_reported():
+    agent = agent_with_service(None)
+
+    assert agent.fact_check("Social media boosts free speech") == []
+
+
+def test_with_a_key_and_no_matching_claims_says_so():
+    agent = agent_with_service(MagicMock())
+    with patch.object(FactCheckerAgent, "get_claims", return_value=ClaimsResponse(claims=[])):
+        messages = agent.fact_check("Social media boosts free speech")
+
+    assert [message.text for message in messages] == [
+        "🔍 No claims found for this claim: Social media boosts free speech<br>"
+    ]
+
+
+def test_with_a_key_a_found_claim_is_reported_with_its_verdict():
+    agent = agent_with_service(MagicMock())
+    response = ClaimsResponse(
+        claims=[
+            Claim(
+                text="Social media boosts free speech",
+                claimReview=[
+                    ClaimReview(
+                        publisher=Publisher(name="Reviewer"),
+                        textualRating="False",
+                        url="https://example.com/review",
+                    )
+                ],
+            )
+        ]
+    )
+    with patch.object(FactCheckerAgent, "get_claims", return_value=response):
+        messages = agent.fact_check("Social media boosts free speech")
+
+    assert "Likely FALSE" in messages[0].text
+    assert messages[1].query == "Social media boosts free speech"
