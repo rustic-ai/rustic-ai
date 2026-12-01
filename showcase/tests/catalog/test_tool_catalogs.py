@@ -185,15 +185,20 @@ def send(probe, text):
     probe.publish(UserProxyAgent.get_user_inbox_topic("reader"), inner)
 
 
+def first_task(agent):
+    return next(iter(agent.get_agent_state()["tasks"].values()))
+
+
 def test_todo_catalog_routes_tools_and_updates_persistent_task_state(tool_catalog):
     guild, probe, calls = tool_catalog("todo_guild.json")
     agent = guild.execution_engine.agent_tracker.get_agent_wrapper(guild.id, "todo_agent").agent
     send(probe, "add")
     until(lambda: agent.get_agent_state().get("tasks"))
-    assert agent.get_agent_state()["tasks"][0]["todo"] == "Review Harbor budget"
+    # Tasks are saved by ID.
+    assert first_task(agent)["todo"] == "Review Harbor budget"
     until(lambda: any("Harbor budget" in str(m.payload) for m in probe.get_messages()))
     send(probe, "complete")
-    until(lambda: agent.get_agent_state()["tasks"][0]["status"] == "done")
+    until(lambda: first_task(agent)["status"] == "done")
     until(lambda: any("marked as done" in str(m.payload) for m in probe.get_messages()))
     send(probe, "list")
     until(lambda: any("No tasks found" in str(m.payload) for m in probe.get_messages()))
