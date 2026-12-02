@@ -51,6 +51,28 @@ class HistoryBasedMemoriesStore(MemoriesStore):
             return message.model_copy(update={"name": sender_name})
         return message
 
+    @classmethod
+    def _recalled_response(
+        cls, message: AssistantMessage, history_message: Message, own_id: str | None
+    ) -> LLMMessage | None:
+        """
+        How a recalled reply appears to this agent. Its own replies stay
+        unnamed assistant turns. Another agent's reply becomes a user turn
+        named after that agent: if it stayed a named assistant turn, chat
+        templates that label speakers (for example "Speaker: Model 1") would
+        start every assistant turn with a label, and the model would copy it
+        into its own answers.
+        """
+        sender_name = cls._sender_identity(history_message)
+        if own_id is None:
+            return cls._name_assistant_message(message, sender_name)
+        sender = getattr(history_message, "sender", None)
+        if sender is not None and sender.id == own_id:
+            return message.model_copy(update={"name": None}) if message.name else message
+        if not message.content:
+            return None
+        return UserMessage(content=message.content, name=message.name or sender_name)
+
     def _filter_text_messages(self, messages):
         text_messages = []
         for msg in messages:
@@ -94,7 +116,7 @@ class HistoryBasedMemoriesStore(MemoriesStore):
                 unique_messages.append(msg)
         return unique_messages
 
-    def _extract_messages_from_history(self, enriched_history):
+    def _extract_messages_from_history(self, enriched_history, own_id: str | None = None):
         messages: list[LLMMessage] = []
 
         for entry in enriched_history:
@@ -105,7 +127,9 @@ class HistoryBasedMemoriesStore(MemoriesStore):
                 messages.extend(self._name_user_messages(payload.messages, sender_name))
             elif message.format == get_qualified_class_name(ChatCompletionResponse):
                 payload = ChatCompletionResponse.model_validate(message.payload)
-                messages.append(self._name_assistant_message(payload.choices[0].message, sender_name))
+                recalled = self._recalled_response(payload.choices[0].message, message, own_id)
+                if recalled is not None:
+                    messages.append(recalled)
         return messages
 
     def preprocess(
@@ -123,7 +147,8 @@ class HistoryBasedMemoriesStore(MemoriesStore):
     def recall(self, agent: Agent, ctx: ProcessContext, context: list[LLMMessage]) -> list[LLMMessage]:
         enriched_history = ctx.get_context().get("enriched_history", [])
 
-        messages = self._extract_messages_from_history(enriched_history)
+        own_id = getattr(agent, "id", None) if agent is not None else None
+        messages = self._extract_messages_from_history(enriched_history, own_id)
 
         # Deduplicate messages by their content
 
