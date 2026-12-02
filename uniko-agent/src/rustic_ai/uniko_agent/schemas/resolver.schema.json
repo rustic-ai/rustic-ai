@@ -26,6 +26,32 @@
       "default": null,
       "title": "Llm Spec"
     },
+    "llm_dependency": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Llm Dependency",
+      "description": "Chat-model dependency (a LiteLLM profile) Uniko answers with; takes precedence over llm_spec when the agent has it."
+    },
+    "llm_key_env": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Llm Key Env",
+      "description": "Key variable for an OpenAI-compatible server reached through llm_dependency's base_url."
+    },
     "streaming": {
       "default": false,
       "title": "Streaming",
