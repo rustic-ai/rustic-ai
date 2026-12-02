@@ -28,6 +28,10 @@ class OpenAIEmbeddingConf(BaseModel):
     """Automatically inferred from env var `OPENAI_API_KEY` if not provided."""
     openai_organization: Optional[str] = Field(default=None)
     """Automatically inferred from env var `OPENAI_ORG_ID` if not provided."""
+    check_embedding_ctx_length: Optional[bool] = Field(default=None)
+    """Whether to split inputs with OpenAI's tokenizer and send token IDs. Set
+    it to False for OpenAI-compatible servers running other models, such as
+    llama.cpp, which need the text itself."""
 
 
 class OpenAIEmbeddings(Embeddings):
