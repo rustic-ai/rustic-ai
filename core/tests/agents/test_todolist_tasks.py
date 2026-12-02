@@ -10,6 +10,7 @@ from rustic_ai.core.agents.planners.todolist_agent import (
     ListTasksResponse,
     Task,
     TodoListAgent,
+    apply_task_update,
     build_task,
     parse_task_time,
 )
@@ -30,7 +31,15 @@ def test_times_with_and_without_a_zone_compare():
 )
 def test_a_later_deadline_is_accepted_whatever_the_zones(start_time, deadline):
     task = build_task({"todo": "Buy milk", "start_time": start_time, "deadline": deadline})
-    assert task.deadline == deadline
+    assert parse_task_time(task.deadline) > parse_task_time(task.start_time)
+
+
+def test_a_date_alone_is_a_whole_local_day():
+    task = build_task({"todo": "Renew domain", "start_time": "2027-01-09", "deadline": "2027-01-10"})
+    start, deadline = datetime.fromisoformat(task.start_time), datetime.fromisoformat(task.deadline)
+    assert (start.date().isoformat(), start.hour, start.minute) == ("2027-01-09", 0, 0)
+    assert (deadline.date().isoformat(), deadline.hour, deadline.minute, deadline.second) == ("2027-01-10", 23, 59, 59)
+    assert deadline.utcoffset() == datetime(2027, 1, 10, 12).astimezone().utcoffset()
 
 
 def test_an_earlier_deadline_is_rejected_with_a_readable_reason():
@@ -41,23 +50,22 @@ def test_an_earlier_deadline_is_rejected_with_a_readable_reason():
 
 def test_an_unreadable_date_is_rejected_with_a_readable_reason():
     with pytest.raises(ValueError) as err:
-        build_task({"todo": "Buy milk", "start_time": "whenever"})
+        build_task({"todo": "Buy milk", "start_time": "whenever-ish"})
     assert str(err.value) == (
-        "'whenever' is not a date. Use an ISO 8601 date like 2026-12-04, "
-        "or words like today, tomorrow, friday, next friday or in 3 days."
+        "I couldn't read 'whenever-ish' as a date. Try friday, Dec 15, tomorrow 5pm or in 3 days."
     )
 
 
-def test_date_words_are_stored_as_local_iso_times():
-    task = build_task({"todo": "Buy milk", "start_time": "today", "deadline": "friday"})
+def test_a_deadline_takes_the_end_of_the_day_and_a_start_the_beginning():
+    task = build_task({"todo": "Buy milk", "start_time": "tomorrow morning", "deadline": "friday"})
     deadline = parse_task_time(task.deadline)
     assert deadline.tzinfo is not None
     assert deadline.weekday() == 4
     assert (deadline.hour, deadline.minute, deadline.second) == (23, 59, 59)
     assert 0 <= (deadline.date() - datetime.now().date()).days < 7
-    assert parse_task_time(task.start_time) == datetime.now().astimezone().replace(
-        hour=0, minute=0, second=0, microsecond=0
-    )
+    start = parse_task_time(task.start_time)
+    assert start.date() == (datetime.now() + timedelta(days=1)).date()
+    assert (start.hour, start.minute) == (8, 0)
 
 
 def test_a_deadline_with_a_time_keeps_it():
@@ -67,10 +75,44 @@ def test_a_deadline_with_a_time_keeps_it():
     assert (deadline.hour, deadline.minute) == (17, 0)
 
 
+def test_vague_words_leave_no_deadline_and_start_now():
+    task = build_task({"todo": "Fix the login bug", "start_time": "asap", "deadline": "no rush"})
+    assert task.deadline is None
+    assert abs((parse_task_time(task.start_time) - datetime.now().astimezone()).total_seconds()) < 5
+
+
+def test_repeating_dates_are_rejected():
+    with pytest.raises(ValueError) as err:
+        build_task({"todo": "Water plants", "deadline": "every friday"})
+    assert str(err.value) == "Repeating dates like 'every friday' aren't supported yet. Give one date, like friday."
+
+
+def test_a_deadline_that_has_passed_is_rejected():
+    with pytest.raises(ValueError) as err:
+        build_task({"todo": "Buy milk", "deadline": "yesterday"})
+    assert str(err.value) == "The deadline 'yesterday' has already passed."
+
+
+def test_a_deadline_is_read_from_a_later_start():
+    start = datetime.now() + timedelta(days=8)
+    task = build_task({"todo": "Ship it", "start_time": start.date().isoformat(), "deadline": "friday"})
+    deadline = parse_task_time(task.deadline)
+    assert deadline.weekday() == 4
+    assert 0 <= (deadline.date() - start.date()).days < 7
+
+
 def test_a_date_word_deadline_before_the_start_is_still_rejected():
     with pytest.raises(ValueError) as err:
-        build_task({"todo": "Buy milk", "start_time": "tomorrow", "deadline": "today"})
+        build_task({"todo": "Buy milk", "start_time": "in 2 days", "deadline": "tomorrow"})
     assert str(err.value) == "The deadline must be after the start time."
+
+
+def test_an_update_moves_the_tasks_own_deadline():
+    deadline = (datetime.now().astimezone() + timedelta(days=3)).replace(hour=17, minute=0, second=0, microsecond=0)
+    stored = build_task({"todo": "Send invoice", "deadline": deadline.isoformat()})
+    moved = apply_task_update(stored, {"deadline": "push it back 2 days"})
+    assert parse_task_time(moved.deadline) == deadline + timedelta(days=2)
+    assert apply_task_update(stored, {"deadline": "no rush"}).deadline == stored.deadline
 
 
 def test_the_default_start_time_is_local():

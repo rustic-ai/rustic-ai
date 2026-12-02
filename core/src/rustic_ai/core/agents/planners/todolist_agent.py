@@ -1,9 +1,9 @@
 from datetime import datetime, timezone
 from enum import StrEnum
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Literal, Optional
 from uuid import uuid4
 
-from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic import BaseModel, Field, ValidationError, ValidationInfo, field_validator
 
 from rustic_ai.core.guild import agent
 from rustic_ai.core.guild.agent import Agent, ProcessContext
@@ -12,8 +12,8 @@ from rustic_ai.core.state.models import (
     StateUpdateFormat,
     StateUpdateResponse,
 )
+from rustic_ai.core.utils.dates import resolve
 from rustic_ai.core.utils.json_utils import JsonDict
-from rustic_ai.core.utils.local_dates import ACCEPTED_WORDS, resolve_local_time
 
 
 class TaskStatus(StrEnum):
@@ -46,22 +46,45 @@ def parse_task_time(value: str) -> datetime:
     return parsed
 
 
-def read_task_time(value: Any, end_of_day: bool) -> Any:
-    """Keep an ISO 8601 value as written, and turn date words such as "friday" or
-    "tomorrow 5pm" into an ISO 8601 local time, so the model never works out dates."""
+def read_task_time(
+    value: Any,
+    edge: Literal["start", "end"],
+    anchor: Optional[datetime] = None,
+    not_before: Optional[datetime] = None,
+) -> Any:
+    """Keep an ISO 8601 value as written, and turn the user's words for a date ("friday",
+    "Dec 15 3pm", "end of month") into ISO 8601 local time, so the model never works dates out.
+
+    A phrase names a span of time: a start time takes its start and a deadline its end, so
+    "friday" is due at the end of Friday. Words such as "asap" give None. Shifts such as
+    "+2 days" move ``anchor``. A deadline such as "friday" that would come before
+    ``not_before`` (the task's start) is read again from that start: "start monday, due
+    friday" is the Friday after. Fixed offsets such as "tomorrow" are not.
+    """
     if not isinstance(value, str):
         return value
     try:
         datetime.fromisoformat(value)
-        return value
+        if len(value.strip()) != 10:
+            return value
+        # A date alone is a whole local day: it starts at midnight and is due at its end.
+        whole_day = resolve(value)
+        if whole_day is None:
+            return value
+        return (whole_day.start if edge == "start" else whole_day.end).isoformat()
     except ValueError:
         pass
-    resolved = resolve_local_time(value, end_of_day=end_of_day)
-    if resolved is None:
-        raise ValueError(
-            f"'{value}' is not a date. Use an ISO 8601 date like 2026-12-04, or words like {ACCEPTED_WORDS}."
-        )
-    return resolved.isoformat()
+    span = resolve(value, anchor=anchor)
+    if span is None:
+        return None
+    moment = span.start if edge == "start" else span.end
+    if edge == "end" and span.floating and not_before is not None and moment < not_before:
+        later = resolve(value, now=not_before.astimezone(), anchor=anchor)
+        if later is not None and later.end >= not_before:
+            moment = later.end
+    if edge == "end" and moment < datetime.now().astimezone():
+        raise ValueError(f"The deadline '{value}' has already passed.")
+    return moment.isoformat()
 
 
 def build_task(data: Dict[str, Any]) -> "Task":
@@ -71,6 +94,20 @@ def build_task(data: Dict[str, Any]) -> "Task":
     except ValidationError as err:
         reasons = [str(error["msg"]).removeprefix("Value error, ") for error in err.errors()]
         raise ValueError(" ".join(reasons)) from None
+
+
+def apply_task_update(task: "Task", changes: Dict[str, Any]) -> "Task":
+    """Apply changed fields to a task. Date words are read against the task's own times, so
+    "+2 days" or "push it back a week" moves its deadline (or its start, without one)."""
+    changes = dict(changes)
+    if changes.get("deadline") is not None:
+        anchor = parse_task_time(task.deadline or task.start_time)
+        changes["deadline"] = read_task_time(changes["deadline"], "end", anchor=anchor)
+    if changes.get("start_time") is not None:
+        changes["start_time"] = read_task_time(changes["start_time"], "start", anchor=parse_task_time(task.start_time))
+    changes = {key: value for key, value in changes.items() if value is not None}
+    # Validate the result, so a changed deadline is checked against the start time.
+    return build_task({**task.model_dump(), **changes})
 
 
 class Task(BaseModel):
@@ -100,12 +137,15 @@ class Task(BaseModel):
     @field_validator("start_time", mode="before")
     @classmethod
     def read_start_time(cls, start_value):
-        return read_task_time(start_value, end_of_day=False)
+        # Vague words such as "asap" give no particular start, so the task starts now.
+        return read_task_time(start_value, "start") or local_now_iso()
 
     @field_validator("deadline", mode="before")
     @classmethod
-    def read_deadline(cls, deadline_value):
-        return read_task_time(deadline_value, end_of_day=True)
+    def read_deadline(cls, deadline_value, info: ValidationInfo):
+        start_time = info.data.get("start_time")
+        not_before = parse_task_time(start_time) if isinstance(start_time, str) else None
+        return read_task_time(deadline_value, "end", not_before=not_before)
 
     @field_validator("start_time")
     @classmethod
@@ -130,11 +170,14 @@ class AddTaskRequest(BaseModel):
     todo: str
     start_time: Optional[str] = Field(
         default=None,
-        description='ISO 8601 time, or the user\'s words such as "tomorrow 9am". Defaults to now.',
+        description='The user\'s words for when to start, such as "tomorrow 9am" or "monday", or ISO 8601. Defaults to now.',
     )
     deadline: Optional[str] = Field(
         default=None,
-        description='ISO 8601 date or time, or the user\'s words such as "friday" or "in 3 days".',
+        description=(
+            'The user\'s words for when it is due, such as "friday", "Dec 15 3pm", "end of month" or '
+            '"in 2 hours", or ISO 8601.'
+        ),
     )
     depends_on: List[str] = Field(default_factory=list)
     correlation_id: Optional[str] = Field(default=None)
@@ -144,8 +187,13 @@ class AddTaskRequest(BaseModel):
 class UpdateTaskRequest(BaseModel):
     id: str
     todo: Optional[str]
-    start_time: Optional[str] = Field(default=None, description='ISO 8601 time, or words such as "tomorrow 9am".')
-    deadline: Optional[str] = Field(default=None, description='ISO 8601 date or time, or words such as "friday".')
+    start_time: Optional[str] = Field(
+        default=None, description='The user\'s words, such as "monday 9am" or "+1 day", or ISO 8601.'
+    )
+    deadline: Optional[str] = Field(
+        default=None,
+        description='The user\'s words, such as "friday", "end of month" or "+2 days" to move it, or ISO 8601.',
+    )
     depends_on: Optional[List[str]] = Field(default=None)
 
 
@@ -311,8 +359,7 @@ class TodoListAgent(Agent):
         updated_data = {
             k: v for k, v in ctx.payload.model_dump(exclude_unset=True).items() if k != "id" and v is not None
         }
-        # Validate the result, so a changed deadline is checked against the start time.
-        updated_task = build_task({**task.model_dump(), **updated_data})
+        updated_task = apply_task_update(task, updated_data)
         self._write_tasks(ctx, changed=[updated_task])
 
     @agent.processor(DeleteTaskRequest)
