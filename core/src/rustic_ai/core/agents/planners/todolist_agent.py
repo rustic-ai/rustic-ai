@@ -13,6 +13,7 @@ from rustic_ai.core.state.models import (
     StateUpdateResponse,
 )
 from rustic_ai.core.utils.json_utils import JsonDict
+from rustic_ai.core.utils.local_dates import ACCEPTED_WORDS, resolve_local_time
 
 
 class TaskStatus(StrEnum):
@@ -28,8 +29,9 @@ def new_task_id() -> str:
     return f"task_{uuid4().hex[:8]}"
 
 
-def utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+def local_now_iso() -> str:
+    """Now on the system clock, with the system's UTC offset, so the date is the user's."""
+    return datetime.now().astimezone().isoformat()
 
 
 def parse_task_time(value: str) -> datetime:
@@ -44,6 +46,24 @@ def parse_task_time(value: str) -> datetime:
     return parsed
 
 
+def read_task_time(value: Any, end_of_day: bool) -> Any:
+    """Keep an ISO 8601 value as written, and turn date words such as "friday" or
+    "tomorrow 5pm" into an ISO 8601 local time, so the model never works out dates."""
+    if not isinstance(value, str):
+        return value
+    try:
+        datetime.fromisoformat(value)
+        return value
+    except ValueError:
+        pass
+    resolved = resolve_local_time(value, end_of_day=end_of_day)
+    if resolved is None:
+        raise ValueError(
+            f"'{value}' is not a date. Use an ISO 8601 date like 2026-12-04, or words like {ACCEPTED_WORDS}."
+        )
+    return resolved.isoformat()
+
+
 def build_task(data: Dict[str, Any]) -> "Task":
     """Validate a task, turning validation errors into one readable sentence."""
     try:
@@ -56,7 +76,7 @@ def build_task(data: Dict[str, Any]) -> "Task":
 class Task(BaseModel):
     id: str = Field(default_factory=new_task_id)
     todo: str
-    start_time: str = Field(default_factory=utc_now_iso)
+    start_time: str = Field(default_factory=local_now_iso)
     deadline: Optional[str] = None
     depends_on: List[str] = []
     status: TaskStatus = TaskStatus.PENDING  # pending | in_progress | blocked | done | overdue
@@ -76,6 +96,16 @@ class Task(BaseModel):
         default_factory=dict,
         description="Aggregated results from completed dependencies, keyed by task_id",
     )
+
+    @field_validator("start_time", mode="before")
+    @classmethod
+    def read_start_time(cls, start_value):
+        return read_task_time(start_value, end_of_day=False)
+
+    @field_validator("deadline", mode="before")
+    @classmethod
+    def read_deadline(cls, deadline_value):
+        return read_task_time(deadline_value, end_of_day=True)
 
     @field_validator("start_time")
     @classmethod
@@ -98,8 +128,14 @@ class Task(BaseModel):
 class AddTaskRequest(BaseModel):
     id: Optional[str] = Field(default=None, description="Task ID. A new one is generated when missing or taken.")
     todo: str
-    start_time: Optional[str] = Field(default=None, description="ISO 8601 start time. Defaults to now.")
-    deadline: Optional[str] = Field(default=None)
+    start_time: Optional[str] = Field(
+        default=None,
+        description='ISO 8601 time, or the user\'s words such as "tomorrow 9am". Defaults to now.',
+    )
+    deadline: Optional[str] = Field(
+        default=None,
+        description='ISO 8601 date or time, or the user\'s words such as "friday" or "in 3 days".',
+    )
     depends_on: List[str] = Field(default_factory=list)
     correlation_id: Optional[str] = Field(default=None)
     metadata: Dict[str, Any] = Field(default_factory=dict)
@@ -108,8 +144,8 @@ class AddTaskRequest(BaseModel):
 class UpdateTaskRequest(BaseModel):
     id: str
     todo: Optional[str]
-    start_time: Optional[str] = Field(default=None)
-    deadline: Optional[str] = Field(default=None)
+    start_time: Optional[str] = Field(default=None, description='ISO 8601 time, or words such as "tomorrow 9am".')
+    deadline: Optional[str] = Field(default=None, description='ISO 8601 date or time, or words such as "friday".')
     depends_on: Optional[List[str]] = Field(default=None)
 
 
@@ -256,7 +292,7 @@ class TodoListAgent(Agent):
             {
                 "id": task_id,
                 "todo": ctx.payload.todo,
-                "start_time": ctx.payload.start_time or utc_now_iso(),
+                "start_time": ctx.payload.start_time or local_now_iso(),
                 "deadline": ctx.payload.deadline,
                 "depends_on": ctx.payload.depends_on,
                 "status": status,

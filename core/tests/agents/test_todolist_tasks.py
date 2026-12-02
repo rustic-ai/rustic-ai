@@ -1,5 +1,6 @@
 """Fast checks of the todo task model and how the agent saves tasks."""
 
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -40,8 +41,41 @@ def test_an_earlier_deadline_is_rejected_with_a_readable_reason():
 
 def test_an_unreadable_date_is_rejected_with_a_readable_reason():
     with pytest.raises(ValueError) as err:
-        build_task({"todo": "Buy milk", "start_time": "tomorrow"})
-    assert str(err.value) == "'tomorrow' is not an ISO 8601 date or time."
+        build_task({"todo": "Buy milk", "start_time": "whenever"})
+    assert str(err.value) == (
+        "'whenever' is not a date. Use an ISO 8601 date like 2026-12-04, "
+        "or words like today, tomorrow, friday, next friday or in 3 days."
+    )
+
+
+def test_date_words_are_stored_as_local_iso_times():
+    task = build_task({"todo": "Buy milk", "start_time": "today", "deadline": "friday"})
+    deadline = parse_task_time(task.deadline)
+    assert deadline.tzinfo is not None
+    assert deadline.weekday() == 4
+    assert (deadline.hour, deadline.minute, deadline.second) == (23, 59, 59)
+    assert 0 <= (deadline.date() - datetime.now().date()).days < 7
+    assert parse_task_time(task.start_time) == datetime.now().astimezone().replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+
+
+def test_a_deadline_with_a_time_keeps_it():
+    task = build_task({"todo": "Buy milk", "deadline": "tomorrow 5pm"})
+    deadline = parse_task_time(task.deadline)
+    assert deadline.date() == (datetime.now() + timedelta(days=1)).date()
+    assert (deadline.hour, deadline.minute) == (17, 0)
+
+
+def test_a_date_word_deadline_before_the_start_is_still_rejected():
+    with pytest.raises(ValueError) as err:
+        build_task({"todo": "Buy milk", "start_time": "tomorrow", "deadline": "today"})
+    assert str(err.value) == "The deadline must be after the start time."
+
+
+def test_the_default_start_time_is_local():
+    start = datetime.fromisoformat(Task(todo="a").start_time)
+    assert start.utcoffset() == datetime.now().astimezone().utcoffset()
 
 
 def test_each_task_gets_its_own_id_and_start_time():
