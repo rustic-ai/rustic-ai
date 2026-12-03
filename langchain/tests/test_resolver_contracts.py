@@ -47,3 +47,28 @@ def test_openai_embeddings_resolver_maps_local_compatible_configuration(monkeypa
         openai_api_base="http://localhost:55262/v1",
         openai_api_key="local-not-required",
     )
+
+
+def test_openai_embeddings_can_send_plain_text_to_compatible_servers(monkeypatch):
+    constructor = Mock(return_value=Mock())
+    monkeypatch.setattr(openai, "LangchainOAIE", constructor)
+
+    OpenAIEmbeddingsResolver(
+        model_name="rustic/bge-small-en-v1.5",
+        model_conf={
+            "openai_api_base": "http://localhost:55262/v1",
+            "openai_api_key": "local-not-required",
+            "check_embedding_ctx_length": False,
+        },
+    )
+
+    assert constructor.call_args.kwargs["check_embedding_ctx_length"] is False
+
+
+def test_openai_embeddings_leave_tokenizer_default_unset(monkeypatch):
+    constructor = Mock(return_value=Mock())
+    monkeypatch.setattr(openai, "LangchainOAIE", constructor)
+
+    OpenAIEmbeddingsResolver(model_name="text-embedding-3-small")
+
+    assert "check_embedding_ctx_length" not in constructor.call_args.kwargs
