@@ -350,6 +350,11 @@ class AgentSpec(BaseModel, Generic[APT]):
                     data["properties"] = cls._to_opaque_props(properties)
             elif not isinstance(properties, properties_type):
                 raise ValueError(f"Properties must be an instance of {properties_type}")
+        elif isinstance(properties, dict) and all(str(key).startswith("_") for key in properties):
+            # Keys starting with an underscore are reserved for launchers, such as the dependency
+            # profiles Forge records on agents with launch choices. Agents with properties drop
+            # them like any unknown key, so agents without properties accept and drop them too.
+            data["properties"] = BaseAgentProps()
         elif properties and type(properties) is not BaseAgentProps:
             raise ValueError(f"Agent {class_name} does not accept properties")
 
