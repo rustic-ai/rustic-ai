@@ -355,3 +355,52 @@ def test_guild_state_memories_rehydrate_typed_messages_without_mutating_state():
     assert prompt.model_dump()["messages"][0]["content"] == "Harbor budget is 42000"
     recalled[0].content = "changed"
     assert stored[0]["content"] == "Harbor budget is 42000"
+
+
+def test_history_based_memories_store_shows_other_agents_replies_as_named_user_turns(
+    build_message_from_payload, generator
+):
+    store = HistoryBasedMemoriesStore(text_only=True)
+    question = build_message_from_payload(
+        generator, ChatCompletionRequest(messages=[UserMessage(content="Why is the sky blue?")])
+    )
+    question.sender.name = "rohit"
+
+    def reply(agent_id: str, agent_name: str, text: str | None, explicit_name: str | None = None) -> str:
+        response = ChatCompletionResponse(
+            id=f"response-{agent_id}-{text}",
+            created=1,
+            model="test-model",
+            choices=[
+                Choice(
+                    finish_reason=FinishReason.stop,
+                    index=0,
+                    message=AssistantMessage(content=text, name=explicit_name),
+                )
+            ],
+        )
+        envelope = build_message_from_payload(generator, response)
+        envelope.sender.id = agent_id
+        envelope.sender.name = agent_name
+        return envelope.to_json()
+
+    recalled = store.recall(
+        agent=SimpleNamespace(id="model-agent-1"),
+        ctx=DummyCtx(
+            {
+                "enriched_history": [
+                    question.to_json(),
+                    reply("model-agent-1", "Model 1", "Air scatters blue light.", "Model 1"),
+                    reply("model-agent-2", "Model 2", "Blue light scatters most."),
+                    reply("model-agent-2", "Model 2", None),
+                ]
+            }
+        ),
+        context=[],
+    )
+
+    assert [(type(message).__name__, message.name, message.content) for message in recalled] == [
+        ("UserMessage", "rohit", "Why is the sky blue?"),
+        ("AssistantMessage", None, "Air scatters blue light."),
+        ("UserMessage", "Model 2", "Blue light scatters most."),
+    ]

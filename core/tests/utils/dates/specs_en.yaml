@@ -1,0 +1,447 @@
+# How English date phrases resolve, in the style of Recognizers-Text's spec files.
+#
+# Each group sets `now` (local wall clock), its `zone` and whether numeric dates are
+# month first. A case is [input, expected] or [input, start, end], or a mapping with
+# `input`, `expect` and optionally `anchor` and `offset`.
+#
+# Expected values:
+#   YYYY-MM-DD           the whole day (00:00:00 to 23:59:59)
+#   YYYY-MM-DD HH:MM     one moment
+#   two values           start and end; a date alone means its start or its end
+#   none                 no particular date (vague words)
+#   recurring            rejected as a repeating date
+#   error                rejected as not understood
+
+- name: The Todo Guild experiment, Wednesday afternoon
+  now: "2026-12-02 13:20"
+  cases:
+    # The 31 values Gemma 4 E2B sent with the copy-words prompt, plus its misses.
+    - ["friday", "2026-12-04"]
+    - ["tonight", "2026-12-02 20:00", "2026-12-02 23:59:59"]
+    - ["next friday", "2026-12-04"]
+    - ["the 1st", "2027-01-01"]
+    - ["Dec 15 at 3pm", "2026-12-15 15:00"]
+    - ["end of the week", "2026-12-04"]
+    - ["end of month", "2026-12-31"]
+    - ["this weekend", "2026-12-05", "2026-12-06"]
+    - ["in 2 weeks", "2026-12-16"]
+    - ["in 3 days", "2026-12-05"]
+    - ["3 days", "2026-12-05"]
+    - ["April 15", "2027-04-15"]
+    - ["EOD", "2026-12-02 23:59:59"]
+    - ["monday", "2026-12-07"]
+    - ["12/10", "2026-12-10"]
+    - ["tomorrow morning", "2026-12-03 08:00", "2026-12-03 12:00"]
+    - ["at 6", "2026-12-02 18:00"]
+    - ["end of Q1", "2027-03-31"]
+    - ["within 48 hours", "2026-12-04 13:20"]
+    - ["the 15th", "2026-12-15"]
+    - ["a week from friday", "2026-12-11"]
+    - ["the friday after next", "2026-12-11"]
+    - ["tonight 8:30", "2026-12-02 20:30"]
+    - ["next Tuesday noon", "2026-12-08 12:00"]
+    - ["half past three", "2026-12-02 15:30"]
+    - ["5 Jan", "2027-01-05"]
+    - ["wednesday 5pm", "2026-12-02 17:00"]
+    - ["monday first thing", "2026-12-07 08:00", "2026-12-07 12:00"]
+    - ["the end of next week", "2026-12-11"]
+    - ["2027-01-10", "2027-01-10"]
+    - ["this afternoon", "2026-12-02 12:00", "2026-12-02 16:00"]
+    - ["friday next week", "2026-12-11"]
+    - ["in a couple of days", "2026-12-04"]
+    - ["asap", "none"]
+    - ["every friday", "recurring"]
+    - ["blah", "error"]
+
+- name: Days and weekdays
+  now: "2026-12-02 13:20"
+  cases:
+    - ["by friday", "2026-12-04"]
+    - ["on fri", "2026-12-04"]
+    - ["due Friday", "2026-12-04"]
+    - ["FRIDAY", "2026-12-04"]
+    - ["this friday", "2026-12-04"]
+    - ["coming friday", "2026-12-04"]
+    - ["upcoming friday", "2026-12-04"]
+    - ["wed", "2026-12-02"]
+    - ["next wednesday", "2026-12-09"]
+    - ["last friday", "2026-11-27"]
+    - ["friday this week", "2026-12-04"]
+    - ["monday next week", "2026-12-07"]
+    - ["next week tuesday", "2026-12-08"]
+    - ["2 weeks from monday", "2026-12-21"]
+    - ["3 days after monday", "2026-12-10"]
+    - ["2 days before friday", "2026-12-02"]
+    - ["a week from tomorrow", "2026-12-10"]
+    - ["today", "2026-12-02"]
+    - ["tomorrow", "2026-12-03"]
+    - ["tmrw", "2026-12-03"]
+    - ["day after tomorrow", "2026-12-04"]
+    - ["the day after tomorrow", "2026-12-04"]
+    - ["yesterday", "2026-12-01"]
+    - ["now", "2026-12-02 13:20"]
+    - ["right now", "2026-12-02 13:20"]
+    - ["later today", "2026-12-02 13:20", "2026-12-02 23:59:59"]
+    - ["this morning", "2026-12-02 08:00", "2026-12-02 12:00"]
+    - ["this evening", "2026-12-02 16:00", "2026-12-02 20:00"]
+    - ["tomorrow night", "2026-12-03 20:00", "2026-12-03 23:59:59"]
+
+- name: Times
+  now: "2026-12-02 13:20"
+  cases:
+    - ["5pm", "2026-12-02 17:00"]
+    - ["5 pm", "2026-12-02 17:00"]
+    - ["5:30pm", "2026-12-02 17:30"]
+    - ["5.30 pm", "2026-12-02 17:30"]
+    - ["9 a.m.", "2026-12-03 09:00"]
+    - ["9am", "2026-12-03 09:00"]
+    - ["noon", "2026-12-03 12:00"]
+    - ["midday", "2026-12-03 12:00"]
+    - ["midnight", "2026-12-02 23:59:59"]
+    - ["17:00", "2026-12-02 17:00"]
+    - ["08:30", "2026-12-03 08:30"]
+    - ["8:30", "2026-12-02 20:30"]
+    - ["6 o'clock", "2026-12-02 18:00"]
+    - ["quarter to 5", "2026-12-02 16:45"]
+    - ["quarter past 4", "2026-12-02 16:15"]
+    - ["morning", "2026-12-03 08:00", "2026-12-03 12:00"]
+    - ["evening", "2026-12-02 16:00", "2026-12-02 20:00"]
+    - ["COB", "2026-12-02 17:00"]
+    - ["close of business", "2026-12-02 17:00"]
+    - ["end of day", "2026-12-02 23:59:59"]
+    - ["end of the day", "2026-12-02 23:59:59"]
+    - ["today 9am", "2026-12-02 09:00"]
+    - ["lunchtime", "2026-12-03 12:00", "2026-12-03 13:00"]
+
+- name: A date with a time
+  now: "2026-12-02 13:20"
+  cases:
+    - ["tomorrow 5pm", "2026-12-03 17:00"]
+    - ["5pm tomorrow", "2026-12-03 17:00"]
+    - ["by tomorrow at 5:30 p.m.", "2026-12-03 17:30"]
+    - ["friday 17:00", "2026-12-04 17:00"]
+    - ["friday noon", "2026-12-04 12:00"]
+    - ["friday midnight", "2026-12-04 23:59:59"]
+    - ["friday at 6", "2026-12-04 18:00"]
+    - ["friday at 9", "2026-12-04 09:00"]
+    - ["friday at 12", "2026-12-04 12:00"]
+    - ["friday 8 in the morning", "2026-12-04 08:00"]
+    - ["tomorrow evening at 7", "2026-12-03 19:00"]
+    - ["tonight at 9", "2026-12-02 21:00"]
+    - ["monday 7", "2026-12-07 19:00"]
+    - ["this evening 7", "2026-12-02 19:00"]
+    - ["12/10 5pm", "2026-12-10 17:00"]
+    - ["dec 15 eod", "2026-12-15 23:59:59"]
+    - ["end of week 5pm", "2026-12-04 17:00"]
+    - ["tomorrow afternoon", "2026-12-03 12:00", "2026-12-03 16:00"]
+    - ["friday cob", "2026-12-04 17:00"]
+
+- name: Durations and the past
+  now: "2026-12-02 13:20"
+  cases:
+    - ["in 30 minutes", "2026-12-02 13:50"]
+    - ["in an hour", "2026-12-02 14:20"]
+    - ["in half an hour", "2026-12-02 13:50"]
+    - ["in 2 hours", "2026-12-02 15:20"]
+    - ["in 2h", "2026-12-02 15:20"]
+    - ["in two hours", "2026-12-02 15:20"]
+    - ["2 days from now", "2026-12-04"]
+    - ["in a few days", "2026-12-05"]
+    - ["in a fortnight", "2026-12-16"]
+    - ["in a week", "2026-12-09"]
+    - ["in a month", "2027-01-02"]
+    - ["in 2 months", "2027-02-02"]
+    - ["in a year", "2027-12-02"]
+    - ["after 3 days", "2026-12-05"]
+    - ["within 3 days", "2026-12-05"]
+    - ["2 days ago", "2026-11-30"]
+    - ["an hour ago", "2026-12-02 12:20"]
+
+- name: Periods
+  now: "2026-12-02 13:20"
+  cases:
+    - ["next week", "2026-12-07", "2026-12-11"]
+    - ["this week", "2026-12-02", "2026-12-04"]
+    - ["early next week", "2026-12-07", "2026-12-08"]
+    - ["mid next week", "2026-12-09"]
+    - ["middle of next week", "2026-12-09"]
+    - ["end of next week", "2026-12-11"]
+    - ["rest of the week", "2026-12-02", "2026-12-04"]
+    - ["eow", "2026-12-04"]
+    - ["sometime next week", "2026-12-07", "2026-12-11"]
+    - ["weekend", "2026-12-05", "2026-12-06"]
+    - ["next weekend", "2026-12-05", "2026-12-06"]
+    - ["end of the weekend", "2026-12-06"]
+    - ["last week", "2026-11-23", "2026-11-27"]
+    - ["this month", "2026-12-02", "2026-12-31"]
+    - ["next month", "2027-01-01", "2027-01-31"]
+    - ["end of next month", "2027-01-31"]
+    - ["beginning of next month", "2027-01-01", "2027-01-10"]
+    - ["start of next month", "2027-01-01", "2027-01-10"]
+    - ["early next month", "2027-01-01", "2027-01-10"]
+    - ["mid month", "2026-12-15"]
+    - ["middle of the month", "2026-12-15"]
+    - ["late this month", "2026-12-21", "2026-12-31"]
+    - ["eom", "2026-12-31"]
+    - ["month end", "2026-12-31"]
+    - ["this quarter", "2026-12-02", "2026-12-31"]
+    - ["next quarter", "2027-01-01", "2027-03-31"]
+    - ["end of the quarter", "2026-12-31"]
+    - ["eoq", "2026-12-31"]
+    - ["Q2", "2027-04-01", "2027-06-30"]
+    - ["end of Q4", "2026-12-31"]
+    - ["Q1 2028", "2028-01-01", "2028-03-31"]
+    - ["first quarter", "2027-01-01", "2027-03-31"]
+    - ["end of the year", "2026-12-31"]
+    - ["eoy", "2026-12-31"]
+    - ["year end", "2026-12-31"]
+    - ["this year", "2026-12-02", "2026-12-31"]
+    - ["next year", "2027-01-01", "2027-12-31"]
+    - ["december", "2026-12-02", "2026-12-31"]
+    - ["january", "2027-01-01", "2027-01-31"]
+    - ["by march", "2027-03-01", "2027-03-31"]
+    - ["end of january", "2027-01-31"]
+    - ["mid january", "2027-01-15"]
+    - ["december 2027", "2027-12-01", "2027-12-31"]
+
+- name: Holidays and calendar dates
+  now: "2026-12-02 13:20"
+  cases:
+    - ["christmas", "2026-12-25"]
+    - ["xmas", "2026-12-25"]
+    - ["before christmas", "2026-12-25"]
+    - ["christmas eve", "2026-12-24"]
+    - ["new year's eve", "2026-12-31"]
+    - ["nye", "2026-12-31"]
+    - ["new year's day", "2027-01-01"]
+    - ["halloween", "2027-10-31"]
+    - ["valentine's day", "2027-02-14"]
+    - ["christmas 2027", "2027-12-25"]
+    - ["Dec 15", "2026-12-15"]
+    - ["December 15th", "2026-12-15"]
+    - ["15 Dec", "2026-12-15"]
+    - ["15th of December", "2026-12-15"]
+    - ["dec 15 2027", "2027-12-15"]
+    - ["Dec 15, 2027", "2027-12-15"]
+    - ["Dec 1", "2027-12-01"]
+    - ["Dec 2", "2026-12-02"]
+    - ["feb 29", "2028-02-29"]
+    - ["the 31st", "2026-12-31"]
+    - ["the 3rd", "2026-12-03"]
+    - ["on the 2nd", "2026-12-02"]
+    - ["13/12", "2026-12-13"]
+    - ["1/5", "2027-01-05"]
+    - ["12/10/2027", "2027-12-10"]
+    - ["12/10/27", "2027-12-10"]
+
+- name: Numeric dates, day first
+  now: "2026-12-02 13:20"
+  month_first: false
+  cases:
+    - ["12/10", "2027-10-12"]
+    - ["1/5", "2027-05-01"]
+    - ["13/12", "2026-12-13"]
+    - ["12/13", "2026-12-13"]
+    - ["10.12.2027", "2027-12-10"]
+
+- name: Shifts
+  now: "2026-12-02 13:20"
+  cases:
+    - ["+2 days", "2026-12-04 13:20"]
+    - {input: "+2 days", anchor: "2026-12-04 23:59:59", expect: "2026-12-06 23:59:59"}
+    - {input: "+2d", anchor: "2026-12-04 23:59:59", expect: "2026-12-06 23:59:59"}
+    - {input: "push it back 2 days", anchor: "2026-12-04 23:59:59", expect: "2026-12-06 23:59:59"}
+    - {input: "postpone by a week", anchor: "2026-12-04 23:59:59", expect: "2026-12-11 23:59:59"}
+    - {input: "2 days later", anchor: "2026-12-04 23:59:59", expect: "2026-12-06 23:59:59"}
+    - {input: "bring it forward 1 day", anchor: "2026-12-04 23:59:59", expect: "2026-12-03 23:59:59"}
+    - {input: "1 day earlier", anchor: "2026-12-04 23:59:59", expect: "2026-12-03 23:59:59"}
+    - {input: "-1 day", anchor: "2026-12-04 23:59:59", expect: "2026-12-03 23:59:59"}
+    - {input: "delay by 3 hours", anchor: "2026-12-04 23:59:59", expect: "2026-12-05 02:59:59"}
+    - {input: "push back a month", anchor: "2027-01-31 17:00", expect: "2027-02-28 17:00"}
+
+- name: No date, repeats and rejects
+  now: "2026-12-02 13:20"
+  cases:
+    - ["soon", "none"]
+    - ["someday", "none"]
+    - ["later", "none"]
+    - ["whenever", "none"]
+    - ["no rush", "none"]
+    - ["eventually", "none"]
+    - ["as soon as possible", "none"]
+    - ["ASAP!", "none"]
+    - ["tbd", "none"]
+    - ["sometime", "none"]
+    - ["fridays", "recurring"]
+    - ["daily", "recurring"]
+    - ["weekly", "recurring"]
+    - ["every day", "recurring"]
+    - ["each monday", "recurring"]
+    - ["every other week", "recurring"]
+    - ["on weekdays", "recurring"]
+    - ["mondays at 9", "recurring"]
+    - ["Dec 15 blah", "error"]
+    - ["fridayish", "error"]
+    - ["the 32nd", "error"]
+    - ["feb 30", "error"]
+    - ["13/13", "error"]
+    - ["33/12", "error"]
+    - ["next blursday", "error"]
+    - ["", "error"]
+    - ["25:00", "error"]
+    - ["13pm", "error"]
+    - ["friday or monday", "error"]
+    - ["thursday's meeting", "error"]
+    - ["2 days before", "error"]
+    - ["next", "error"]
+    - ["2026-13-45", "error"]
+
+- name: Weekdays from a Monday
+  now: "2026-12-07 10:00"
+  cases:
+    - ["friday", "2026-12-11"]
+    - ["next friday", "2026-12-11"]
+    - ["monday", "2026-12-07"]
+    - ["next monday", "2026-12-14"]
+    - ["friday after next", "2026-12-18"]
+    - ["friday next week", "2026-12-18"]
+    - ["weekend", "2026-12-12", "2026-12-13"]
+    - ["end of the week", "2026-12-11"]
+
+- name: Weekdays from a Tuesday
+  now: "2026-12-08 10:00"
+  cases:
+    - ["friday", "2026-12-11"]
+    - ["next friday", "2026-12-11"]
+    - ["monday", "2026-12-14"]
+    - ["next monday", "2026-12-14"]
+    - ["friday after next", "2026-12-18"]
+    - ["friday next week", "2026-12-18"]
+    - ["weekend", "2026-12-12", "2026-12-13"]
+    - ["end of the week", "2026-12-11"]
+
+- name: Weekdays from a Wednesday
+  now: "2026-12-09 10:00"
+  cases:
+    - ["friday", "2026-12-11"]
+    - ["next friday", "2026-12-11"]
+    - ["monday", "2026-12-14"]
+    - ["next monday", "2026-12-14"]
+    - ["friday after next", "2026-12-18"]
+    - ["friday next week", "2026-12-18"]
+    - ["weekend", "2026-12-12", "2026-12-13"]
+    - ["end of the week", "2026-12-11"]
+
+- name: Weekdays from a Thursday
+  now: "2026-12-10 10:00"
+  cases:
+    - ["friday", "2026-12-11"]
+    - ["next friday", "2026-12-11"]
+    - ["monday", "2026-12-14"]
+    - ["next monday", "2026-12-14"]
+    - ["friday after next", "2026-12-18"]
+    - ["friday next week", "2026-12-18"]
+    - ["weekend", "2026-12-12", "2026-12-13"]
+    - ["end of the week", "2026-12-11"]
+
+- name: Weekdays from a Friday
+  now: "2026-12-11 10:00"
+  cases:
+    - ["friday", "2026-12-11"]
+    - ["next friday", "2026-12-18"]
+    - ["monday", "2026-12-14"]
+    - ["next monday", "2026-12-14"]
+    - ["friday after next", "2026-12-25"]
+    - ["friday next week", "2026-12-18"]
+    - ["weekend", "2026-12-12", "2026-12-13"]
+    - ["end of the week", "2026-12-11"]
+
+- name: Weekdays from a Saturday
+  now: "2026-12-12 10:00"
+  cases:
+    - ["friday", "2026-12-18"]
+    - ["next friday", "2026-12-18"]
+    - ["monday", "2026-12-14"]
+    - ["next monday", "2026-12-14"]
+    - ["friday after next", "2026-12-25"]
+    - ["friday next week", "2026-12-18"]
+    - ["weekend", "2026-12-12", "2026-12-13"]
+    - ["end of the week", "2026-12-13"]
+    - ["next weekend", "2026-12-19", "2026-12-20"]
+    - ["this week", "2026-12-12", "2026-12-13"]
+    - ["next week", "2026-12-14", "2026-12-18"]
+    - ["last weekend", "2026-12-05", "2026-12-06"]
+
+- name: Weekdays from a Sunday
+  now: "2026-12-13 10:00"
+  cases:
+    - ["friday", "2026-12-18"]
+    - ["next friday", "2026-12-18"]
+    - ["monday", "2026-12-14"]
+    - ["next monday", "2026-12-14"]
+    - ["friday after next", "2026-12-25"]
+    - ["friday next week", "2026-12-18"]
+    - ["weekend", "2026-12-13", "2026-12-13"]
+    - ["end of the week", "2026-12-13"]
+
+- name: Late in the evening
+  now: "2026-12-02 22:00"
+  cases:
+    - ["at 6", "2026-12-03 06:00"]
+    - ["8:30", "2026-12-03 08:30"]
+    - ["5pm", "2026-12-03 17:00"]
+    - ["11pm", "2026-12-02 23:00"]
+    - ["10pm", "2026-12-03 22:00"]
+    - ["morning", "2026-12-03 08:00", "2026-12-03 12:00"]
+    - ["tonight", "2026-12-02 20:00", "2026-12-02 23:59:59"]
+    - ["eod", "2026-12-02 23:59:59"]
+
+- name: New Year's Eve
+  now: "2026-12-31 20:00"
+  cases:
+    - ["tomorrow", "2027-01-01"]
+    - ["friday", "2027-01-01"]
+    - ["next month", "2027-01-01", "2027-01-31"]
+    - ["end of month", "2026-12-31"]
+    - ["jan 1", "2027-01-01"]
+    - ["the 1st", "2027-01-01"]
+    - ["next week", "2027-01-04", "2027-01-08"]
+    - ["end of the week", "2027-01-01"]
+    - ["in a month", "2027-01-31"]
+    - ["end of the year", "2026-12-31"]
+    - ["next year", "2027-01-01", "2027-12-31"]
+    - ["at 9", "2026-12-31 21:00"]
+
+- name: The last day of January
+  now: "2027-01-31 10:00"
+  cases:
+    - ["in a month", "2027-02-28"]
+    - ["next month", "2027-02-01", "2027-02-28"]
+    - ["the 31st", "2027-01-31"]
+    - ["the 30th", "2027-03-30"]
+    - ["end of month", "2027-01-31"]
+    - ["this week", "2027-01-31", "2027-01-31"]
+    - ["next weekend", "2027-02-06", "2027-02-07"]
+    - ["friday", "2027-02-05"]
+
+- name: A leap year
+  now: "2028-02-28 09:00"
+  cases:
+    - ["tomorrow", "2028-02-29"]
+    - ["feb 29", "2028-02-29"]
+    - ["the 29th", "2028-02-29"]
+    - ["end of month", "2028-02-29"]
+    - ["in a year", "2029-02-28"]
+
+- name: Daylight saving starts on Sunday 14 March 2027
+  now: "2027-03-12 10:00"
+  cases:
+    - {input: "monday 9am", expect: "2027-03-15 09:00", offset: "-07:00"}
+    - {input: "today 9am", expect: "2027-03-12 09:00", offset: "-08:00"}
+    - {input: "in 3 days", expect: "2027-03-15", offset: "-07:00"}
+
+- name: Daylight saving ends on Sunday 7 November 2027
+  now: "2027-11-05 10:00"
+  cases:
+    - {input: "monday 9am", expect: "2027-11-08 09:00", offset: "-08:00"}
+    - {input: "tomorrow 9am", expect: "2027-11-06 09:00", offset: "-07:00"}

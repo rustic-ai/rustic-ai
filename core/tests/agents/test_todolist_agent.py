@@ -12,6 +12,7 @@ from rustic_ai.core.agents.planners.todolist_agent import (
     GetTaskRequest,
     ListTasksRequest,
     NextTaskRequest,
+    TaskChangedResponse,
     TaskStatus,
     TodoListAgent,
     UpdateStatusRequest,
@@ -1046,3 +1047,63 @@ class TestTodoListGuild:
         tasks = response.payload["tasks"]
         assert sorted(t["todo"] for t in tasks) == ["Book flights", "Buy milk", "Write the release notes"]
         assert len({t["id"] for t in tasks}) == 3
+
+    @pytest.mark.asyncio
+    async def test_every_write_replies_with_the_changed_task(self, todolist_guild: Guild):
+        """Add, update, status change and delete each reply once, so the caller knows the change was made."""
+        generator = GemstoneGenerator(23)
+        probe_spec = (
+            AgentBuilder(ProbeAgent)
+            .set_id("test_agent_writes")
+            .set_name("Test Agent Writes")
+            .set_description("A test probe agent for write replies")
+            .add_additional_topic(GuildTopics.SYSTEM_TOPIC)
+            .add_additional_topic(UserProxyAgent.BROADCAST_TOPIC)
+            .add_additional_topic(UserProxyAgent.get_user_notifications_topic("test_user_writes"))
+            .build_spec()
+        )
+        probe_agent: ProbeAgent = todolist_guild._add_local_agent(probe_spec)  # type: ignore
+        probe_agent.publish_dict(
+            topic=GuildTopics.SYSTEM_TOPIC,
+            payload=UserAgentCreationRequest(user_id="test_user_writes", user_name="test_user_writes").model_dump(),
+            format=UserAgentCreationRequest,
+        )
+        await asyncio.sleep(2)
+
+        async def write(request) -> dict:
+            probe_agent.clear_messages()
+            probe_agent.publish(
+                topic=UserProxyAgent.get_user_inbox_topic("test_user_writes"),
+                payload=Message(
+                    id_obj=generator.get_id(Priority.NORMAL),
+                    topics="default_topic",
+                    payload=request.model_dump(),
+                    format=get_qualified_class_name(type(request)),
+                    sender=AgentTag(id="test_agent_writes"),
+                ),
+            )
+            reply = await self.wait_for_message(probe_agent, lambda m: "TaskChangedResponse" in m.format)
+            await asyncio.sleep(1)
+            replies = [m for m in probe_agent.get_messages() if "TaskChangedResponse" in m.format]
+            assert len(replies) == 1
+            return TaskChangedResponse.model_validate(reply.payload).model_dump()
+
+        added = await write(AddTaskRequest(id="task_w1", todo="Water the plants"))
+        assert added["action"] == "added" and added["task"]["todo"] == "Water the plants"
+
+        updated = await write(UpdateTaskRequest(id="task_w1", todo="Water the garden"))
+        assert updated["action"] == "updated" and updated["task"]["todo"] == "Water the garden"
+
+        # Found by the user's words; repeating them as the name is not a rename.
+        moved = await write(UpdateTaskRequest(id="the garden task", todo="the garden task", deadline="+1 day"))
+        assert moved["task"]["id"] == "task_w1" and moved["task"]["todo"] == "Water the garden"
+
+        started = await write(UpdateStatusRequest(id="task_w1", status=TaskStatus.IN_PROGRESS))
+        assert started["action"] == "updated" and started["task"]["status"] == "in_progress"
+
+        done = await write(UpdateStatusRequest(id="task_w1", status=TaskStatus.DONE))
+        assert done["action"] == "updated" and done["task"]["status"] == "done"
+        assert any("TaskCompletedEvent" in m.format for m in probe_agent.get_messages())
+
+        deleted = await write(DeleteTaskRequest(id="task_w1"))
+        assert deleted["action"] == "deleted" and deleted["task"]["id"] == "task_w1"
