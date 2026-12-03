@@ -12,6 +12,7 @@ from rustic_ai.core.agents.planners.todolist_agent import (
     TodoListAgent,
     apply_task_update,
     build_task,
+    find_task,
     parse_task_time,
 )
 from rustic_ai.core.state.models import StateOwner, StateUpdateFormat
@@ -115,6 +116,54 @@ def test_an_update_moves_the_tasks_own_deadline():
     assert apply_task_update(stored, {"deadline": "no rush"}).deadline == stored.deadline
 
 
+def _appointment(days: int = 5, hour: int = 10) -> Task:
+    start = (datetime.now().astimezone() + timedelta(days=days)).replace(hour=hour, minute=0, second=0, microsecond=0)
+    return build_task({"todo": "Dentist appointment", "start_time": start.isoformat()})
+
+
+@pytest.mark.parametrize("field", ["deadline", "start_time"])
+def test_a_shift_moves_an_appointment_without_giving_it_a_deadline(field):
+    # Models send "+2 days" as a deadline even for an appointment, which has only a start.
+    stored = _appointment()
+    moved = apply_task_update(stored, {field: "+2 days"})
+    assert parse_task_time(moved.start_time) == parse_task_time(stored.start_time) + timedelta(days=2)
+    assert moved.deadline is None
+
+
+def test_a_new_date_without_a_time_keeps_the_appointments_time():
+    stored = _appointment()
+    moved = parse_task_time(apply_task_update(stored, {"start_time": "next tuesday"}).start_time).astimezone()
+    assert moved.weekday() == 1 and (moved.hour, moved.minute) == (10, 0)
+    assert apply_task_update(stored, {"start_time": "next tuesday 3pm"}).start_time.startswith(
+        moved.date().isoformat() + "T15:00"
+    )
+
+
+def test_a_new_date_without_a_time_keeps_the_deadlines_time():
+    deadline = (datetime.now().astimezone() + timedelta(days=1)).replace(hour=9, minute=0, second=0, microsecond=0)
+    stored = build_task({"todo": "Team meeting prep", "deadline": deadline.isoformat()})
+    moved = parse_task_time(apply_task_update(stored, {"deadline": "next friday"}).deadline).astimezone()
+    assert moved.weekday() == 4 and (moved.hour, moved.minute) == (9, 0)
+
+
+def test_a_new_date_for_an_appointment_moves_it():
+    # "move the dentist appointment to next tuesday" arrives as a deadline.
+    moved = apply_task_update(_appointment(), {"deadline": "next tuesday"})
+    start = parse_task_time(moved.start_time).astimezone()
+    assert moved.deadline is None and start.weekday() == 1 and start.hour == 10
+
+
+def test_a_first_deadline_is_due_at_the_end_of_the_day():
+    # A task added a while ago has a past start; its time of day is not the user's.
+    stored = build_task(
+        {"todo": "Call mom", "start_time": (datetime.now().astimezone() - timedelta(hours=3)).isoformat()}
+    )
+    due = parse_task_time(apply_task_update(stored, {"deadline": "friday"}).deadline).astimezone()
+    assert due.weekday() == 4 and (due.hour, due.minute, due.second) == (23, 59, 59)
+    started = parse_task_time(apply_task_update(stored, {"start_time": "next monday"}).start_time).astimezone()
+    assert (started.hour, started.minute) == (0, 0)
+
+
 def test_the_default_start_time_is_local():
     start = datetime.fromisoformat(Task(todo="a").start_time)
     assert start.utcoffset() == datetime.now().astimezone().utcoffset()
@@ -182,4 +231,57 @@ def test_a_missing_task_is_reported_by_id():
     agent = agent_with_state({"tasks": {}})
     with pytest.raises(ValueError) as err:
         agent._find_task("no-such-task")
-    assert str(err.value) == "Task no-such-task was not found."
+    assert str(err.value) == "No task matches 'no-such-task'. Ask the user which task they mean, by its name."
+
+
+def _board():
+    names = ["Buy groceries", "Team meeting prep", "Client meeting notes", "Call mom", "Call mom and dad"]
+    return [build_task({"id": f"task_{i}", "todo": name}) for i, name in enumerate(names)]
+
+
+@pytest.mark.parametrize(
+    "words, task_id",
+    [
+        ("task_0", "task_0"),
+        ("buy groceries", "task_0"),
+        ("the groceries task", "task_0"),
+        ("Grocery", "task_0"),
+        ("client meeting", "task_2"),
+        ("call mom", "task_3"),
+        ("Call mom and dad", "task_4"),
+    ],
+)
+def test_a_task_is_found_by_its_id_or_the_users_words(words, task_id):
+    assert find_task(_board(), words).id == task_id
+
+
+def test_words_that_fit_several_tasks_name_them_so_the_user_can_choose():
+    with pytest.raises(ValueError) as err:
+        find_task(_board(), "the meeting")
+    assert '"Team meeting prep" (task_1' in str(err.value) and '"Client meeting notes" (task_2' in str(err.value)
+
+
+@pytest.mark.parametrize("words", ["the gym task", "task", "task_99"])
+def test_words_that_fit_no_task_are_an_error(words):
+    with pytest.raises(ValueError, match="No task matches"):
+        find_task(_board(), words)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"start_time": "by tomorrow 9am"},
+        {"start_time": "by tomorrow 9am", "deadline": "by tomorrow 9am"},
+        {"start_time": "due tomorrow 9am", "deadline": "tomorrow 9am"},
+    ],
+)
+def test_a_start_time_phrased_as_a_due_date_is_the_deadline(fields):
+    task = build_task({"todo": "Send invoice", **fields})
+    due = parse_task_time(task.deadline).astimezone()
+    assert due.date() == (datetime.now().astimezone() + timedelta(days=1)).date() and due.hour == 9
+    assert abs(parse_task_time(task.start_time) - datetime.now().astimezone()) < timedelta(minutes=1)
+
+
+def test_a_start_time_with_its_own_deadline_is_kept():
+    task = build_task({"todo": "Report", "start_time": "monday", "deadline": "by friday"})
+    assert parse_task_time(task.start_time).astimezone().weekday() == 0

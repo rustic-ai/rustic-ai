@@ -133,3 +133,10 @@ def resolve(
     if span is None:
         raise DateNotUnderstood(text.strip())
     return cal.Span(cal.localize(span.start, zone), cal.localize(span.end, zone), span.floating)
+
+
+def is_shift(text: str) -> bool:
+    """True when ``text`` moves a date ("+2 days", "push back a week") instead of naming one."""
+    if not isinstance(text, str) or _iso(text.strip()):
+        return False
+    return grammar.parse_shift(grammar.normalize(text)) is not None
