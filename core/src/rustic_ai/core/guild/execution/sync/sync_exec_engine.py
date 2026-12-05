@@ -29,6 +29,7 @@ class SyncExecutionEngine(ExecutionEngine):
         client_type: Type[Client] = SimpleClient,
         client_properties: Dict[str, Any] = {},
         default_topic: str = "default_topic",
+        launch_id: Optional[str] = None,
     ) -> Optional[Agent]:
         """
         Instantiates a SynchronousAgentWrapper to handle the agent's initialization with the message bus, then runs the agent synchronously.
@@ -54,6 +55,7 @@ class SyncExecutionEngine(ExecutionEngine):
             client_type=client_type,
             client_properties=client_properties,
             organization_id=self.organization_id,
+            launch_id=launch_id,
         )
 
         # Add the agent to the tracker
@@ -62,8 +64,14 @@ class SyncExecutionEngine(ExecutionEngine):
 
         self.owned_agents.append((guild_id, agent_spec.id))
 
-        # Execute the agent using the wrapper
-        return agent_wrapper.run()
+        # Execute the agent using the wrapper. A failed launch leaves nothing running or tracked.
+        try:
+            return agent_wrapper.run()
+        except BaseException:
+            self.agent_tracker.remove_agent(guild_id, agent_spec.id)
+            if (guild_id, agent_spec.id) in self.owned_agents:
+                self.owned_agents.remove((guild_id, agent_spec.id))
+            raise
 
     def get_agents_in_guild(self, guild_id: str) -> Dict[str, AgentSpec]:
         """

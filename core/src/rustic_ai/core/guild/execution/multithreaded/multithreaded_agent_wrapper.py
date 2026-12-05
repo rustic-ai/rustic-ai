@@ -8,8 +8,9 @@ class MultiThreadedAgentWrapper(AgentWrapper):
     An implementation of AgentWrapper that runs the agent in a separate thread.
     """
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, on_failure=None, **kwargs):
         super().__init__(*args, **kwargs)
+        self._on_failure = on_failure
         self.initialization_complete = threading.Event()
         self.agent_thread = None
 
@@ -25,8 +26,15 @@ class MultiThreadedAgentWrapper(AgentWrapper):
         """
         Internal method that initializes the agent and signals completion.
         """
-        self.initialize_agent()
-        self.initialization_complete.set()
+        try:
+            self.initialize_agent()
+        except BaseException:
+            # The wrapper already published a typed launch failure; the engine forgets the agent.
+            if self._on_failure is not None:
+                self._on_failure(self)
+            return
+        finally:
+            self.initialization_complete.set()
 
     def shutdown(self) -> None:
         """

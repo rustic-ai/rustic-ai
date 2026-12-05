@@ -51,10 +51,12 @@ class RayAgentWrapper(AgentWrapper):
             guild_spec, agent_spec, messaging_config, machine_id, client_type, client_properties, organization_id
         )
 
-    def run(self) -> None:
+    def run(self, launch_id: Optional[str] = None) -> None:
         """
         Initializes the agent with Messaging and its client, then runs the agent asynchronously using Ray.
         """
+        if launch_id:
+            self.launch_id = launch_id
 
         try:
             # Perform common initialization tasks
@@ -70,6 +72,7 @@ class RayAgentWrapper(AgentWrapper):
             self._is_running = True
 
         except Exception as e:
+            # initialize_agent already published a typed launch failure for this launch.
             logging.error(f"Error initializing agent {self.agent_spec.name}: {e}", exc_info=True)
             ray.actor.exit_actor()
 

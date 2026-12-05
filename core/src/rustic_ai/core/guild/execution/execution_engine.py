@@ -27,6 +27,7 @@ class ExecutionEngine(ABC):
         client_type: Type[Client] = SimpleClient,
         client_properties: Dict[str, Any] = {},
         default_topic: str = "default_topic",
+        launch_id: Optional[str] = None,
     ) -> Optional[Agent]:
         """
         Runs an agent by handling its initialization with the message bus.
@@ -40,6 +41,12 @@ class ExecutionEngine(ABC):
             client_type: The type of client to use for the agent.
             client_properties: Properties to initialize the client with.
             default_topic: The default topic to subscribe to.
+            launch_id: Identifies this launch in the agent's launch events and heartbeats. The
+                engine mints one if none is given.
+
+        If the agent fails to start, its wrapper publishes a typed AgentLaunchEvent on the
+        guild's lifecycle topic, whatever the engine. After a failed launch, is_agent_running
+        returns False, and stop_agent is a no-op for an agent that isn't running.
         """
         pass  # pragma: no cover
 

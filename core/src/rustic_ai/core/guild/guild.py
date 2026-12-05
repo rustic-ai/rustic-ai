@@ -1,3 +1,4 @@
+import inspect
 import logging
 from textwrap import dedent
 from typing import Any, Dict, List, Optional, Type
@@ -10,6 +11,15 @@ from rustic_ai.core.messaging import MessagingConfig, SimpleClient
 from rustic_ai.core.messaging.core.client import Client
 from rustic_ai.core.messaging.core.message import RoutingSlip
 from rustic_ai.core.utils.class_utils import create_execution_engine
+
+
+def _accepts_launch_id(engine: ExecutionEngine) -> bool:
+    """Engines written before launch ids existed don't take the argument; they still work."""
+    try:
+        params = inspect.signature(engine.run_agent).parameters
+    except (TypeError, ValueError):  # pragma: no cover
+        return False
+    return "launch_id" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
 class Guild:
@@ -67,15 +77,21 @@ class Guild:
         self._agents_by_id[agent_spec.id] = agent_spec
         self._agents_by_name[agent_spec.name] = agent_spec
 
-    def launch_agent(self, agent_spec: AgentSpec, execution_engine: Optional[ExecutionEngine] = None):
+    def launch_agent(
+        self,
+        agent_spec: AgentSpec,
+        execution_engine: Optional[ExecutionEngine] = None,
+        launch_id: Optional[str] = None,
+    ):
         """
         Adds an agent to the guild and uses the execution engine to run it.
 
         Parameters:
             agent_spec: The agent to add and run.
+            launch_id: Identifies this launch in the agent's launch events and heartbeats.
         """
         assert isinstance(agent_spec, AgentSpec), "agent_spec must be an instance of AgentSpec"
-        self._internal_add_agent(agent_spec, execution_engine)
+        self._internal_add_agent(agent_spec, execution_engine, launch_id=launch_id)
 
     def register_or_launch_agent(self, agent_spec: AgentSpec):
         """
@@ -104,7 +120,10 @@ class Guild:
         return self._internal_add_agent(agent_spec, execution_engine)
 
     def _internal_add_agent(
-        self, agent_spec: AgentSpec, execution_engine: Optional[ExecutionEngine] = None
+        self,
+        agent_spec: AgentSpec,
+        execution_engine: Optional[ExecutionEngine] = None,
+        launch_id: Optional[str] = None,
     ) -> Optional[Agent]:
         self.register_agent(agent_spec)
         # Increment the machine ID for unique ID generation
@@ -129,6 +148,9 @@ class Guild:
         # Check if the agent is already running before running it
         if not execution_engine.is_agent_running(guild_id=self.id, agent_id=agent_spec.id):
             try:
+                run_kwargs: Dict[str, Any] = {}
+                if _accepts_launch_id(execution_engine):
+                    run_kwargs["launch_id"] = launch_id
                 agent = execution_engine.run_agent(
                     agent_spec=agent_spec,
                     guild_spec=self.to_spec(),
@@ -137,6 +159,7 @@ class Guild:
                     client_type=self.client_type,
                     client_properties=self.client_properties,
                     default_topic=self.DEFAULT_TOPIC,
+                    **run_kwargs,
                 )
                 logging.info(f"Agent {agent_spec.name} started successfully")
 

@@ -1,7 +1,7 @@
 from datetime import datetime
 from enum import Enum
 import logging
-from typing import Dict
+from typing import Dict, List, Optional
 
 from pydantic import (
     BaseModel,
@@ -12,6 +12,7 @@ from pydantic import (
     field_serializer,
 )
 
+from rustic_ai.core.agents.system.launch import AgentLaunchFailure
 from rustic_ai.core.guild import agent
 from rustic_ai.core.guild.dsl import GuildTopics
 from rustic_ai.core.utils.basic_class_utils import get_qualified_class_name
@@ -41,6 +42,10 @@ class Heartbeat(BaseModel):
     checkstatus: HeartbeatStatus
     responsetime: datetime = Field(default_factory=datetime.now)
     checkmeta: Dict[str, JsonValue] = {}
+    # The launch this heartbeat belongs to. A heartbeat from another launch of the same agent is stale.
+    launch_id: Optional[str] = None
+    # Set by the guild manager when the agent's launch failed or is being retried.
+    failure: Optional[AgentLaunchFailure] = None
 
     @field_serializer("checktime")
     def serialize_checktime(self, v: datetime, info: SerializationInfo) -> str:
@@ -53,13 +58,20 @@ class Heartbeat(BaseModel):
 
 class AgentsHealthReport(BaseModel):
     agents: Dict[str, Heartbeat] = Field(default_factory=dict)
+    # Agents that belong to one user (their proxies). Each user's client checks its own; one user's
+    # proxy doesn't decide the guild's health for everyone.
+    user_agents: List[str] = Field(default_factory=list)
 
     @computed_field  # type: ignore[misc]
     @property
     def guild_health(self) -> HeartbeatStatus:
-        if not self.agents:
+        excluded = set(self.user_agents)
+        statuses = [hb.checkstatus for agent_id, hb in self.agents.items() if agent_id not in excluded]
+        if not statuses:
+            # A guild whose only members are user proxies: fall back to them, as before.
+            statuses = [hb.checkstatus for hb in self.agents.values()]
+        if not statuses:
             return HeartbeatStatus.UNKNOWN
-        statuses = [agent.checkstatus for agent in self.agents.values()]
         if all(status == HeartbeatStatus.OK for status in statuses):
             return HeartbeatStatus.OK
         if any(status == HeartbeatStatus.ERROR for status in statuses):
@@ -76,7 +88,7 @@ class AgentsHealthReport(BaseModel):
 
     @field_serializer("agents")
     def serialize_agents(self, v: Dict[str, Heartbeat], info: SerializationInfo) -> Dict[str, JsonValue]:
-        return {k: v.model_dump() for k, v in v.items()}
+        return {k: v.model_dump(mode="json") for k, v in v.items()}
 
 
 class HealthConstants:
@@ -119,7 +131,12 @@ class HealthMixin:
 
             checkmeta["observed_latency"] = msg_latency
 
-        return Heartbeat(checktime=checktime, checkstatus=status, checkmeta=checkmeta)
+        return Heartbeat(
+            checktime=checktime,
+            checkstatus=status,
+            checkmeta=checkmeta,
+            launch_id=getattr(self, "_launch_id", None),
+        )
 
     @agent.processor(
         agent.SelfReadyNotification,

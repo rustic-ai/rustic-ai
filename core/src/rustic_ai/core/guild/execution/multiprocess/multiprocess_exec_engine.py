@@ -23,6 +23,7 @@ def multiprocess_wrapper_runner(
     process_ready_event: EventType,
     shutdown_event: EventType,
     organization_id: Optional[str] = None,
+    launch_id: Optional[str] = None,
 ):
     """
     Function that runs in the child process to execute the wrapper.
@@ -53,6 +54,7 @@ def multiprocess_wrapper_runner(
             client_type=client_type,
             client_properties=client_properties,
             organization_id=organization_id,
+            launch_id=launch_id,
         )
 
         # Set the shutdown event for the wrapper
@@ -115,6 +117,7 @@ class MultiProcessExecutionEngine(ExecutionEngine):
         client_type: Type[Client] = SimpleClient,
         client_properties: Dict[str, Any] = {},
         default_topic: str = "default_topic",
+        launch_id: Optional[str] = None,
     ) -> Optional[Agent]:
         """
         Creates and runs an agent in a separate process.
@@ -166,6 +169,7 @@ class MultiProcessExecutionEngine(ExecutionEngine):
                     process_ready_event,
                     shutdown_event,
                     self.organization_id,
+                    launch_id,
                 ),
                 name=f"Agent-{actual_spec.id}",
             )
@@ -194,6 +198,7 @@ class MultiProcessExecutionEngine(ExecutionEngine):
                 client_type=client_type,
                 client_properties=client_properties,
                 organization_id=self.organization_id,
+                launch_id=launch_id,
             )
             tracking_wrapper.process = process
 

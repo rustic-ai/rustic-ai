@@ -392,8 +392,10 @@ class TestGuildBuilder:
             GuildTopics.SYSTEM_TOPIC,
             HealthConstants.HEARTBEAT_TOPIC,
             GuildTopics.GUILD_STATUS_TOPIC,
+            GuildTopics.AGENT_LIFECYCLE_TOPIC,
         ]
-        assert guild_manager_agent_spec.properties
+        # The manager reads the guild's spec from the store; its properties carry no copy of it.
+        assert set(guild_manager_agent_spec.properties.model_dump()) == {"database_url", "organization_id"}
         assert guild_manager_agent_spec.listen_to_default_topic is False
         assert guild_manager_agent_spec.act_only_when_tagged is False
 
@@ -569,6 +571,7 @@ class TestGuildBuilder:
                 GuildTopics.SYSTEM_TOPIC,
                 HealthConstants.HEARTBEAT_TOPIC,
                 GuildTopics.GUILD_STATUS_TOPIC,
+                GuildTopics.AGENT_LIFECYCLE_TOPIC,
             ]
             assert guild_manager_agent_spec.properties
             assert guild_manager_agent_spec.listen_to_default_topic is False
@@ -629,7 +632,8 @@ class TestGuildBuilder:
         assert user_agent_creation_response.user_id == "test_user"
         assert user_agent_creation_response.agent_id
         assert user_agent_creation_response.status_code == 201
-        assert user_agent_creation_response.status == "Agent created successfully"
+        # A 201 means the launch was requested; whether it started arrives in health reports.
+        assert user_agent_creation_response.status == "Agent launch requested"
         assert user_agent_creation_response.topic == "user:test_user"
 
         probe_agent.clear_messages()

@@ -249,6 +249,8 @@ class GuildModel(SQLModel, table=True):
     spec_data: Optional[dict] = Field(default=None, sa_column=Column(MutableDict.as_mutable(JSON(none_as_null=True))))
     # Use GuildStatus enum to ensure valid status values
     status: str = Field(default=GuildStatus.UNKNOWN)
+    # Why the guild is in ERROR, when a launch failure put it there (an AgentLaunchFailure as JSON).
+    last_error: Optional[dict] = Field(default=None, sa_column=Column(JSON(none_as_null=True)))
     routes: list[GuildRoutes] = Relationship(
         back_populates="guild",
         sa_relationship_kwargs={"cascade": "all", "lazy": "joined", "order_by": "GuildRoutes.position, GuildRoutes.id"},
@@ -374,6 +376,8 @@ class AgentModel(SQLModel, table=True):
     position: int = Field(default=0, nullable=False, sa_column_kwargs={"server_default": "0"})
 
     status: str = Field(default=AgentStatus.PENDING_LAUNCH)
+    # The agent's last launch failure (an AgentLaunchFailure as JSON); cleared by a new launch.
+    last_error: Optional[dict] = Field(default=None, sa_column=Column(JSON(none_as_null=True)))
 
     @classmethod
     def get_by_id(cls, session, guild_id: str, agent_id: str) -> Optional["AgentModel"]:

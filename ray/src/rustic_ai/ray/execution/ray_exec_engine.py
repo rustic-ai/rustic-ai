@@ -33,6 +33,7 @@ class RayExecutionEngine(ExecutionEngine):
         client_type: Type[Client] = SimpleClient,
         client_properties: Dict[str, Any] = {},
         default_topic: str = "default_topic",
+        launch_id: Optional[str] = None,
     ) -> Optional[Agent]:
         """
         Wraps the agent in a RayAgentWrapper and runs it asynchronously using Ray.
@@ -69,7 +70,8 @@ class RayExecutionEngine(ExecutionEngine):
             )
 
         agent_wrapper = ray.get_actor(name=agent_spec.id, namespace=self._get_namespace())
-        actor = agent_wrapper.run.remote()  # type: ignore
+        # Named actors are reused across launches, so the launch id goes with each run, not the constructor.
+        actor = agent_wrapper.run.remote(launch_id=launch_id)  # type: ignore
 
         if guild_id not in self.agent_wrappers:
             self.agent_wrappers[guild_id] = {}
@@ -120,14 +122,20 @@ class RayExecutionEngine(ExecutionEngine):
         """
         Stops the agent with the given ID in the guild with the given ID.
         """
-        agent_wrapper = ray.get_actor(name=agent_id, namespace=self._get_namespace())  # type: ignore
+        # Idempotent: an agent that never started, or already stopped, has no actor left.
+        try:
+            agent_wrapper = ray.get_actor(name=agent_id, namespace=self._get_namespace())  # type: ignore
+        except ValueError:
+            agent_wrapper = None
         if agent_wrapper is not None:
-            if self._is_rustic_agent(agent_wrapper):
-                ray.get(agent_wrapper.shutdown.remote())
-                ray.kill(agent_wrapper, no_restart=True)
-
-            del self.agent_wrappers[guild_id][agent_id]
-            del self.agent_actors[guild_id][agent_id]
+            try:
+                if self._is_rustic_agent(agent_wrapper):
+                    ray.get(agent_wrapper.shutdown.remote())
+                    ray.kill(agent_wrapper, no_restart=True)
+            except ray.exceptions.RayActorError:
+                pass
+        self.agent_wrappers.get(guild_id, {}).pop(agent_id, None)
+        self.agent_actors.get(guild_id, {}).pop(agent_id, None)
 
     def _is_rustic_agent(self, agent_wrapper) -> bool:
         if (
