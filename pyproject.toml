@@ -62,7 +62,7 @@ tomlkit = "^0.15.3"
 fakeredis = "^2.41.0"
 # api-server dev dependencies
 pytest-asyncio = "^1.5.0"
-httpx = "^0.28.1"
+httpx = "^0.29.0"
 flaky = "^3.8.1"
 pytest-xdist = "^3.8.0"
 rusticai-testing = { path = "./testing", develop = true }
