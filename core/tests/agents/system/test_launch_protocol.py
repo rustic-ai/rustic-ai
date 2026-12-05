@@ -507,6 +507,9 @@ class TestGuildManagerLaunches:
             assert failure.reason == LaunchFailureReason.AGENT_INIT_FAILED and failure.terminal
             assert _wait_for(lambda: _row(database, guild.id, "echo").status == AgentStatus.RUNNING)
             assert _wait_for(lambda: _guild_row(database, guild.id).status == GuildStatus.ERROR)
+            # One agent's failure isn't the manager's: its own row says it runs.
+            manager_row = _row(database, guild.id, GuildHelper.get_manager_agent_id(guild.id))
+            assert manager_row.status == AgentStatus.RUNNING and manager_row.last_error is None
 
             # The next report (any heartbeat triggers one) carries the failure.
             probe.clear_messages()
@@ -781,6 +784,44 @@ def test_manager_launch_failure_marks_the_guild(database, org_id, monkeypatch):
     row = _guild_row(database, spec_id)
     assert row.status == GuildStatus.ERROR
     assert AgentLaunchFailure.model_validate(row.last_error).terminal
+
+
+def test_failed_relaunch_marks_the_manager_row(database, org_id, monkeypatch):
+    builder = _builder().add_agent_spec(_spec(EchoAgent, "echo"))
+    guild = builder.bootstrap(database, org_id)
+    manager_id = GuildHelper.get_manager_agent_id(guild.id)
+    try:
+        assert _wait_for(lambda: _row(database, guild.id, manager_id).status == AgentStatus.RUNNING)
+    finally:
+        guild.shutdown()
+
+    original = Guild.launch_agent
+
+    def fail_manager(self, agent_spec, *args, **kwargs):
+        if agent_spec.id == manager_id:
+            raise RuntimeError("manager cannot start")
+        return original(self, agent_spec, *args, **kwargs)
+
+    monkeypatch.setattr(Guild, "launch_agent", fail_manager)
+    with pytest.raises(RuntimeError):
+        builder.bootstrap(database, org_id)
+    manager_row = _row(database, guild.id, manager_id)
+    assert manager_row.status == AgentStatus.ERROR
+    failure = AgentLaunchFailure.model_validate(manager_row.last_error)
+    assert failure.terminal
+    assert failure == AgentLaunchFailure.model_validate(_guild_row(database, guild.id).last_error)
+
+
+def test_manager_row_says_running_once_the_manager_is_up(database, org_id):
+    guild = _builder().add_agent_spec(_spec(EchoAgent, "echo")).bootstrap(database, org_id)
+    try:
+        manager_id = GuildHelper.get_manager_agent_id(guild.id)
+        assert _wait_for(lambda: _row(database, guild.id, manager_id).status == AgentStatus.RUNNING)
+        assert _row(database, guild.id, manager_id).last_error is None
+        assert _wait_for(lambda: _row(database, guild.id, "echo").status == AgentStatus.RUNNING)
+        assert _wait_for(lambda: _guild_row(database, guild.id).status == GuildStatus.RUNNING)
+    finally:
+        guild.shutdown()
 
 
 def test_missing_last_error_columns_are_added(tmp_path):

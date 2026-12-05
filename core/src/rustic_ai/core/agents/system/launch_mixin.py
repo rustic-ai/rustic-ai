@@ -151,6 +151,11 @@ class GuildLaunchMixin:
     def _ensure_agent_row(self, agent_spec: AgentSpec) -> None:
         raise NotImplementedError
 
+    def _mark_self_running(self) -> None:
+        """Record the manager's own row as running. No heartbeat ever records it: the manager
+        doesn't receive its own, and it isn't in the guild's health."""
+        self._store_status(self.id, AgentStatus.RUNNING, None, last_error=None)
+
     def _store_status(
         self,
         agent_id: str,

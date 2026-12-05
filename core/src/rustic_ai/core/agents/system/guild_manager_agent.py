@@ -236,9 +236,10 @@ class GuildManagerAgent(Agent[GuildManagerAgentProps], GuildLaunchMixin):
             guild_spec = guild_model.to_guild_spec()
 
         logging.info(f"Guild Manager is launching guild {self.guild_id}")
+        self._ensure_agent_row(self.get_spec())
+        self._mark_self_running()
         if not self._launch_agents(ctx, guild_spec, self.organization_id):
             return
-        self._ensure_agent_row(self.get_spec())
         self._publish_health(ctx)
 
         # Already-running agents answer with a heartbeat.

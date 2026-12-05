@@ -848,7 +848,7 @@ class GuildBuilder:
         except Exception as e:
             guild.shutdown()
             logging.error(f"Error launching GuildManagerAgent: {e}")
-            GuildHelper.record_manager_launch_failure(guild_spec.id, metastore_database_url, e)
+            GuildHelper.record_manager_launch_failure(guild_spec.id, metastore_database_url, e, manager_id=manager_id)
             raise e
 
 
@@ -919,16 +919,19 @@ class GuildHelper:
         return changed
 
     @staticmethod
-    def record_manager_launch_failure(guild_id: str, database_url: str, error: BaseException) -> None:
-        """The manager can't record its own launch failure; bootstrap records it on the guild."""
+    def record_manager_launch_failure(
+        guild_id: str, database_url: str, error: BaseException, manager_id: Optional[str] = None
+    ) -> None:
+        """The manager can't record its own launch failure; bootstrap records it on the guild and
+        on the manager's row."""
         from datetime import datetime
 
         from sqlmodel import Session
 
         from rustic_ai.core.agents.system.launch import AgentLaunchFailure
         from rustic_ai.core.guild.execution.agent_wrapper import classify_launch_failure
-        from rustic_ai.core.guild.metastore import GuildModel, Metastore
-        from rustic_ai.core.guild.metastore.models import GuildStatus
+        from rustic_ai.core.guild.metastore import AgentModel, GuildModel, Metastore
+        from rustic_ai.core.guild.metastore.models import AgentStatus, GuildStatus
 
         try:
             with Session(Metastore.get_engine(database_url)) as session:
@@ -936,8 +939,7 @@ class GuildHelper:
                 if guild_model is None:
                     return
                 reason = classify_launch_failure(error)
-                guild_model.status = GuildStatus.ERROR
-                guild_model.last_error = AgentLaunchFailure(
+                failure = AgentLaunchFailure(
                     launch_id="",
                     reason=reason,
                     terminal=True,
@@ -945,7 +947,14 @@ class GuildHelper:
                     at=datetime.now(),
                     source="rustic_ai.core",
                 ).model_dump(mode="json")
+                guild_model.status = GuildStatus.ERROR
+                guild_model.last_error = failure
                 session.add(guild_model)
+                manager_row = AgentModel.get_by_id(session, guild_id, manager_id) if manager_id else None
+                if manager_row is not None and manager_row.status != AgentStatus.DELETED:
+                    manager_row.status = AgentStatus.ERROR
+                    manager_row.last_error = failure
+                    session.add(manager_row)
                 session.commit()
         except Exception:  # pragma: no cover - never mask the launch error
             logging.exception("Could not record the guild manager's launch failure")
