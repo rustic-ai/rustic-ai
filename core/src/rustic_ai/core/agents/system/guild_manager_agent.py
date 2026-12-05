@@ -270,24 +270,17 @@ class GuildManagerAgent(Agent[GuildManagerAgentProps], GuildLaunchMixin):
         if self.guild is None:
             raise RuntimeError("Guild is not initialized")
 
-        if not self._add_agent(aar.agent_spec, ctx):
-            failure = self.launch_tracker.failure(aar.agent_spec.id)
-            ctx.send_error(
-                ErrorMessage(
-                    agent_type=self.get_qualified_class_name(),
-                    error_type="AGENT_LAUNCH_FAILED",
-                    error_message=failure.message if failure else f"Agent {aar.agent_spec.id} could not start",
+        # Whoever asked hears the outcome (ready, or why not) once it is known.
+        self._remember_launch_request(aar.agent_spec.id, ctx.message)
+        if self._add_agent(aar.agent_spec, ctx):
+            ctx.send(
+                AgentLaunchResponse(
+                    agent_id=aar.agent_spec.id,
+                    agent_name=aar.agent_spec.name,
+                    status_code=201,
+                    status="Agent launch requested",
                 )
             )
-            self._announce_guild_refresh(ctx)
-            return
-
-        agent_addition_response = AgentLaunchResponse(
-            agent_id=aar.agent_spec.id,
-            status_code=201,
-            status="Agent launched successfully",
-        )
-        ctx.send(agent_addition_response)
 
         # Announce Guild refresh to all agents
         self._announce_guild_refresh(ctx)
@@ -325,8 +318,7 @@ class GuildManagerAgent(Agent[GuildManagerAgentProps], GuildLaunchMixin):
                 )
                 return
 
-        # Update health state to indicate removal (optional, or just rely on spec refresh)
-        # self.state_manager.update_state(...)
+        self._forget_agent_health(ctx, rar.agent_id)
 
         agent_removal_response = AgentRemovalResponse(
             agent_id=rar.agent_id,

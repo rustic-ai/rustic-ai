@@ -455,13 +455,17 @@ class TestGuildBuilder:
         time.sleep(1.0)  # Wait for messaging backend
 
         probe_agent_messages = probe_agent.get_messages()
-        assert len(probe_agent_messages) == 3
+        # The response, then (once the agent is up) the launch's outcome.
+        responses = [
+            m for m in probe_agent_messages if m.format == get_qualified_class_name(AgentLaunchResponse)
+        ]
+        assert len(responses) == 1
 
-        agent_launch_response = AgentLaunchResponse.model_validate(probe_agent_messages[2].payload)
+        agent_launch_response = AgentLaunchResponse.model_validate(responses[0].payload)
 
         assert agent_launch_response.agent_id
         assert agent_launch_response.status_code == 201
-        assert agent_launch_response.status == "Agent launched successfully"
+        assert agent_launch_response.status == "Agent launch requested"
 
         probe_agent.clear_messages()
 

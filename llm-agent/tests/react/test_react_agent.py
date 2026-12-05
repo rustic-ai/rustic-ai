@@ -772,6 +772,48 @@ class TestReActAgent:
         assert error.body == {"error": {"code": "insufficient_quota"}}
         assert error.request_messages[0].content == "PRIVATE_USER_PROMPT"
 
+    def test_rejected_key_is_reported_to_the_guild_and_the_requester(self, generator, build_message_from_payload):
+        agent_spec: AgentSpec = (
+            AgentBuilder(ReActAgent)
+            .set_id("react_agent")
+            .set_name("ReAct Agent")
+            .set_description("A ReAct agent for testing")
+            .set_properties(ReActAgentConfig(model="test-model", toolset=CalculatorToolset()))
+            .build_spec()
+        )
+        agent, results = wrap_agent_for_testing(
+            agent_spec,
+            dependency_map={
+                "llm": DependencySpec(
+                    class_name="rustic_ai.litellm.agent_ext.llm.LiteLLMResolver",
+                    properties={"model": "test-model"},
+                )
+            },
+        )
+        provider_error = openai.AuthenticationError(
+            "invalid x-api-key",
+            response=httpx.Response(401, request=httpx.Request("POST", "https://provider.invalid/chat")),
+            body=None,
+        )
+
+        with (
+            patch.object(agent, "_call_llm_direct", side_effect=provider_error),
+            patch("rustic_ai.llm_agent.react.react_agent.report_rejected_credentials") as report,
+        ):
+            agent._on_message(
+                build_message_from_payload(
+                    generator,
+                    ChatCompletionRequest(messages=[UserMessage(content="hello")]),
+                )
+            )
+
+        # The requester still gets the error; the guild hears whose credentials were rejected.
+        assert [r.format.rsplit(".", 1)[-1] for r in results] == ["ChatCompletionError"]
+        report.assert_called_once()
+        _, status_code, message = report.call_args.args
+        assert status_code == 401 and message == "invalid x-api-key"
+        assert report.call_args.kwargs == {"dependency_key": "llm"}
+
     @pytest.mark.parametrize(
         ("provider_error", "expected_status"),
         [

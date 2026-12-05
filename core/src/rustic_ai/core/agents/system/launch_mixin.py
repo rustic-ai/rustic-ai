@@ -13,10 +13,14 @@ from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional
 
 from rustic_ai.core.agents.commons.message_formats import ErrorMessage
 from rustic_ai.core.agents.system.launch import (
+    AgentCredentialEvent,
     AgentLaunchEvent,
     AgentLaunchFailure,
     AgentLaunchPhase,
+    AgentLaunchResult,
+    CredentialNeed,
     LaunchDeadlineCheck,
+    LaunchFailureReason,
     RetryAgentLaunchRequest,
     RetryAgentLaunchResponse,
 )
@@ -25,6 +29,7 @@ from rustic_ai.core.agents.system.launch_tracker import (
     LaunchTracker,
 )
 from rustic_ai.core.agents.system.models import (
+    AgentLaunchRequest,
     ConflictResponse,
     UserAgentCreationRequest,
     UserAgentCreationResponse,
@@ -33,7 +38,7 @@ from rustic_ai.core.agents.utils.user_proxy_agent import (
     UserProxyAgent,
     UserProxyAgentProps,
 )
-from rustic_ai.core.guild.agent import ProcessContext, processor
+from rustic_ai.core.guild.agent import ProcessContext, ProcessorHelper, processor
 from rustic_ai.core.guild.agent_ext.mixins.health import (
     AgentsHealthReport,
     Heartbeat,
@@ -43,9 +48,11 @@ from rustic_ai.core.guild.builders import AgentBuilder, GuildBuilder
 from rustic_ai.core.guild.dsl import AgentSpec, GuildSpec, GuildTopics
 from rustic_ai.core.guild.execution.agent_wrapper import classify_launch_failure
 from rustic_ai.core.guild.metastore.models import AgentStatus, GuildStatus
+from rustic_ai.core.messaging.core.message import Message
 from rustic_ai.core.state.models import (
     StateFetchRequest,
     StateOwner,
+    StateUpdateFormat,
     StateUpdateRequest,
 )
 from rustic_ai.core.utils.basic_class_utils import get_qualified_class_name
@@ -96,6 +103,9 @@ class GuildLaunchMixin:
         self._is_shutdown = False
         self._deadline_timers: Dict[str, threading.Timer] = {}
         self.launch_triggered = False
+        # The AgentLaunchRequest each requested agent's outcome answers. Kept after a failure, so
+        # the outcome of a retry reaches whoever asked; dropped once the agent is up or removed.
+        self._pending_launch_replies: Dict[str, Message] = {}
         deadline_seconds = guild_spec.properties.get("launch_deadline_seconds")
         self.launch_tracker = LaunchTracker(
             timedelta(seconds=float(deadline_seconds)) if deadline_seconds else DEFAULT_LAUNCH_DEADLINE
@@ -269,22 +279,53 @@ class GuildLaunchMixin:
             reason = classify_launch_failure(error)
             logging.error(f"Agent {agent_spec.id} failed to launch ({reason.value}): {error}")
             # The wrapper usually reported this already; the tracker applies it once.
-            self._apply_launch_event(
+            self._apply_failure(
                 ctx,
-                AgentLaunchEvent(
-                    guild_id=self.guild_id,
-                    agent_id=agent_spec.id,
-                    launch_id=launch_id,
-                    phase=AgentLaunchPhase.FAILED,
-                    reason=reason,
-                    terminal=True,
-                    message=f"{agent_spec.name} could not start: {type(error).__name__}: {error}"[:500],
-                    source="guild_manager",
-                ),
+                agent_spec,
+                launch_id,
+                reason,
+                f"{agent_spec.name} could not start: {type(error).__name__}: {error}",
             )
             return False
         self._schedule_deadline(agent_spec.id, launch_id)
         return True
+
+    def _apply_failure(
+        self,
+        ctx: Optional[ProcessContext],
+        agent_spec: AgentSpec,
+        launch_id: str,
+        reason: LaunchFailureReason,
+        message: str,
+        missing_credentials: Iterable[CredentialNeed] = (),
+    ) -> None:
+        self._apply_launch_event(
+            ctx,
+            AgentLaunchEvent(
+                guild_id=self.guild_id,
+                agent_id=agent_spec.id,
+                launch_id=launch_id,
+                phase=AgentLaunchPhase.FAILED,
+                reason=reason,
+                terminal=True,
+                message=message[:500],
+                missing_credentials=list(missing_credentials),
+                source="guild_manager",
+            ),
+        )
+
+    def _fail_launch(
+        self,
+        ctx: Optional[ProcessContext],
+        agent_spec: AgentSpec,
+        reason: LaunchFailureReason,
+        message: str,
+        missing_credentials: Iterable[CredentialNeed] = (),
+    ) -> None:
+        """Record a launch that fails before it starts (its credentials are missing, say)."""
+        self._cancel_deadline(agent_spec.id)
+        launch_id = self.launch_tracker.begin(agent_spec.id, datetime.now())
+        self._apply_failure(ctx, agent_spec, launch_id, reason, message, missing_credentials)
 
     def _stop_agent_quietly(self, agent_id: str) -> None:
         if self.guild is None:
@@ -343,6 +384,7 @@ class GuildLaunchMixin:
         logging.error(f"Agent {check.agent_id} did not start before its launch deadline")
         self._stop_agent_quietly(check.agent_id)
         self._record(ctx, check.agent_id, heartbeat)
+        self._on_launch_outcome(check.agent_id, heartbeat.failure)
 
     # -- recording status -----------------------------------------------------------------------
 
@@ -437,6 +479,8 @@ class GuildLaunchMixin:
         if heartbeat.checkstatus == HeartbeatStatus.ERROR:
             self._cancel_deadline(event.agent_id)
         self._record(ctx, event.agent_id, heartbeat)
+        if heartbeat.failure is not None and heartbeat.failure.terminal:
+            self._on_launch_outcome(event.agent_id, heartbeat.failure)
 
     # -- protocol messages ----------------------------------------------------------------------
 
@@ -462,13 +506,42 @@ class GuildLaunchMixin:
         agent_id = ctx.message.sender.id
         if not self.launch_tracker.accept_heartbeat(agent_id, heartbeat):
             logging.info(
-                f"Ignoring a heartbeat from {agent_id} of launch {heartbeat.launch_id}: not its current launch"
+                f"Ignoring a heartbeat from {agent_id} of launch {heartbeat.launch_id}: "
+                "not its current launch, or its failure stands until a retry"
             )
             return
         previous = self._previous_status(agent_id)
         self._cancel_deadline(agent_id)
         self._record(ctx, agent_id, heartbeat)
+        if self._row_status(heartbeat.checkstatus) == AgentStatus.RUNNING:
+            self._on_launch_outcome(agent_id, None)
         self._on_agent_heartbeat(ctx, agent_id, previous, heartbeat)
+
+    @processor(
+        AgentCredentialEvent,
+        predicate=lambda self, msg: msg.topic_published_to == GuildTopics.AGENT_LIFECYCLE_TOPIC,
+    )
+    def on_agent_credential_event(self, ctx: ProcessContext[AgentCredentialEvent]) -> None:
+        """A running agent's report that a provider rejected its credentials.
+
+        The agent can't work until its credentials are fixed and it restarts, so it is recorded as
+        failed; a retry restarts it.
+        """
+        event = ctx.payload
+        if event.guild_id != self.guild_id or event.agent_id == self.id or ctx.message.sender.id != event.agent_id:
+            return
+        if not self._is_member(event.agent_id):
+            return
+        what = f"its {event.dependency_key} credentials" if event.dependency_key else "its credentials"
+        verb = "expired" if event.reason == LaunchFailureReason.CREDENTIAL_EXPIRED else "were rejected"
+        # The provider's own text can echo the request, so only its status code is kept.
+        message = f"{what[0].upper()}{what[1:]} {verb}" + (f" (HTTP {event.status_code})" if event.status_code else "")
+        heartbeat = self.launch_tracker.fail_running(
+            event.agent_id, LaunchFailureReason(event.reason), message, datetime.now()
+        )
+        if heartbeat is None:
+            return
+        self._record(ctx, event.agent_id, heartbeat)
 
     def _health_ids(self) -> List[str]:
         state = self.state_manager.get_state(
@@ -526,6 +599,62 @@ class GuildLaunchMixin:
             retried.append(agent_id)
 
         ctx.send(RetryAgentLaunchResponse(retried=retried, refused=refused))
+        self._publish_health(ctx)
+
+    # -- answering launch requests --------------------------------------------------------------
+
+    def _remember_launch_request(self, agent_id: str, message: Message) -> None:
+        """Answer this AgentLaunchRequest with the agent's outcome once it is known."""
+        self._pending_launch_replies[agent_id] = message
+
+    def _on_launch_outcome(self, agent_id: str, failure: Optional[AgentLaunchFailure]) -> None:
+        """Send the outcome of a requested launch to whoever requested it, along the request's routes.
+
+        Launch facts carry no routing slip of their own, so the reply is sent in the context of the
+        stored request: its thread, routing slip and session state.
+        """
+        message = self._pending_launch_replies.get(agent_id)
+        if message is None:
+            return
+        if failure is None:
+            del self._pending_launch_replies[agent_id]
+        spec = self.guild.get_agent(agent_id) if self.guild is not None else None
+        result = AgentLaunchResult(
+            agent_id=agent_id,
+            agent_name=spec.name if spec is not None else None,
+            launch_id=self.launch_tracker.current_launch(agent_id) or None,
+            outcome="failed" if failure is not None else "ready",
+            failure=failure,
+        )
+        try:
+            cls = type(self)
+            ctx = self._make_process_context(  # type: ignore[attr-defined]
+                message,
+                "launch_agent",
+                AgentLaunchRequest,
+                ProcessorHelper.get_on_send_fixtures(cls),
+                ProcessorHelper.get_on_error_fixtures(cls),
+                ProcessorHelper.get_message_mod_fixtures(cls),
+            )
+            ctx.send(result)
+        except Exception:
+            logging.exception(f"Could not send the launch outcome of {agent_id}")
+
+    def _forget_agent_health(self, ctx: ProcessContext, agent_id: str) -> None:
+        """Drop a removed agent from the guild's health, so its failure no longer counts."""
+        self._pending_launch_replies.pop(agent_id, None)
+        if agent_id in self._health_ids():
+            pointer = "/" + agent_id.replace("~", "~0").replace("/", "~1")
+            self.state_manager.update_state(
+                StateUpdateRequest(
+                    state_owner=StateOwner.GUILD,
+                    guild_id=self.guild_id,
+                    agent_id=self.id,
+                    update_path="agents.health",
+                    update_format=StateUpdateFormat.JSON_PATCH,
+                    state_update={"operations": [{"op": "remove", "path": pointer}]},
+                )
+            )
         self._publish_health(ctx)
 
     # -- users' proxies -------------------------------------------------------------------------

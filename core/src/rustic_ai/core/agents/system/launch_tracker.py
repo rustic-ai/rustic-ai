@@ -12,12 +12,16 @@ from rustic_ai.core.agents.system.launch import (
     AgentLaunchEvent,
     AgentLaunchFailure,
     AgentLaunchPhase,
+    CredentialNeed,
     LaunchFailureReason,
     new_launch_id,
 )
 from rustic_ai.core.guild.agent_ext.mixins.health import Heartbeat, HeartbeatStatus
 
 DEFAULT_LAUNCH_DEADLINE = timedelta(minutes=15)
+
+# Failures of an agent that is still running: its own heartbeats keep coming, and must not clear them.
+RUNNING_AGENT_FAILURES = frozenset({LaunchFailureReason.CREDENTIAL_REJECTED, LaunchFailureReason.CREDENTIAL_EXPIRED})
 
 # How many forgotten launch ids are remembered per agent, so their late events stay dropped.
 _FORGOTTEN_PER_AGENT = 8
@@ -169,6 +173,9 @@ class LaunchTracker:
         record = self._records.get(agent_id)
         if record is None:
             return True
+        if record.failure is not None and record.failure.reason in RUNNING_AGENT_FAILURES:
+            # Alive, but unable to work until its credentials are fixed and it is restarted.
+            return False
         if heartbeat.launch_id is not None and record.launch_id:
             if heartbeat.launch_id != record.launch_id or record.failed_terminally:
                 return False
@@ -176,6 +183,38 @@ class LaunchTracker:
         record.failure = None
         record.phase = AgentLaunchPhase.READY
         return True
+
+    def fail_running(
+        self,
+        agent_id: str,
+        reason: LaunchFailureReason,
+        message: str,
+        now: datetime,
+        missing_credentials: Iterable[CredentialNeed] = (),
+    ) -> Optional[Heartbeat]:
+        """Record a terminal failure of an agent that is running (its credentials were rejected).
+
+        None if the agent has already failed terminally: the first failure stands until a retry.
+        """
+        record = self._records.get(agent_id)
+        if record is None:
+            record = LaunchRecord(launch_id="", started_at=now, deadline_at=None, phase=AgentLaunchPhase.READY)
+            self._records[agent_id] = record
+        if record.failed_terminally:
+            return None
+        record.deadline_at = None
+        record.phase = AgentLaunchPhase.CRASHED
+        record.failure = AgentLaunchFailure(
+            launch_id=record.launch_id,
+            reason=reason,
+            terminal=True,
+            lifecycle="crashed",
+            message=message,
+            missing_credentials=list(missing_credentials),
+            at=now,
+            source="guild_manager",
+        )
+        return self._heartbeat(agent_id, HeartbeatStatus.ERROR, record, now)
 
     # -- deadline -----------------------------------------------------------------------------
 

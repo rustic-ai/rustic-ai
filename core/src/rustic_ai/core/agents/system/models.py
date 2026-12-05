@@ -2,6 +2,7 @@ from typing import List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from rustic_ai.core.agents.system.launch import AgentLaunchResult  # noqa: F401  (re-exported)
 from rustic_ai.core.guild import AgentSpec
 from rustic_ai.core.guild.dsl import GuildSpec
 from rustic_ai.core.messaging.core.message import RoutingRule
@@ -55,6 +56,7 @@ class AgentLaunchResponse(BaseModel):
     agent_id: str
     status_code: int
     status: str
+    agent_name: Optional[str] = None
 
 
 class AgentListRequest(BaseModel):

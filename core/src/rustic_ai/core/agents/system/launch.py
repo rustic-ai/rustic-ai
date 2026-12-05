@@ -52,6 +52,8 @@ class LaunchFailureReason(str, Enum):
     LAUNCH_DEADLINE_EXCEEDED = "launch_deadline_exceeded"
     SPAWN_REJECTED = "spawn_rejected"
     INTERNAL_ERROR = "internal_error"
+    CREDENTIAL_REJECTED = "credential_rejected"
+    CREDENTIAL_EXPIRED = "credential_expired"
 
 
 # Failures that can't clear without someone acting. Everything else is retried by the runtime
@@ -61,6 +63,8 @@ TERMINAL_REASONS: FrozenSet[LaunchFailureReason] = frozenset(
         LaunchFailureReason.LAUNCH_CONFIG_TOO_LARGE,
         LaunchFailureReason.AGENT_CLASS_NOT_FOUND,
         LaunchFailureReason.CREDENTIAL_MISSING,
+        LaunchFailureReason.CREDENTIAL_REJECTED,
+        LaunchFailureReason.CREDENTIAL_EXPIRED,
         LaunchFailureReason.INVALID_SPEC,
         LaunchFailureReason.AGENT_IMPORT_FAILED,
         LaunchFailureReason.CRASH_LOOP,
@@ -89,6 +93,17 @@ class AgentLaunchPhase(str, Enum):
     CRASHED = "crashed"
 
 
+class CredentialNeed(BaseModel):
+    """A credential an agent needs, named for people: never its value."""
+
+    kind: Literal["secret", "oauth"]
+    key: Optional[str] = None
+    """The secret's key, for a secret."""
+    provider: Optional[str] = None
+    """The OAuth provider, for an OAuth connection."""
+    label: str
+
+
 class _Dated(BaseModel):
     @field_serializer("at", "next_retry_at", check_fields=False)
     def _serialize_dates(self, v: Optional[datetime]) -> Optional[str]:
@@ -108,6 +123,8 @@ class AgentLaunchEvent(_Dated):
     attempt: Optional[int] = None
     max_attempts: Optional[int] = None
     next_retry_at: Optional[datetime] = None
+    missing_credentials: List[CredentialNeed] = Field(default_factory=list)
+    """For a credential failure, the credentials that are missing, rejected or expired."""
     detail: Dict[str, JsonValue] = Field(default_factory=dict)
     at: datetime = Field(default_factory=datetime.now)
     source: str = "rustic_ai"
@@ -128,6 +145,7 @@ class AgentLaunchFailure(_Dated):
     attempt: Optional[int] = None
     max_attempts: Optional[int] = None
     next_retry_at: Optional[datetime] = None
+    missing_credentials: List[CredentialNeed] = Field(default_factory=list)
     at: datetime = Field(default_factory=datetime.now)
     source: str = "rustic_ai"
 
@@ -142,8 +160,53 @@ class AgentLaunchFailure(_Dated):
             attempt=event.attempt,
             max_attempts=event.max_attempts,
             next_retry_at=event.next_retry_at,
+            missing_credentials=list(event.missing_credentials),
             at=event.at,
             source=event.source,
+        )
+
+
+class AgentLaunchResult(BaseModel):
+    """The outcome of an ``AgentLaunchRequest``, sent to whoever asked once it is known.
+
+    ``ready`` when the agent's first heartbeat arrives; ``failed`` with the failure otherwise.
+    """
+
+    agent_id: str
+    agent_name: Optional[str] = None
+    launch_id: Optional[str] = None
+    outcome: Literal["ready", "failed"]
+    failure: Optional[AgentLaunchFailure] = None
+
+
+CREDENTIAL_MESSAGE_LIMIT = 500
+
+
+class AgentCredentialEvent(BaseModel):
+    """A running agent's report that a provider rejected its credentials, on the lifecycle topic.
+
+    The agent names only its dependency; the platform knows which credentials that dependency uses.
+    """
+
+    guild_id: str
+    agent_id: str
+    dependency_key: Optional[str] = None
+    reason: Literal[LaunchFailureReason.CREDENTIAL_REJECTED, LaunchFailureReason.CREDENTIAL_EXPIRED] = (
+        LaunchFailureReason.CREDENTIAL_REJECTED
+    )
+    status_code: Optional[int] = None
+    message: str = Field(default="", max_length=CREDENTIAL_MESSAGE_LIMIT)
+
+    @classmethod
+    def rejected(
+        cls, guild_id: str, agent_id: str, dependency_key: Optional[str], status_code: Optional[int], message: str
+    ) -> "AgentCredentialEvent":
+        return cls(
+            guild_id=guild_id,
+            agent_id=agent_id,
+            dependency_key=dependency_key,
+            status_code=status_code,
+            message=(message or "")[:CREDENTIAL_MESSAGE_LIMIT],
         )
 
 

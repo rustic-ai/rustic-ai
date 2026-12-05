@@ -19,9 +19,12 @@ from sqlmodel import Session
 from rustic_ai.core import GuildTopics, Message, MessagingConfig, Priority
 from rustic_ai.core.agents.commons.message_formats import ErrorMessage
 from rustic_ai.core.agents.system.launch import (
+    AgentCredentialEvent,
     AgentLaunchEvent,
     AgentLaunchFailure,
     AgentLaunchPhase,
+    AgentLaunchResult,
+    CredentialNeed,
     LaunchFailureReason,
     PlatformSenders,
     RetryAgentLaunchRequest,
@@ -31,6 +34,7 @@ from rustic_ai.core.agents.system.launch import (
 from rustic_ai.core.agents.system.launch_tracker import LaunchTracker
 from rustic_ai.core.agents.system.models import (
     AgentLaunchRequest,
+    RemoveAgentRequest,
     AgentLaunchResponse,
     ConflictResponse,
     UserAgentCreationRequest,
@@ -328,8 +332,49 @@ class TestLaunchTracker:
         restored = AgentLaunchFailure.model_validate(json.loads(json.dumps(failure.model_dump())))
         assert restored.reason == LaunchFailureReason.CRASH_LOOP and restored.next_retry_at is not None
 
+    # -- health ------------------------------------------------------------------------------------
 
-# -- health ------------------------------------------------------------------------------------
+    def test_missing_credentials_travel_with_the_failure(self):
+        need = CredentialNeed(kind="secret", key="ANTHROPIC_API_KEY", label="Anthropic API key")
+        event = _event(
+            "a",
+            "L1",
+            AgentLaunchPhase.FAILED,
+            reason=LaunchFailureReason.CREDENTIAL_MISSING,
+            terminal=True,
+            missing_credentials=[need],
+        )
+        failure = AgentLaunchFailure.from_event(event)
+        assert failure.missing_credentials == [need]
+        again = AgentLaunchFailure.model_validate(json.loads(json.dumps(failure.model_dump(mode="json"))))
+        assert again.missing_credentials == [need]
+
+    def test_a_failure_stored_before_missing_credentials_still_reads(self):
+        stored = {"launch_id": "L1", "reason": "crashed", "terminal": True}
+        assert AgentLaunchFailure.model_validate(stored).missing_credentials == []
+
+    def test_a_running_agent_with_rejected_credentials_stays_failed(self):
+        tracker = LaunchTracker()
+        now = datetime.now()
+        tracker.begin("a", now, "L1")
+        assert tracker.accept_heartbeat("a", Heartbeat(checktime=now, checkstatus=HeartbeatStatus.OK, launch_id="L1"))
+        heartbeat = tracker.fail_running("a", LaunchFailureReason.CREDENTIAL_REJECTED, "rejected", now)
+        assert heartbeat is not None and heartbeat.checkstatus == HeartbeatStatus.ERROR
+        assert heartbeat.failure.lifecycle == "crashed" and heartbeat.failure.terminal
+        # Its own heartbeats keep coming, and don't clear the failure; a second report changes nothing.
+        assert not tracker.accept_heartbeat(
+            "a", Heartbeat(checktime=now, checkstatus=HeartbeatStatus.OK, launch_id="L1")
+        )
+        assert not tracker.accept_heartbeat("a", Heartbeat(checktime=now, checkstatus=HeartbeatStatus.OK))
+        assert tracker.fail_running("a", LaunchFailureReason.CREDENTIAL_REJECTED, "again", now) is None
+        assert tracker.failed_agents() == ["a"]
+        # A new launch starts clean.
+        tracker.begin("a", now, "L2")
+        assert tracker.accept_heartbeat("a", Heartbeat(checktime=now, checkstatus=HeartbeatStatus.OK, launch_id="L2"))
+
+    def test_credential_messages_are_bounded(self):
+        event = AgentCredentialEvent.rejected("g", "a", "llm", 401, "x" * 2000)
+        assert len(event.message) == 500 and event.reason == LaunchFailureReason.CREDENTIAL_REJECTED
 
 
 def test_guild_health_ignores_user_agents():
@@ -587,6 +632,107 @@ class TestGuildManagerLaunches:
                 == 201
             )
             assert _wait_for(lambda: _row(database, guild.id, "added").status == AgentStatus.RUNNING)
+        finally:
+            guild.shutdown()
+
+    def test_requester_hears_the_agent_is_ready(self, database, org_id):
+        guild = _builder().bootstrap(database, org_id)
+        try:
+            member = _probe(guild, "member", GuildTopics.SYSTEM_TOPIC)
+            time.sleep(0.3)
+            member.publish(GuildTopics.SYSTEM_TOPIC, AgentLaunchRequest(agent_spec=_spec(EchoAgent, "added")))
+            assert _wait_for(lambda: bool(_messages_of(member, AgentLaunchResult)))
+            results = _messages_of(member, AgentLaunchResult)
+            result = AgentLaunchResult.model_validate(results[0].payload)
+            assert result.outcome == "ready" and result.agent_name == "added" and result.failure is None
+            response = AgentLaunchResponse.model_validate(_messages_of(member, AgentLaunchResponse)[0].payload)
+            assert response.agent_name == "added" and response.status == "Agent launch requested"
+            time.sleep(0.5)
+            # Answered once: later heartbeats don't repeat it.
+            assert len(_messages_of(member, AgentLaunchResult)) == 1
+            assert results[0].in_response_to is not None
+        finally:
+            guild.shutdown()
+
+    def test_requester_hears_why_a_launch_failed_and_the_retry(self, database, org_id):
+        guild = _builder().bootstrap(database, org_id)
+        try:
+            member = _probe(guild, "member", GuildTopics.SYSTEM_TOPIC)
+            time.sleep(0.3)
+            member.publish(GuildTopics.SYSTEM_TOPIC, AgentLaunchRequest(agent_spec=_spec(ExplodingAgent, "boom")))
+            assert _wait_for(lambda: bool(_messages_of(member, AgentLaunchResult)))
+            result = AgentLaunchResult.model_validate(_messages_of(member, AgentLaunchResult)[0].payload)
+            assert result.outcome == "failed"
+            assert result.failure is not None and result.failure.reason == LaunchFailureReason.AGENT_INIT_FAILED
+            # One message about the failure, not an error as well.
+            assert not _messages_of(member, ErrorMessage)
+            assert not _messages_of(member, AgentLaunchResponse)
+
+            platform = _probe(guild, PlatformSenders.PLATFORM_API, GuildTopics.SYSTEM_TOPIC)
+            platform.publish(GuildTopics.SYSTEM_TOPIC, RetryAgentLaunchRequest(agent_ids=["boom"], requested_by="u1"))
+            # The retry's outcome reaches the original requester too.
+            assert _wait_for(lambda: len(_messages_of(member, AgentLaunchResult)) == 2)
+            second = AgentLaunchResult.model_validate(_messages_of(member, AgentLaunchResult)[1].payload)
+            assert second.launch_id != result.launch_id and second.outcome == "failed"
+        finally:
+            guild.shutdown()
+
+    def test_agents_launched_with_the_guild_send_no_outcome(self, database, org_id):
+        guild = _builder().add_agent_spec(_spec(ExplodingAgent, "boom")).bootstrap(database, org_id)
+        try:
+            observer = _probe(guild, "observer", GuildTopics.SYSTEM_TOPIC, GuildTopics.DEFAULT_TOPICS[0])
+            assert _wait_for(lambda: _row(database, guild.id, "boom").status == AgentStatus.ERROR)
+            time.sleep(0.3)
+            assert not _messages_of(observer, AgentLaunchResult)
+        finally:
+            guild.shutdown()
+
+    def test_rejected_credentials_fail_a_running_agent_until_it_is_restarted(self, database, org_id):
+        guild = _builder().bootstrap(database, org_id)
+        try:
+            manager = _manager(guild)
+            agent = _probe(guild, "worker", GuildTopics.AGENT_LIFECYCLE_TOPIC)
+            other = _probe(guild, "other", GuildTopics.AGENT_LIFECYCLE_TOPIC)
+            manager.guild.register_agent(agent.get_spec())
+            manager.guild.register_agent(other.get_spec())
+            time.sleep(0.3)
+
+            # Only an agent can report its own credentials.
+            other.publish(
+                GuildTopics.AGENT_LIFECYCLE_TOPIC,
+                AgentCredentialEvent.rejected(guild.id, "worker", None, 401, "nope"),
+            )
+            time.sleep(0.3)
+            assert manager.launch_tracker.failure("worker") is None
+
+            agent.publish(
+                GuildTopics.AGENT_LIFECYCLE_TOPIC,
+                AgentCredentialEvent.rejected(guild.id, "worker", "llm", 401, "invalid x-api-key"),
+            )
+            assert _wait_for(lambda: manager.launch_tracker.failure("worker") is not None)
+            failure = manager.launch_tracker.failure("worker")
+            assert failure.reason == LaunchFailureReason.CREDENTIAL_REJECTED and failure.terminal
+            assert "llm" in failure.message and "HTTP 401" in failure.message
+            assert "invalid x-api-key" not in failure.message
+            assert _wait_for(lambda: _guild_row(database, guild.id).status == GuildStatus.ERROR)
+            assert _row_or_none(database, guild.id, "worker") is None or (
+                _row(database, guild.id, "worker").status == AgentStatus.ERROR
+            )
+        finally:
+            guild.shutdown()
+
+    def test_removing_an_agent_clears_its_health(self, database, org_id):
+        guild = _builder().add_agent_spec(_spec(ExplodingAgent, "boom")).bootstrap(database, org_id)
+        try:
+            assert _wait_for(lambda: _guild_row(database, guild.id).status == GuildStatus.ERROR)
+            observer = _probe(guild, "observer", GuildTopics.GUILD_STATUS_TOPIC, essential=True)
+            member = _probe(guild, "member", GuildTopics.SYSTEM_TOPIC)
+            time.sleep(0.3)
+            member.publish(GuildTopics.SYSTEM_TOPIC, RemoveAgentRequest(agent_id="boom"))
+            assert _wait_for(lambda: bool(_messages_of(observer, AgentsHealthReport)))
+            report = AgentsHealthReport.model_validate(_messages_of(observer, AgentsHealthReport)[-1].payload)
+            assert "boom" not in report.agents
+            assert _wait_for(lambda: _guild_row(database, guild.id).status != GuildStatus.ERROR)
         finally:
             guild.shutdown()
 

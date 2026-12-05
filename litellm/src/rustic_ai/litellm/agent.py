@@ -13,6 +13,7 @@ from rustic_ai.core.guild.agent import (
     ProcessContext,
     processor,
 )
+from rustic_ai.core.guild.agent_ext.depends.llm.credentials import report_rejected_credentials
 from rustic_ai.core.guild.agent_ext.depends.llm.models import (
     ArrayOfContentParts,
     AssistantMessage,
@@ -208,6 +209,7 @@ class LiteLLMAgent(Agent[LiteLLMConf]):
             return response
         except openai.APIStatusError as e:  # pragma: no cover
             logging.error(f"Error in LLM completion: {e}")
+            report_rejected_credentials(ctx, e.status_code, e.message)
             # Publish the error message
             self.process_api_status_error(
                 ctx=ctx,
