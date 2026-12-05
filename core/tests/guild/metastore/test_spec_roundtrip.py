@@ -1,6 +1,7 @@
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 import pytest
 from sqlalchemy import Column, MetaData, Table, create_engine
@@ -43,7 +44,7 @@ def complete_spec():
         "class_name": "example.Resolver",
         "properties": {"options": {"enabled": False, "limit": 0, "timestamp": timestamp.isoformat()}},
     }
-    agent = {
+    agent: dict[str, Any] = {
         "id": "z-agent",
         "name": "Foreign Agent",
         "description": "Keep the definition without importing its implementation",
@@ -218,6 +219,7 @@ def test_route_shapes_survive_storage(tmp_path, destination, origin_filter):
             identifier = row.id
         with Session(engine) as session:
             loaded = session.get(GuildRoutes, (identifier, "guild"))
+            assert loaded is not None
             assert loaded.to_routing_rule().model_dump(mode="json") == rule.model_dump(mode="json")
     finally:
         engine.dispose()
