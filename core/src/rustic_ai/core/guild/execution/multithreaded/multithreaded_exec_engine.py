@@ -38,6 +38,7 @@ class MultiThreadedEngine(ExecutionEngine):
         client_type: Type[Client] = SimpleClient,
         client_properties: Dict[str, Any] = {},
         default_topic: str = "default_topic",
+        launch_id: Optional[str] = None,
     ) -> Optional[Agent]:
         """
         Creates a MultiThreadedAgentWrapper for the agent and runs it in a separate thread.
@@ -53,6 +54,8 @@ class MultiThreadedEngine(ExecutionEngine):
             client_type=client_type,
             client_properties=client_properties,
             organization_id=self.organization_id,
+            launch_id=launch_id,
+            on_failure=lambda wrapper: self._forget_failed(guild_id, agent_spec.id, wrapper),
         )
 
         self.agent_wrappers[agent_spec.id] = agent_wrapper
@@ -65,6 +68,15 @@ class MultiThreadedEngine(ExecutionEngine):
         agent_wrapper.run()
 
         return None
+
+    def _forget_failed(self, guild_id: str, agent_id: str, wrapper: MultiThreadedAgentWrapper) -> None:
+        """A launch that failed in its thread leaves nothing running or tracked."""
+        if self.agent_tracker.get_agent_wrapper(guild_id, agent_id) is not wrapper:
+            return  # a newer launch of the same agent owns the entry
+        self.agent_tracker.remove_agent(guild_id, agent_id)
+        self.agent_wrappers.pop(agent_id, None)
+        if (guild_id, agent_id) in self.owned_agents:
+            self.owned_agents.remove((guild_id, agent_id))
 
     def get_agents_in_guild(self, guild_id: str) -> Dict[str, AgentSpec]:
         """

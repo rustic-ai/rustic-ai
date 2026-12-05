@@ -17,6 +17,7 @@ from pydantic import (
     model_validator,
 )
 
+from rustic_ai.core.guild.agent_ext.depends.llm.credentials import report_rejected_credentials
 from rustic_ai.core.guild.agent import Agent, ProcessContext, processor
 from rustic_ai.core.guild.agent_ext.depends.llm.llm import LLM
 from rustic_ai.core.guild.agent_ext.depends.llm.models import (
@@ -406,6 +407,7 @@ class ReActAgent(Agent[ReActAgentConfigT], Generic[ReActAgentConfigT]):
             ctx.send_error(error)
         except openai.APIStatusError as e:
             logger.error("Provider error in ReAct loop: %s", e, exc_info=True)
+            report_rejected_credentials(ctx, e.status_code, e.message, dependency_key="llm")
             error = ChatCompletionError(
                 status_code=ResponseCodes(e.status_code),
                 message=e.message,

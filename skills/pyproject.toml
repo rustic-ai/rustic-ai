@@ -4,7 +4,7 @@ build-backend = "poetry.core.masonry.api"
 
 [project]
 name = "rusticai-skills"
-version = "0.5.0"
+version = "0.5.1"
 description = "Agent Skills support for Rustic AI - load, parse, and execute skills from the Agent Skills ecosystem"
 authors = [{name = "Dragonscale Industries Inc.", email = "dev@dragonscale.ai"}]
 license = "Apache-2.0"
@@ -21,7 +21,7 @@ rusticai-core = { path = "../core", develop = true }
 rusticai-llm-agent = { path = "../llm-agent", develop = true }
 gitpython = "^3.2.1"
 pyyaml = "^6.0.4"
-httpx = "^0.28.1"
+httpx = "^0.29.0"
 
 [tool.poetry.dependencies.pytest]
 version = "^9.2.0"

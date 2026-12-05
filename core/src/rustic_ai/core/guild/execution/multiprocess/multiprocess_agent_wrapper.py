@@ -31,6 +31,7 @@ class MultiProcessAgentWrapper(AgentWrapper):
         client_type: Type[Client] = MessageTrackingClient,
         client_properties: Dict[str, Any] = {},
         organization_id: Optional[str] = None,
+        launch_id: Optional[str] = None,
     ):
         super().__init__(
             guild_spec=guild_spec,
@@ -40,6 +41,7 @@ class MultiProcessAgentWrapper(AgentWrapper):
             client_type=client_type,
             client_properties=client_properties,
             organization_id=organization_id,
+            launch_id=launch_id,
         )
 
         # These are only used for tracking purposes in the main process

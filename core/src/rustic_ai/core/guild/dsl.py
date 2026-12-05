@@ -97,6 +97,9 @@ class GuildTopics:
 
     ERROR_TOPIC: str = "error_topic"
 
+    # Runtimes publish typed AgentLaunchEvent facts here; the guild manager records them.
+    AGENT_LIFECYCLE_TOPIC: str = "agent_lifecycle_topic"
+
     @staticmethod
     def get_self_agent_inbox(agent_id: str) -> str:
         """

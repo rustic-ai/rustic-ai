@@ -47,16 +47,19 @@ def test_bootstrap_shutdown_releases_manager_owned_agents(database, engine):
     "engine",
     ["sync.sync_exec_engine.SyncExecutionEngine", "multithreaded.multithreaded_exec_engine.MultiThreadedEngine"],
 )
-def test_shutdown_during_inner_launch_closes_late_candidate(database, monkeypatch, engine):
+def test_shutdown_during_inner_launch_releases_launched_agents(database, monkeypatch, engine):
+    """The manager launches its agents one at a time. A shutdown that arrives mid-launch waits for the
+    launch in progress and releases everything launched."""
     import threading
 
     from rustic_ai.core.guild.builders import GuildHelper
+    from rustic_ai.core.guild.guild import Guild
 
     identifier = "early-" + uuid4().hex
     entered, resume = threading.Event(), threading.Event()
-    guilds, results, errors = [], [], []
+    guilds, launched, results, errors = [], [], [], []
     original_shallow = GuildHelper.shallow_guild_from_spec
-    original_launch = GuildBuilder.launch
+    original_launch = Guild.launch_agent
 
     def capture_shallow(*args, **kwargs):
         candidate = original_shallow(*args, **kwargs)
@@ -64,19 +67,22 @@ def test_shutdown_during_inner_launch_closes_late_candidate(database, monkeypatc
             guilds.append(candidate)
         return candidate
 
-    def hold_return(builder, *args, **kwargs):
-        candidate = original_launch(builder, *args, **kwargs)
-        if candidate.id == identifier:
-            entered.set()
-            assert resume.wait(20)
-        return candidate
+    def hold_first_launch(guild, agent_spec, *args, **kwargs):
+        result = original_launch(guild, agent_spec, *args, **kwargs)
+        if guild.id == identifier:
+            launched.append(agent_spec.id)
+            if agent_spec.id == "echo":
+                entered.set()
+                assert resume.wait(20)
+        return result
 
     monkeypatch.setattr(GuildHelper, "shallow_guild_from_spec", staticmethod(capture_shallow))
-    monkeypatch.setattr(GuildBuilder, "launch", hold_return)
+    monkeypatch.setattr(Guild, "launch_agent", hold_first_launch)
     builder = (
-        GuildBuilder(identifier, "Early shutdown", "Stop before candidate adoption")
+        GuildBuilder(identifier, "Early shutdown", "Stop during the manager's launches")
         .set_property("execution_engine", "rustic_ai.core.guild.execution." + engine)
         .add_agent_spec(AgentBuilder(EchoAgent).set_id("echo").set_name("Echo").set_description("Echo").build_spec())
+        .add_agent_spec(AgentBuilder(EchoAgent).set_id("echo2").set_name("Echo2").set_description("Echo").build_spec())
     )
 
     def bootstrap():
@@ -87,34 +93,46 @@ def test_shutdown_during_inner_launch_closes_late_candidate(database, monkeypatc
 
     worker = threading.Thread(target=bootstrap)
     worker.start()
+    stopper = None
     manager_wrapper = None
     try:
         assert entered.wait(30)
-        assert len(guilds) == 2
-        shallow, candidate = guilds
+        shallow, candidate = guilds[0], guilds[-1]
         manager_wrapper = shallow.execution_engine.agent_tracker.get_agent_wrapper(
             identifier, GuildHelper.get_manager_agent_id(identifier)
         )
-        assert manager_wrapper is not None and manager_wrapper.agent.guild is None
+        assert manager_wrapper is not None and manager_wrapper.agent.guild is candidate
         actor = candidate.execution_engine.agent_tracker.get_agent_wrapper(identifier, "echo")
         assert actor is not None
+
+        # The shutdown waits for the launch in progress.
+        stopper = threading.Thread(target=shallow.shutdown)
+        stopper.start()
+        stopper.join(0.5)
+        assert stopper.is_alive()
+        resume.set()
+        stopper.join(30)
+        assert not stopper.is_alive()
+        worker.join(30)
+        assert not worker.is_alive() and not errors
+
+        assert manager_wrapper._shutdown_complete
         if hasattr(actor, "initialization_complete"):
             assert actor.initialization_complete.wait(30)
-        assert actor.agent is not None and not actor._shutdown_complete
-        shallow.shutdown()
-        assert manager_wrapper._shutdown_complete
-        resume.set()
-        worker.join(30)
-        assert not worker.is_alive() and not errors and len(results) == 1
-        if hasattr(manager_wrapper, "initialization_complete"):
-            assert manager_wrapper.initialization_complete.wait(30)
         assert actor._shutdown_complete
         assert not candidate.execution_engine.owned_agents
         assert candidate.execution_engine.agent_tracker.get_agent_wrapper(identifier, "echo") is None
-        assert manager_wrapper.agent.guild is None
-        shallow.shutdown()
+        # Whatever was launched is released. The multithreaded wrapper waits for the manager's
+        # initialization (which includes launching) before its shutdown hook runs, so there the
+        # second agent may have been launched; on the sync engine the hook stops the loop.
+        for agent_id in ("echo", "echo2"):
+            assert candidate.execution_engine.agent_tracker.get_agent_wrapper(identifier, agent_id) is None
+        if engine.startswith("sync."):
+            assert "echo2" not in launched
     finally:
         resume.set()
+        if stopper is not None:
+            stopper.join(30)
         worker.join(30)
         if manager_wrapper is not None and hasattr(manager_wrapper, "agent_thread"):
             manager_wrapper.agent_thread.join(30)

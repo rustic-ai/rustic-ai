@@ -803,25 +803,33 @@ class GuildBuilder:
         """
         Build and return a Guild instance with the set properties.
         This method will not launch or register the agents in the guild.
-        It adds a GuildManagerAgent responsible for launching or registering the configured agents.
+        It stores the guild in the metastore, then adds a GuildManagerAgent responsible for
+        launching or registering the configured agents.
+
+        The manager reads the guild's spec from the metastore. Its properties carry no copy of the
+        spec: its own row is part of the guild, and a copy there would be fed back into every
+        agent's spec (and, relaunched from the store, nest one level deeper each time).
 
         Returns:
             Guild: A shallow instance containing the manager that owns the configured agents.
         """
-        # Build the GuildSpec and create a Guild instance from it.
         guild_spec = self.build_spec()
+        manager_id = GuildHelper.get_manager_agent_id(guild_spec.id)
+        # A spec read back from the store lists the manager's own row; the manager isn't one of the
+        # agents it launches.
+        guild_spec.agents = [a for a in guild_spec.agents if a.id != manager_id]
+
+        GuildHelper.persist_for_bootstrap(guild_spec, metastore_database_url, organization_id)
+
         guild = GuildHelper.shallow_guild_from_spec(guild_spec, organization_id)
 
-        # Add GuildManagerAgent to the Guild.
         # Using class name instead of class to avoid circular import
-
         agent_spec = AgentSpec(  # type: ignore
-            id=GuildHelper.get_manager_agent_id(guild_spec.id),
+            id=manager_id,
             name=GuildHelper.get_manager_agent_name(guild_spec.id),
             description=f"Guild Manager Agent for {guild.name}",
             class_name="rustic_ai.core.agents.system.guild_manager_agent.GuildManagerAgent",
             properties={
-                "guild_spec": guild_spec.model_dump(),
                 "database_url": metastore_database_url,
                 "organization_id": organization_id,
             },
@@ -829,6 +837,7 @@ class GuildBuilder:
                 GuildTopics.SYSTEM_TOPIC,
                 HealthConstants.HEARTBEAT_TOPIC,
                 GuildTopics.GUILD_STATUS_TOPIC,
+                GuildTopics.AGENT_LIFECYCLE_TOPIC,
             ],
             listen_to_default_topic=False,
         )
@@ -839,6 +848,7 @@ class GuildBuilder:
         except Exception as e:
             guild.shutdown()
             logging.error(f"Error launching GuildManagerAgent: {e}")
+            GuildHelper.record_manager_launch_failure(guild_spec.id, metastore_database_url, e, manager_id=manager_id)
             raise e
 
 
@@ -854,6 +864,100 @@ class GuildHelper:
     @staticmethod
     def get_manager_agent_name(guild_id) -> str:
         return f"GuildManagerAgent4{guild_id}"
+
+    @staticmethod
+    def strip_manager_spec_copy(properties: Optional[dict]) -> bool:
+        """Remove the legacy guild spec copy from a manager's stored properties. True if one was removed."""
+        if isinstance(properties, dict) and "guild_spec" in properties:
+            del properties["guild_spec"]
+            return True
+        return False
+
+    @staticmethod
+    def persist_for_bootstrap(guild_spec: GuildSpec, database_url: str, organization_id: str) -> None:
+        """Store the guild before its manager starts, so the manager can read it from the metastore.
+
+        An existing guild (pre-stored by an API, or a relaunch) is left as it is, apart from removing
+        the legacy spec copy from its manager's row.
+        """
+        from sqlmodel import Session
+
+        from rustic_ai.core.guild.metastore import AgentModel, GuildModel, Metastore
+        from rustic_ai.core.guild.metastore.models import GuildStatus
+
+        engine = Metastore.get_engine(database_url)
+        manager_id = GuildHelper.get_manager_agent_id(guild_spec.id)
+        with Session(engine) as session:
+            guild_model = GuildModel.get_by_id(session, guild_spec.id)
+            if guild_model is None:
+                guild_model = GuildModel.from_guild_spec(guild_spec, organization_id)
+                guild_model.status = GuildStatus.PENDING_LAUNCH
+                session.add(guild_model)
+                for position, guild_agent in enumerate(guild_spec.agents):
+                    session.add(AgentModel.from_agent_spec(guild_spec.id, guild_agent, position=position))
+            else:
+                manager_row = AgentModel.get_by_id(session, guild_spec.id, manager_id)
+                if manager_row is not None:
+                    GuildHelper.heal_manager_row(manager_row)
+                    session.add(manager_row)
+            session.commit()
+
+    @staticmethod
+    def heal_manager_row(manager_row) -> bool:
+        """Drop the legacy guild spec copy from a stored manager row (properties and spec_data)."""
+        from copy import deepcopy
+
+        changed = False
+        props = deepcopy(manager_row.properties or {})
+        if GuildHelper.strip_manager_spec_copy(props):
+            manager_row.properties = props
+            changed = True
+        spec_data = deepcopy(manager_row.spec_data) if manager_row.spec_data else None
+        if spec_data and GuildHelper.strip_manager_spec_copy(spec_data.get("properties")):
+            manager_row.spec_data = spec_data
+            changed = True
+        return changed
+
+    @staticmethod
+    def record_manager_launch_failure(
+        guild_id: str, database_url: str, error: BaseException, manager_id: Optional[str] = None
+    ) -> None:
+        """The manager can't record its own launch failure; bootstrap records it on the guild and
+        on the manager's row."""
+        from datetime import datetime
+
+        from sqlmodel import Session
+
+        from rustic_ai.core.agents.system.launch import AgentLaunchFailure
+        from rustic_ai.core.guild.execution.agent_wrapper import classify_launch_failure
+        from rustic_ai.core.guild.metastore import AgentModel, GuildModel, Metastore
+        from rustic_ai.core.guild.metastore.models import AgentStatus, GuildStatus
+
+        try:
+            with Session(Metastore.get_engine(database_url)) as session:
+                guild_model = GuildModel.get_by_id(session, guild_id)
+                if guild_model is None:
+                    return
+                reason = classify_launch_failure(error)
+                failure = AgentLaunchFailure(
+                    launch_id="",
+                    reason=reason,
+                    terminal=True,
+                    message=f"The guild manager could not start: {type(error).__name__}: {error}"[:500],
+                    at=datetime.now(),
+                    source="rustic_ai.core",
+                ).model_dump(mode="json")
+                guild_model.status = GuildStatus.ERROR
+                guild_model.last_error = failure
+                session.add(guild_model)
+                manager_row = AgentModel.get_by_id(session, guild_id, manager_id) if manager_id else None
+                if manager_row is not None and manager_row.status != AgentStatus.DELETED:
+                    manager_row.status = AgentStatus.ERROR
+                    manager_row.last_error = failure
+                    session.add(manager_row)
+                session.commit()
+        except Exception:  # pragma: no cover - never mask the launch error
+            logging.exception("Could not record the guild manager's launch failure")
 
     @staticmethod
     def get_default_messaging_config() -> dict:

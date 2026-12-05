@@ -62,9 +62,14 @@ def guild_manager(metastore_engine):
     # But let's look at __init__: it takes nothing, reads from self.agent_spec
 
     # Mock agent_spec props
+    # Bootstrap stores the guild before its manager starts; the manager reads it from there.
+    with Session(metastore_engine) as session:
+        session.add(GuildModel.from_guild_spec(guild_spec, "test_org"))
+        session.commit()
+
     class MockProps:
         def __init__(self):
-            self.guild_spec = guild_spec
+            self.guild_spec = None
             self.database_url = TEST_DB_URL
             self.organization_id = "test_org"
 
@@ -85,6 +90,7 @@ def guild_manager(metastore_engine):
             self._state = {}
             self._guild_state = {}
             self._id_generator = GemstoneGenerator(0)
+            self.guild_spec = guild_spec  # set by the runtime before __init__
             super().__init__()
             # Force overwrite engine with the test fixture engine to share the in-memory DB
             self.engine = metastore_engine

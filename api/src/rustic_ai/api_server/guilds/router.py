@@ -17,10 +17,13 @@ from starlette import status
 from rustic_ai.api_server.api_dependency_manager import ApiDependencyManager
 from rustic_ai.api_server.guilds.comms_manager import GuildCommunicationManager
 from rustic_ai.api_server.guilds.schema import (
+    GuildActionResponse,
     GuildSpecResponse,
     IdInfo,
     LaunchGuildReq,
     RelaunchResponse,
+    RetryGuildReq,
+    StopGuildReq,
 )
 from rustic_ai.api_server.guilds.service import GuildService
 from rustic_ai.core import Agent
@@ -97,6 +100,34 @@ def relaunch_guild(guild_id: str, engine=Depends(Metastore.get_engine)):
     except Exception:
         logging.exception("Relaunch failed for guild %s", guild_id)
         raise
+
+
+@router.post(
+    "/guilds/{guild_id}/retry",
+    response_model=GuildActionResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    operation_id="retryGuildLaunch",
+)
+def retry_guild_launch(guild_id: str, req: RetryGuildReq, engine=Depends(Metastore.get_engine)):
+    """
+    Relaunches the guild's agents whose launch failed. The outcome arrives in the guild's health reports.
+    """
+    mode = guild_service.retry_guild(guild_id, engine, req.requested_by, req.agent_ids)
+    return GuildActionResponse(mode=mode)
+
+
+@router.post(
+    "/guilds/{guild_id}/stop",
+    response_model=GuildActionResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    operation_id="stopGuild",
+)
+def stop_guild(guild_id: str, req: StopGuildReq, engine=Depends(Metastore.get_engine)):
+    """
+    Stops the guild. Works whether or not its manager is running.
+    """
+    mode = guild_service.stop_guild(guild_id, engine, req.user_id)
+    return GuildActionResponse(mode=mode)
 
 
 @router.get("/guilds/{guild_id}/{user_id}/messages", operation_id="getHistoricalUserMessages")

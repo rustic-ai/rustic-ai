@@ -2,6 +2,7 @@ import logging
 import os
 from typing import Optional
 
+from sqlalchemy import inspect, text
 from sqlalchemy.engine import Engine
 from sqlmodel import SQLModel, create_engine
 
@@ -39,6 +40,10 @@ class Metastore:
         if not cls._engine:
             cls._database = sqldb
             cls._engine = create_engine(sqldb)
+            try:
+                cls.add_missing_columns(cls._engine)
+            except Exception:  # pragma: no cover - a read-only or not-yet-created database
+                logging.exception("Could not check the metastore for missing columns")
         return cls._engine
 
     @classmethod
@@ -48,8 +53,28 @@ class Metastore:
         """
         if cls._engine:
             SQLModel.metadata.create_all(cls._engine)
+            cls.add_missing_columns(cls._engine)
         else:
             raise ValueError("Engine not initialized")  # pragma: no cover
+
+    # Nullable columns added after the tables first shipped. create_all doesn't alter existing tables,
+    # so they are added here; the SQL in scripts/migrations does the same for databases managed by hand.
+    _ADDED_COLUMNS = {"guilds": ["last_error"], "agents": ["last_error"]}
+
+    @classmethod
+    def add_missing_columns(cls, engine: Engine) -> None:
+        inspector = inspect(engine)
+        existing_tables = set(inspector.get_table_names())
+        for table, columns in cls._ADDED_COLUMNS.items():
+            if table not in existing_tables:
+                continue
+            present = {c["name"] for c in inspector.get_columns(table)}
+            for column in columns:
+                if column in present:
+                    continue
+                logging.warning("Adding missing column %s.%s to the metastore", table, column)
+                with engine.begin() as conn:
+                    conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} JSON"))
 
     @classmethod
     def get_db_url(cls) -> str:

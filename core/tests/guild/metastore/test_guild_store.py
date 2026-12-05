@@ -16,6 +16,7 @@ from rustic_ai.core.messaging.core.message import (
     AgentTag,
     ForwardHeader,
     FunctionalTransformer,
+    Message,
     PayloadTransformer,
     RoutingDestination,
     RoutingRule,
@@ -381,7 +382,7 @@ class TestGuildStore:
             )
             request_id = probe.publish_dict_with_guild_route("forwarding.requests", {"request": "hello"})
             deadline = time.monotonic() + 10
-            responses = []
+            responses: list[Message] = []
             while not responses and time.monotonic() < deadline:
                 responses = [m for m in probe.get_messages() if m.topic_published_to == "forwarding.responses"]
                 if not responses:

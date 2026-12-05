@@ -7,6 +7,7 @@ import openai
 from pydantic import BaseModel
 
 from rustic_ai.core.guild.agent import Agent, ProcessContext
+from rustic_ai.core.guild.agent_ext.depends.llm.credentials import report_rejected_credentials
 from rustic_ai.core.guild.agent_ext.depends.llm.llm import LLM
 from rustic_ai.core.guild.agent_ext.depends.llm.models import (
     ChatCompletionError,
@@ -518,6 +519,7 @@ class LLMAgentHelper:
 
         except openai.APIStatusError as e:  # pragma: no cover
             logging.error(f"Error in LLM completion: {e}")
+            report_rejected_credentials(ctx, e.status_code, e.message, dependency_key="llm")
             error = LLMAgentHelper.process_api_status_error(
                 model_name=config.model,
                 ctx=ctx,

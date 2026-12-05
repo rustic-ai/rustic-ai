@@ -4,11 +4,21 @@ import logging
 import threading
 from typing import Any, Dict, Optional, Type
 
+from pydantic import ValidationError
+
+from rustic_ai.core.agents.system.launch import (
+    TERMINAL_REASONS,
+    AgentLaunchEvent,
+    AgentLaunchPhase,
+    LaunchFailureError,
+    LaunchFailureReason,
+    new_launch_id,
+)
 from rustic_ai.core.guild.agent import Agent, AgentSpec
 from rustic_ai.core.guild.agent_ext.depends.dependency_resolver import (
     DependencyResolver,
 )
-from rustic_ai.core.guild.dsl import GuildSpec
+from rustic_ai.core.guild.dsl import GuildSpec, GuildTopics
 from rustic_ai.core.guild.execution.utils import (
     build_agent_from_spec,
     subscribe_agent_with_messaging,
@@ -19,13 +29,34 @@ from rustic_ai.core.messaging import (
     MessagingInterface,
     SimpleClient,
 )
+from rustic_ai.core.messaging.core.message import AgentTag, Message
+from rustic_ai.core.utils.basic_class_utils import get_qualified_class_name
 from rustic_ai.core.utils.class_utils import get_agent_class
+from rustic_ai.core.utils.gemstone_id import GemstoneGenerator
+from rustic_ai.core.utils.priority import Priority
+
+
+def classify_launch_failure(error: BaseException) -> LaunchFailureReason:
+    """Map an exception raised while constructing an agent to a launch failure reason."""
+    if isinstance(error, LaunchFailureError):
+        return error.reason
+    if isinstance(error, ValidationError):
+        return LaunchFailureReason.INVALID_SPEC
+    if isinstance(error, (ImportError, ModuleNotFoundError)):
+        return LaunchFailureReason.AGENT_IMPORT_FAILED
+    if isinstance(error, (AttributeError, ValueError)) and "agent class" in str(error).lower():
+        return LaunchFailureReason.AGENT_IMPORT_FAILED
+    return LaunchFailureReason.AGENT_INIT_FAILED
 
 
 class AgentWrapper(ABC):
     """
     Abstract base class for agent wrappers that handles common initialization logic for agents and their connection to the Messaging Interface.
     """
+
+    # Whether something above this wrapper retries a failed launch (a supervisor restarting the
+    # process, say). rustic-ai's engines launch once, so for them every launch failure is final.
+    launch_retried_by_runtime: bool = False
 
     def __init__(
         self,
@@ -36,6 +67,7 @@ class AgentWrapper(ABC):
         client_type: Type[Client] = SimpleClient,
         client_properties: Dict[str, Any] = {},
         organization_id: Optional[str] = None,
+        launch_id: Optional[str] = None,
     ):
         """
         Initializes a new instance of the AgentWrapper class.
@@ -74,6 +106,11 @@ class AgentWrapper(ABC):
         self.dependencies = guild_spec.dependency_map | self.agent_spec.dependency_map
         self.only_agent_class_name = self.agent_spec.class_name.split(".")[-1]
         self.organization_id = organization_id
+        # Identifies this launch of the agent in every launch event and heartbeat it produces.
+        self.launch_id = launch_id or new_launch_id()
+        # Set when initialization fails: the failure's reason, and whether its launch event was sent.
+        self.launch_failure_reason: Optional[LaunchFailureReason] = None
+        self.launch_failure_reported = False
 
     def __getstate__(self):
         # Wrappers cross process/distributed execution boundaries before launch.
@@ -93,12 +130,85 @@ class AgentWrapper(ABC):
         with self._shutdown_lock:
             if self._shutdown_started or self._shutdown_complete:
                 raise RuntimeError("Cannot initialize a stopped agent wrapper")
-            agent = self._initialize_agent()
+            try:
+                agent = self._initialize_agent()
+            except BaseException as error:
+                self._report_launch_failure(error)
+                raise
+        self._publish_launch_event(AgentLaunchPhase.READY)
         # Ready handlers may stop this wrapper from the coroutine bridge thread.
         # Resource setup is protected; message delivery must not hold its lock.
         if not self._shutdown_started:
             agent._notify_ready()
         return agent
+
+    def _is_terminal(self, phase: AgentLaunchPhase, reason: Optional[LaunchFailureReason]) -> bool:
+        if phase not in (AgentLaunchPhase.FAILED, AgentLaunchPhase.CRASHED):
+            return False
+        if not self.launch_retried_by_runtime:
+            return True
+        return reason in TERMINAL_REASONS
+
+    def _publish_launch_event(
+        self,
+        phase: AgentLaunchPhase,
+        reason: Optional[LaunchFailureReason] = None,
+        message: str = "",
+        detail: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """Publish a typed launch event for this launch. Returns False if it could not be sent."""
+        messaging = getattr(self, "messaging", None)
+        if messaging is None:
+            return False
+        event = AgentLaunchEvent(
+            guild_id=self.guild_spec.id,
+            agent_id=self.agent_spec.id,
+            launch_id=self.launch_id,
+            phase=phase,
+            reason=reason,
+            terminal=self._is_terminal(phase, reason),
+            message=message,
+            detail=detail or {},
+            source="rustic_ai.core",
+        )
+        try:
+            msg_id = GemstoneGenerator(self.machine_id % 256).get_id(Priority.HIGH)
+            messaging.publish(
+                None,  # type: ignore[arg-type]  # the sender client is not used by publish
+                Message(
+                    id_obj=msg_id,
+                    topics=GuildTopics.AGENT_LIFECYCLE_TOPIC,
+                    sender=AgentTag(id=self.agent_spec.id, name=self.agent_spec.name),
+                    format=get_qualified_class_name(AgentLaunchEvent),
+                    payload=event.model_dump(mode="json"),
+                ),
+            )
+            return True
+        except Exception:
+            self.logger.exception("Could not publish launch event %s for %s", phase.value, self.agent_spec.id)
+            return False
+
+    def _report_launch_failure(self, error: BaseException) -> None:
+        reason = classify_launch_failure(error)
+        self.launch_failure_reason = reason
+        self.logger.error("Agent %s failed to launch (%s): %s", self.agent_spec.id, reason.value, error, exc_info=error)
+        if getattr(self, "messaging", None) is None:
+            # Messaging itself failed; nothing can be sent. The manager's deadline covers this.
+            return
+        self.launch_failure_reported = self._publish_launch_event(
+            AgentLaunchPhase.FAILED,
+            reason=reason,
+            message=f"{self.agent_spec.name} could not start: {type(error).__name__}: {error}"[:500],
+            detail={"exception_type": type(error).__name__},
+        )
+        # Nothing else will release messaging for an agent that never existed.
+        if self.agent is None and self.messaging_owned:
+            try:
+                self.messaging.shutdown()
+            except Exception:
+                self.logger.exception("Failed to close messaging after a failed launch")
+            finally:
+                self.messaging_owned = False
 
     def _initialize_agent(self) -> Agent:
         """
@@ -108,6 +218,12 @@ class AgentWrapper(ABC):
             f"Starting initialization of agent {self.agent_spec.name} from class {self.agent_spec.class_name}"
         )
 
+        # Messaging comes first, so that a failure to import or construct the agent can be reported.
+        self.logger.info(f"Initializing messaging from config: {self.messaging_config}")
+        self.messaging = MessagingInterface(self.guild_spec.id, self.messaging_config)
+        self.logger.debug(f"Messaging initialized: {self.messaging}")
+        self.messaging_owned = True
+
         agent_class = get_agent_class(self.agent_spec.class_name)
 
         # Initialize the agent's dependencies
@@ -115,12 +231,6 @@ class AgentWrapper(ABC):
         agent_deps = agent_class.list_all_dependencies()
 
         self.logger.debug(f"Agent dependencies: {agent_deps}")
-
-        # Initialize the Messaging
-        self.logger.info(f"Initializing messaging from config: {self.messaging_config}")
-        self.messaging = MessagingInterface(self.guild_spec.id, self.messaging_config)
-        self.logger.debug(f"Messaging initialized: {self.messaging}")
-        self.messaging_owned = True
 
         self.agent = build_agent_from_spec(
             agent_spec=self.agent_spec,
@@ -131,6 +241,7 @@ class AgentWrapper(ABC):
             machine_id=self.machine_id,
             organization_id=self.organization_id,
         )
+        self.agent._launch_id = self.launch_id
 
         subscribe_agent_with_messaging(self.agent, self.messaging, self.organization_id)
 
