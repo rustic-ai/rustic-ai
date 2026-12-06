@@ -39,7 +39,14 @@ class OpenAIEmbeddings(Embeddings):
     Embeddings backed by Open AI.
     """
 
-    def __init__(self, model: str, deployment: str, conf: OpenAIEmbeddingConf):
+    def __init__(
+        self,
+        model: str,
+        deployment: str,
+        conf: OpenAIEmbeddingConf,
+        max_input_tokens: Optional[int] = None,
+    ):
+        self.max_input_tokens = max_input_tokens
         self.oaie = LangchainOAIE(
             model=model,
             deployment=deployment,
@@ -62,14 +69,25 @@ class OpenAIEmbeddingsResolver(DependencyResolver[Embeddings]):
         model_name: str = DEFAULT_MODEL,
         deployment: Optional[str] = None,
         model_conf: JsonDict = {},
+        max_input_tokens: Optional[int] = None,
     ):
+        """
+        Args:
+            max_input_tokens: The most tokens the model embeds in one input,
+                such as 512 for BGE Small. A text splitter bound beside these
+                embeddings keeps its chunks within it. Unset, chunks aren't
+                limited by the model.
+        """
         super().__init__()
+        if max_input_tokens is not None and max_input_tokens < 1:
+            raise ValueError("max_input_tokens must be at least 1")
         mconf = OpenAIEmbeddingConf.model_validate(model_conf)
 
         self.embedding = OpenAIEmbeddings(
             model=model_name,
             deployment=deployment or model_name,
             conf=mconf,
+            max_input_tokens=max_input_tokens,
         )
 
     def resolve(self, org_id: str, guild_id: str, agent_id: str) -> Embeddings:

@@ -1,13 +1,20 @@
 from typing import get_args, get_origin
 from unittest.mock import Mock
 
+import pytest
+
 from rustic_ai.core.guild.agent_ext.depends import DependencyResolver
 from rustic_ai.core.guild.agent_ext.depends.embeddings import Embeddings
 from rustic_ai.core.guild.agent_ext.depends.text_splitter import TextSplitter
+from rustic_ai.core.guild.dsl import DependencySpec
 from rustic_ai.langchain.agent_ext.embeddings import openai
 from rustic_ai.langchain.agent_ext.embeddings.openai import OpenAIEmbeddingsResolver
 from rustic_ai.langchain.agent_ext.text_splitter.recursive_splitter import (
+    CHARS_PER_TOKEN,
+    SPECIAL_TOKENS,
+    RecursiveSplitterConf,
     RecursiveSplitterResolver,
+    fit_to_embeddings,
 )
 
 
@@ -72,3 +79,67 @@ def test_openai_embeddings_leave_tokenizer_default_unset(monkeypatch):
     OpenAIEmbeddingsResolver(model_name="text-embedding-3-small")
 
     assert "check_embedding_ctx_length" not in constructor.call_args.kwargs
+
+
+def test_openai_embeddings_report_their_input_limit(monkeypatch):
+    monkeypatch.setattr(openai, "LangchainOAIE", Mock(return_value=Mock()))
+
+    limited = OpenAIEmbeddingsResolver(model_name="rustic/bge-small-en-v1.5", max_input_tokens=512)
+    unlimited = OpenAIEmbeddingsResolver(model_name="text-embedding-3-small")
+
+    assert limited.resolve("org", "guild", "agent").max_input_tokens == 512
+    assert unlimited.resolve("org", "guild", "agent").max_input_tokens is None
+    with pytest.raises(ValueError):
+        OpenAIEmbeddingsResolver(max_input_tokens=0)
+
+
+def _embeddings_spec(max_input_tokens):
+    properties = {"model_name": "rustic/bge-small-en-v1.5"}
+    if max_input_tokens is not None:
+        properties["max_input_tokens"] = max_input_tokens
+    return DependencySpec(class_name=OpenAIEmbeddingsResolver.get_qualified_class_name(), properties=properties)
+
+
+def _splitter(conf, embeddings=None):
+    resolver = RecursiveSplitterResolver(conf=conf)
+    resolver.set_dependency_specs({} if embeddings is None else {"embeddings": embeddings})
+    return resolver.resolve("org", "guild", "agent")
+
+
+def test_splitter_keeps_its_chunk_size_without_embeddings():
+    splitter = _splitter({"chunk_size": 4000, "chunk_overlap": 200})
+
+    assert splitter.splitter._chunk_size == 4000
+    assert splitter.splitter._chunk_overlap == 200
+
+
+def test_splitter_fits_chunks_to_the_bound_embeddings(monkeypatch):
+    monkeypatch.setattr(openai, "LangchainOAIE", Mock(return_value=Mock()))
+
+    splitter = _splitter({"chunk_size": 4000, "chunk_overlap": 200}, _embeddings_spec(512))
+
+    assert splitter.splitter._chunk_size == 512 * CHARS_PER_TOKEN
+    assert splitter.splitter._chunk_overlap == 200 * 512 * CHARS_PER_TOKEN // 4000
+    assert all(len(chunk) <= 512 * CHARS_PER_TOKEN for chunk in splitter.split("word " * 2000))
+
+
+def test_splitter_keeps_chunks_already_small_enough(monkeypatch):
+    monkeypatch.setattr(openai, "LangchainOAIE", Mock(return_value=Mock()))
+
+    assert _splitter({"chunk_size": 1000}, _embeddings_spec(512)).splitter._chunk_size == 1000
+    assert _splitter({"chunk_size": 4000}, _embeddings_spec(None)).splitter._chunk_size == 4000
+
+
+def test_splitter_keeps_its_size_when_embeddings_cannot_be_built(monkeypatch):
+    monkeypatch.setattr(openai, "LangchainOAIE", Mock(side_effect=RuntimeError("no key")))
+
+    assert _splitter({"chunk_size": 4000}, _embeddings_spec(512)).splitter._chunk_size == 4000
+
+
+def test_token_counted_chunks_fit_the_limit_exactly():
+    conf = RecursiveSplitterConf(chunk_size=1000, chunk_overlap=100, hf_tokenizer_model="bert-base-uncased")
+
+    fitted = fit_to_embeddings(conf, 512)
+
+    assert fitted.chunk_size == 512 - SPECIAL_TOKENS
+    assert fitted.chunk_overlap < fitted.chunk_size
