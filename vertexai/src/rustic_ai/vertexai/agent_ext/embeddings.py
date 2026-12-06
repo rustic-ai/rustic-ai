@@ -1,4 +1,4 @@
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from google.genai.types import EmbedContentConfig, Part
 from pydantic.config import JsonDict
@@ -18,10 +18,20 @@ class VertexAIEmbeddingConf(VertexAIConf):
 
 DEFAULT_MODEL: str = "text-embedding-005"
 
+KNOWN_INPUT_LIMITS: Dict[str, int] = {
+    "text-embedding-005": 2048,
+    "text-embedding-004": 2048,
+    "text-multilingual-embedding-002": 2048,
+    "gemini-embedding-001": 2048,
+}
+"""Input limits, in tokens, of Vertex AI's text embeddings models, used when
+`max_input_tokens` is not set."""
+
 
 class VertexAIEmbeddings(Embeddings, VertexAIBase):
-    def __init__(self, model: str, conf: VertexAIEmbeddingConf):
+    def __init__(self, model: str, conf: VertexAIEmbeddingConf, max_input_tokens: Optional[int] = None):
         self.conf = conf
+        self.max_input_tokens = max_input_tokens
         VertexAIBase.__init__(self, conf.project_id, conf.location)
         self.model = model
 
@@ -81,13 +91,24 @@ class VertexAIEmbeddingsResolver(DependencyResolver[Embeddings]):
         self,
         model_name: str = DEFAULT_MODEL,
         conf: JsonDict = {},
+        max_input_tokens: Optional[int] = None,
     ):
+        """
+        Args:
+            max_input_tokens: The most tokens the model embeds in one input.
+                A text splitter beside these embeddings keeps its chunks
+                within it. Unset, the known limit of Vertex AI's models
+                (`KNOWN_INPUT_LIMITS`) is used, and none for other models.
+        """
         super().__init__()
+        if max_input_tokens is not None and max_input_tokens < 1:
+            raise ValueError("max_input_tokens must be at least 1")
         embedding_conf = VertexAIEmbeddingConf.model_validate(conf)
 
         self.embedding = VertexAIEmbeddings(
             model=model_name,
             conf=embedding_conf,
+            max_input_tokens=max_input_tokens or KNOWN_INPUT_LIMITS.get(model_name),
         )
 
     def resolve(self, org_id: str, guild_id: str, agent_id: str) -> Embeddings:

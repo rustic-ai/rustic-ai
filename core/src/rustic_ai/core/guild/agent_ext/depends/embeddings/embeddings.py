@@ -9,7 +9,8 @@ class Embeddings(ABC):
 
     max_input_tokens: Optional[int] = None
     """The most tokens the model embeds in one input, if known. A text
-    splitter that shares this model's binding keeps its chunks within it."""
+    splitter built on `EmbeddingsFittedSplitterResolver` that finds these
+    embeddings beside it keeps its chunks within the limit."""
 
     @abstractmethod
     def embed(self, text: List[str]) -> List[List[float]]:

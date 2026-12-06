@@ -113,6 +113,16 @@ class DependencyResolver(ABC, Generic[DT]):
         """
         self._dependency_specs = specs
 
+    def has_dependency(self, name: str) -> bool:
+        """
+        Whether a dependency is registered under a name, so the resolver can
+        inject it.
+
+        Args:
+            name: The name of the dependency.
+        """
+        return name in self._dependency_specs
+
     def inject(
         self,
         cls: Type[D],

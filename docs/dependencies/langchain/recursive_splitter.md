@@ -18,14 +18,26 @@ The `RecursiveSplitterResolver` provides an advanced text splitting service that
 
 ## Configuration
 
+The resolver takes:
+
 | Parameter | Type | Description | Default |
 |-----------|------|-------------|---------|
+| `conf` | `dict` | The splitter's settings (`RecursiveSplitterConf`, below) | `{}` |
+| `embeddings_key` | `str` | Key of the embeddings whose input limit chunks fit | `"embeddings"` |
+| `fit_to_embeddings` | `bool` | Lower `chunk_size` to the embeddings' input limit | `True` |
+
+`conf` holds:
+
+| Field | Type | Description | Default |
+|-------|------|-------------|---------|
+| `chunk_size` | `int` | Most characters (or tokens) in a chunk; an upper bound when fitting | `1000` |
+| `chunk_overlap` | `int` | Characters (or tokens) repeated between consecutive chunks | `100` |
 | `separators` | `List[str]` | Ordered list of separators to split on | See below |
-| `chunk_size` | `int` | Maximum chunk size in characters | `1000` |
-| `chunk_overlap` | `int` | Number of characters to overlap between chunks | `200` |
-| `add_start_index` | `bool` | Add chunk start index to metadata | `True` |
+| `keep_separator` | `bool \| "start" \| "end"` | Whether to keep separators in chunks, and at which end | `True` |
+| `is_separator_regex` | `bool` | Treat separators as regular expressions | `False` |
+| `add_start_index` | `bool` | Add chunk start index to metadata | `False` |
 | `strip_whitespace` | `bool` | Strip whitespace from chunk beginnings/ends | `True` |
-| `language` | `str` | Predefined separator set for a language/format | `None` |
+| `hf_tokenizer_model` | `str` | Hugging Face tokenizer to count tokens with; `chunk_size` is then in tokens | `None` |
 
 ### Default Separators
 
@@ -34,16 +46,6 @@ If not specified, the default separators (in order) are:
 2. `"\n"` (newline)
 3. `" "` (space)
 4. `""` (character-by-character)
-
-### Predefined Language Separators
-
-| Language | Description | Separators |
-|----------|-------------|------------|
-| `"python"` | Python code | Module, class, function, line breaks |
-| `"markdown"` | Markdown files | Headers, paragraphs, lists |
-| `"html"` | HTML documents | Elements, paragraphs, breaks |
-| `"cpp"` | C++ code | Class, function, line separations |
-| `"java"` | Java code | Class, method, line separations |
 
 ## Usage
 
@@ -60,21 +62,11 @@ guild_builder = (
         DependencySpec(
             class_name="rustic_ai.langchain.agent_ext.text_splitter.recursive_splitter.RecursiveSplitterResolver",
             properties={
-                "chunk_size": 1000,
-                "chunk_overlap": 200,
-                "separators": ["\n## ", "\n### ", "\n#### ", "\n", " ", ""]
-            }
-        )
-    )
-    # Or use a predefined language configuration
-    .add_dependency_resolver(
-        "markdown_splitter",
-        DependencySpec(
-            class_name="rustic_ai.langchain.agent_ext.text_splitter.recursive_splitter.RecursiveSplitterResolver",
-            properties={
-                "language": "markdown",
-                "chunk_size": 1500,
-                "chunk_overlap": 300
+                "conf": {
+                    "chunk_size": 1000,
+                    "chunk_overlap": 200,
+                    "separators": ["\n## ", "\n### ", "\n#### ", "\n", " ", ""],
+                }
             }
         )
     )
@@ -115,6 +107,56 @@ class DocumentProcessor(Agent):
             ]
         })
 ```
+
+## Fitting Chunks to the Embeddings
+
+A chunk longer than the embeddings model takes is truncated or refused when
+the vector store embeds it. So when the agent or guild also has embeddings
+under `embeddings_key` (`embeddings` by default, the key `ChromaResolver`
+injects its embeddings under) and the model reports `max_input_tokens`, the
+resolver lowers `chunk_size` to fit:
+
+- counting characters, to `max_input_tokens × 3` (`CHARS_PER_TOKEN`). English
+  prose and code run four to five characters a token, so this leaves room.
+  Chinese, Japanese and similar scripts run nearer one character a token:
+  count tokens for them (`hf_tokenizer_model`);
+- counting tokens, to `max_input_tokens - 8` (`SPECIAL_TOKENS`), measured with
+  the splitter's own tokenizer: set `hf_tokenizer_model` to the embeddings
+  model's tokenizer for exact sizes.
+
+The size is only ever lowered, `chunk_overlap` shrinks in proportion, and an
+info log line reports the change. The size stays as set when nothing is bound
+under the key, when the model reports no limit, when the embeddings can't be
+built here (a warning is logged; the agent that embeds reports the error), or
+with `fit_to_embeddings: false`, for embeddings that split long inputs
+themselves.
+
+The splitter never binds embeddings of its own: it reads the ones the agent
+already has. In Rustic Forge its implementation declares the need as optional,
+so a splitter alone brings no embeddings model, credentials or packages.
+
+```python
+guild_builder.add_dependency_resolver(
+    "embeddings",
+    DependencySpec(
+        class_name="rustic_ai.langchain.agent_ext.embeddings.openai.OpenAIEmbeddingsResolver",
+        properties={"model_name": "bge-small-en-v1.5", "max_input_tokens": 512},
+    ),
+)
+guild_builder.add_dependency_resolver(
+    "textsplitter",
+    DependencySpec(
+        class_name="rustic_ai.langchain.agent_ext.text_splitter.recursive_splitter.RecursiveSplitterResolver",
+        properties={"conf": {"chunk_size": 4000, "chunk_overlap": 200}},
+    ),
+)
+# Chunks are at most 1536 characters, with an overlap of 76.
+```
+
+The fitting lives in core
+(`rustic_ai.core.guild.agent_ext.depends.text_splitter.EmbeddingsFittedSplitterResolver`),
+so another splitter resolver gets it by subclassing that and building its
+splitter in `build_splitter(chunk_size, chunk_overlap)`.
 
 ## How Recursive Splitting Works
 
@@ -188,18 +230,20 @@ def process_code(self, ctx: agent.ProcessContext, recursive_splitter: RecursiveC
 DependencySpec(
     class_name="rustic_ai.langchain.agent_ext.text_splitter.recursive_splitter.RecursiveSplitterResolver",
     properties={
-        "separators": [
-            "\nARTICLE ",      # Split on articles first
-            "\nSection ",      # Then on sections
-            "\nSubsection ",   # Then on subsections
-            "\n\n",            # Then on paragraphs
-            "\n",              # Then on lines
-            ". ",              # Then on sentences
-            " ",               # Then on words
-            ""                 # Finally on characters
-        ],
-        "chunk_size": 1000,
-        "chunk_overlap": 200
+        "conf": {
+            "separators": [
+                "\nARTICLE ",      # Split on articles first
+                "\nSection ",      # Then on sections
+                "\nSubsection ",   # Then on subsections
+                "\n\n",            # Then on paragraphs
+                "\n",              # Then on lines
+                ". ",              # Then on sentences
+                " ",               # Then on words
+                ""                 # Finally on characters
+            ],
+            "chunk_size": 1000,
+            "chunk_overlap": 200,
+        }
     }
 )
 ```
@@ -210,18 +254,20 @@ DependencySpec(
 DependencySpec(
     class_name="rustic_ai.langchain.agent_ext.text_splitter.recursive_splitter.RecursiveSplitterResolver",
     properties={
-        "separators": [
-            "\n# ",            # Split on main headers
-            "\n## ",           # Then on subheaders
-            "\n### ",          # Then on sub-subheaders
-            "\n\n",            # Then on paragraphs
-            ". ",              # Then on sentences
-            ", ",              # Then on clauses
-            " ",               # Then on words
-            ""                 # Finally on characters
-        ],
-        "chunk_size": 1500,
-        "chunk_overlap": 300
+        "conf": {
+            "separators": [
+                "\n# ",            # Split on main headers
+                "\n## ",           # Then on subheaders
+                "\n### ",          # Then on sub-subheaders
+                "\n\n",            # Then on paragraphs
+                ". ",              # Then on sentences
+                ", ",              # Then on clauses
+                " ",               # Then on words
+                ""                 # Finally on characters
+            ],
+            "chunk_size": 1500,
+            "chunk_overlap": 300,
+        }
     }
 )
 ```
