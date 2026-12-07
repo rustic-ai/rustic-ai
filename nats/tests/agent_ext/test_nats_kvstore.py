@@ -26,8 +26,8 @@ class TestNATSKVStoreFromNatsUrl(BaseTestKVStore):
     """With no servers, the resolver connects to the server NATS_URL names."""
 
     @pytest.fixture
-    def dep_map(self) -> dict:
-        assert os.environ.get("NATS_URL"), "these tests read the server from NATS_URL"
+    def dep_map(self, monkeypatch) -> dict:
+        monkeypatch.setenv("NATS_URL", os.environ.get("NATS_URL", "nats://localhost:4222"))
         return {
             "kvstore": DependencySpec(
                 class_name=NATSKVStoreResolver.get_qualified_class_name(),
