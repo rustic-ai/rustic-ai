@@ -1,6 +1,7 @@
 """NATS KV-backed agent key-value store."""
 
 import json
+import os
 import re
 
 from rustic_ai.core.guild.agent_ext.depends.dependency_resolver import (
@@ -53,11 +54,29 @@ class NATSKVStore(BaseKVStore):
             pass
 
 
+NATS_URL_ENV = "NATS_URL"
+
+
+def _servers_from_env() -> list[str]:
+    """The servers NATS_URL names (comma-separated), or none."""
+    return [url.strip() for url in os.environ.get(NATS_URL_ENV, "").split(",") if url.strip()]
+
+
 class NATSKVStoreResolver(DependencyResolver[NATSKVStore]):
-    """Resolves NATSKVStore instances for agents, sharing a single NATS connection."""
+    """Resolves NATSKVStore instances for agents, sharing a single NATS connection.
+
+    Without ``servers``, it connects to the servers ``NATS_URL`` names: the
+    server Forge's agents already use for messaging, an embedded one included.
+    Without either, it connects to ``nats://localhost:4222``.
+    """
 
     def __init__(self, **kwargs) -> None:
         super().__init__()
+        if not kwargs.get("servers"):
+            kwargs.pop("servers", None)
+            servers = _servers_from_env()
+            if servers:
+                kwargs["servers"] = servers
         config = NATSBackendConfig.model_validate(kwargs)
         self._connection_mgr = NATSConnectionManager(config)
         self._js = self._connection_mgr.get_js()
