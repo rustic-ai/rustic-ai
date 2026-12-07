@@ -3,8 +3,11 @@ from typing import Callable, Literal, Union
 from langchain_text_splitters import CharacterTextSplitter
 from pydantic import BaseModel
 
-from rustic_ai.core.guild.agent_ext.depends import DependencyResolver
-from rustic_ai.core.guild.agent_ext.depends.text_splitter import TextSplitter
+from rustic_ai.core.guild.agent_ext.depends.text_splitter import (
+    EMBEDDINGS_KEY,
+    EmbeddingsFittedSplitterResolver,
+    TextSplitter,
+)
 from rustic_ai.core.utils import JsonDict
 
 
@@ -39,13 +42,37 @@ class CharacterSplitter(TextSplitter):
         return self.splitter.split_text(text)
 
 
-class CharacterSplitterResolver(DependencyResolver[TextSplitter]):
-    memoize_resolution: bool = False
+class CharacterSplitterResolver(EmbeddingsFittedSplitterResolver):
+    """
+    Resolves a character text splitter. When the agent or guild has
+    embeddings under `embeddings_key` and the model says how many tokens it
+    takes, `chunk_size` is lowered to fit it. The splitter cuts only at its
+    separator, so a single passage longer than the chunk size stays whole:
+    use the recursive splitter where every chunk must fit.
 
-    def __init__(self, conf: JsonDict = {}):
-        super().__init__()
-        splitter_conf = CharacterSplitterConf.model_validate(conf)
-        self.splitter = CharacterSplitter(splitter_conf)
+    Args:
+        conf: The splitter's settings (`CharacterSplitterConf`).
+        embeddings_key: The key of the embeddings to fit, `embeddings` by
+            default.
+        fit_to_embeddings: Set it to False to keep `chunk_size` as set.
+    """
 
-    def resolve(self, org_id: str, guild_id: str, agent_id: str) -> TextSplitter:
-        return self.splitter
+    def __init__(
+        self,
+        conf: JsonDict = {},
+        embeddings_key: str = EMBEDDINGS_KEY,
+        fit_to_embeddings: bool = True,
+    ):
+        self.conf = CharacterSplitterConf.model_validate(conf)
+        super().__init__(
+            chunk_size=self.conf.chunk_size,
+            chunk_overlap=self.conf.chunk_overlap,
+            counts_tokens=False,
+            embeddings_key=embeddings_key,
+            fit_to_embeddings=fit_to_embeddings,
+        )
+
+    def build_splitter(self, chunk_size: int, chunk_overlap: int) -> TextSplitter:
+        return CharacterSplitter(
+            self.conf.model_copy(update={"chunk_size": chunk_size, "chunk_overlap": chunk_overlap})
+        )

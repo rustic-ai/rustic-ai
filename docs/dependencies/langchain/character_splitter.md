@@ -18,12 +18,24 @@ The `CharacterSplitterResolver` provides a text splitting service that divides t
 
 ## Configuration
 
+The resolver takes:
+
 | Parameter | Type | Description | Default |
 |-----------|------|-------------|---------|
+| `conf` | `dict` | The splitter's settings (`CharacterSplitterConf`, below) | `{}` |
+| `embeddings_key` | `str` | Key of the embeddings whose input limit chunks fit | `"embeddings"` |
+| `fit_to_embeddings` | `bool` | Lower `chunk_size` to the embeddings' input limit | `True` |
+
+`conf` holds:
+
+| Field | Type | Description | Default |
+|-------|------|-------------|---------|
 | `separator` | `str` | Character(s) to split on | `"\n\n"` (blank line) |
-| `chunk_size` | `int` | Maximum chunk size in characters | `1000` |
-| `chunk_overlap` | `int` | Number of characters to overlap between chunks | `200` |
-| `add_start_index` | `bool` | Add chunk start index to metadata | `True` |
+| `is_separator_regex` | `bool` | Treat the separator as a regular expression | `False` |
+| `chunk_size` | `int` | Most characters in a chunk; an upper bound when fitting | `1000` |
+| `chunk_overlap` | `int` | Characters repeated between consecutive chunks | `100` |
+| `keep_separator` | `bool \| "start" \| "end"` | Whether to keep the separator in chunks, and at which end | `False` |
+| `add_start_index` | `bool` | Add chunk start index to metadata | `False` |
 | `strip_whitespace` | `bool` | Strip whitespace from chunk beginnings/ends | `True` |
 
 ## Usage
@@ -41,9 +53,11 @@ guild_builder = (
         DependencySpec(
             class_name="rustic_ai.langchain.agent_ext.text_splitter.character_splitter.CharacterSplitterResolver",
             properties={
-                "separator": "\n\n",  # Split on blank lines
-                "chunk_size": 1000,
-                "chunk_overlap": 200
+                "conf": {
+                    "separator": "\n\n",  # Split on blank lines
+                    "chunk_size": 1000,
+                    "chunk_overlap": 200,
+                }
             }
         )
     )
@@ -178,6 +192,55 @@ Character splitting works well when:
 - Text is relatively well-structured
 
 For more complex splitting needs involving recursive separators or language-aware splitting, consider using [RecursiveSplitterResolver](recursive_splitter.md).
+
+## Fitting Chunks to the Embeddings
+
+A chunk longer than the embeddings model takes is truncated or refused when
+the vector store embeds it. So when the agent or guild also has embeddings
+under `embeddings_key` (`embeddings` by default, the key `ChromaResolver`
+injects its embeddings under) and the model reports `max_input_tokens`, the
+resolver lowers `chunk_size` to `max_input_tokens × 3` (`CHARS_PER_TOKEN`).
+English prose and code run four to five characters a token, so this leaves
+room. Chinese, Japanese and similar scripts run nearer one character a token:
+count tokens for them with the recursive splitter.
+
+This splitter cuts only at its separator, so a single passage longer than the
+chunk size stays whole (LangChain logs a warning). Use the
+[RecursiveSplitterResolver](recursive_splitter.md) where every chunk must fit.
+
+The size is only ever lowered, `chunk_overlap` shrinks in proportion, and an
+info log line reports the change. The size stays as set when nothing is bound
+under the key, when the model reports no limit, when the embeddings can't be
+built here (a warning is logged; the agent that embeds reports the error), or
+with `fit_to_embeddings: false`, for embeddings that split long inputs
+themselves.
+
+The splitter never binds embeddings of its own: it reads the ones the agent
+already has. In Rustic Forge its implementation declares the need as optional,
+so a splitter alone brings no embeddings model, credentials or packages.
+
+```python
+guild_builder.add_dependency_resolver(
+    "embeddings",
+    DependencySpec(
+        class_name="rustic_ai.langchain.agent_ext.embeddings.openai.OpenAIEmbeddingsResolver",
+        properties={"model_name": "bge-small-en-v1.5", "max_input_tokens": 512},
+    ),
+)
+guild_builder.add_dependency_resolver(
+    "textsplitter",
+    DependencySpec(
+        class_name="rustic_ai.langchain.agent_ext.text_splitter.character_splitter.CharacterSplitterResolver",
+        properties={"conf": {"chunk_size": 4000, "chunk_overlap": 200}},
+    ),
+)
+# Chunks are at most 1536 characters, with an overlap of 76.
+```
+
+The fitting lives in core
+(`rustic_ai.core.guild.agent_ext.depends.text_splitter.EmbeddingsFittedSplitterResolver`),
+so another splitter resolver gets it by subclassing that and building its
+splitter in `build_splitter(chunk_size, chunk_overlap)`.
 
 ## Related Resolvers
 

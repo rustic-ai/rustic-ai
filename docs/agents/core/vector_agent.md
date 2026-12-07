@@ -88,7 +88,10 @@ class IngestCompleted(BaseModel):
 1. The agent receives an `IngestDocuments` message with document links
 2. For each document:
    - The content is loaded from the file or URL
-   - The text is split into chunks using the text splitter dependency
+   - The text is split into chunks using the text splitter dependency. A
+     splitter built on `EmbeddingsFittedSplitterResolver` (both LangChain
+     splitters are) keeps its chunks within the input limit of the embeddings
+     the vector store uses, when both are under the key `embeddings`
    - Each chunk is converted to embeddings using the embeddings dependency
    - The embeddings are stored in the vector store with associated metadata
 3. The agent emits an `IngestCompleted` message with statistics
@@ -212,5 +215,8 @@ This pattern significantly improves the quality and factuality of LLM responses 
 - The quality of vector search depends on the embeddings model used
 - Performance depends on the vector store implementation
 - Document chunking strategies significantly impact search quality
+- Chunks are fitted to the embeddings model only when it reports
+  `max_input_tokens`: set it on embeddings that an OpenAI-compatible server
+  runs (see [OpenAIEmbeddingsResolver](../../dependencies/langchain/openai_embeddings.md#input-limit))
 - Large document collections require more storage and compute resources
 - Consider metadata filtering to improve search efficiency in large collections 

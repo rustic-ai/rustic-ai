@@ -20,14 +20,47 @@ The `OpenAIEmbeddingsResolver` provides access to OpenAI's embedding models for 
 
 | Parameter | Type | Description | Default |
 |-----------|------|-------------|---------|
-| `model` | `str` | Embedding model name | `"text-embedding-ada-002"` |
-| `dimensions` | `int` | Number of dimensions for the embeddings | Model-dependent |
-| `api_key` | `str` | OpenAI API key | `None` (uses environment variables) |
-| `organization` | `str` | OpenAI organization ID | `None` |
-| `timeout` | `int` | Request timeout in seconds | `60` |
-| `max_retries` | `int` | Maximum number of retries for failed requests | `6` |
-| `batch_size` | `int` | Maximum number of texts to embed in one API call | `100` |
-| `chunk_size` | `int` | Maximum chunk size when dealing with very long texts | `1000` |
+| `model_name` | `str` | Embedding model name | `"text-embedding-ada-002"` |
+| `deployment` | `str` | Deployment name sent to the server | the model name |
+| `model_conf` | `dict` | Client settings (`OpenAIEmbeddingConf`, below) | `{}` |
+| `max_input_tokens` | `int` | The most tokens the model embeds in one input; see [Input Limit](#input-limit) | known limit of OpenAI's models, else `None` |
+
+`model_conf` holds:
+
+| Field | Type | Description | Default |
+|-------|------|-------------|---------|
+| `openai_api_key` | `str` | OpenAI API key | `None` (uses `OPENAI_API_KEY`) |
+| `openai_api_base` | `str` | Base URL, for a proxy or an OpenAI-compatible server | `None` |
+| `openai_api_version` | `str` | API version (Azure) | `None` (uses `OPENAI_API_VERSION`) |
+| `openai_api_type` | `str` | API type (Azure) | `None` |
+| `openai_proxy` | `str` | Explicit proxy | `None` |
+| `openai_organization` | `str` | OpenAI organization ID | `None` (uses `OPENAI_ORG_ID`) |
+| `embedding_ctx_length` | `int` | Most tokens sent at once when the client splits inputs | `8191` |
+| `check_embedding_ctx_length` | `bool` | Split long inputs with OpenAI's tokenizer; set `False` for servers running other models, such as llama.cpp | LangChain's default |
+
+## Input Limit
+
+`max_input_tokens` is what a text splitter beside these embeddings reads to
+keep its chunks within the model's input (see
+[RecursiveSplitterResolver](recursive_splitter.md#fitting-chunks-to-the-embeddings)).
+Unset, OpenAI's own models report their known limit (8191 tokens for
+`text-embedding-3-small`, `text-embedding-3-large` and
+`text-embedding-ada-002`, in `KNOWN_INPUT_LIMITS`) and other models none, so
+splitters keep their chunk size. Set it for a model an OpenAI-compatible server
+runs, such as 512 for BGE Small:
+
+```python
+DependencySpec(
+    class_name="rustic_ai.langchain.agent_ext.embeddings.openai.OpenAIEmbeddingsResolver",
+    properties={
+        "model_name": "bge-small-en-v1.5",
+        "max_input_tokens": 512,
+        "model_conf": {"openai_api_base": "http://127.0.0.1:8080/v1", "check_embedding_ctx_length": False},
+    },
+)
+```
+
+A value below 1 is refused.
 
 ## Usage
 
@@ -44,9 +77,9 @@ guild_builder = (
         DependencySpec(
             class_name="rustic_ai.langchain.agent_ext.embeddings.openai.OpenAIEmbeddingsResolver",
             properties={
-                "model": "text-embedding-ada-002",
-                "dimensions": 1536,
-                "api_key": "sk-..."  # or use environment variable OPENAI_API_KEY
+                "model_name": "text-embedding-3-small",
+                # The API key comes from the OPENAI_API_KEY environment variable,
+                # or model_conf={"openai_api_key": ...}.
             }
         )
     )

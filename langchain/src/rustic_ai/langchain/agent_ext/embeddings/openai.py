@@ -1,4 +1,4 @@
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from langchain_core.embeddings import Embeddings as LangchainEmbeddings
 from langchain_openai import OpenAIEmbeddings as LangchainOAIE
@@ -9,6 +9,15 @@ from rustic_ai.core.guild.agent_ext.depends.embeddings import Embeddings
 from rustic_ai.core.utils import JsonDict
 
 DEFAULT_MODEL: str = "text-embedding-ada-002"
+
+KNOWN_INPUT_LIMITS: Dict[str, int] = {
+    "text-embedding-3-small": 8191,
+    "text-embedding-3-large": 8191,
+    "text-embedding-ada-002": 8191,
+}
+"""Input limits, in tokens, of OpenAI's embeddings models, used when
+`max_input_tokens` is not set. Other models, such as those an
+OpenAI-compatible server runs, report a limit only when it is set."""
 
 
 class OpenAIEmbeddingConf(BaseModel):
@@ -39,7 +48,14 @@ class OpenAIEmbeddings(Embeddings):
     Embeddings backed by Open AI.
     """
 
-    def __init__(self, model: str, deployment: str, conf: OpenAIEmbeddingConf):
+    def __init__(
+        self,
+        model: str,
+        deployment: str,
+        conf: OpenAIEmbeddingConf,
+        max_input_tokens: Optional[int] = None,
+    ):
+        self.max_input_tokens = max_input_tokens
         self.oaie = LangchainOAIE(
             model=model,
             deployment=deployment,
@@ -62,14 +78,26 @@ class OpenAIEmbeddingsResolver(DependencyResolver[Embeddings]):
         model_name: str = DEFAULT_MODEL,
         deployment: Optional[str] = None,
         model_conf: JsonDict = {},
+        max_input_tokens: Optional[int] = None,
     ):
+        """
+        Args:
+            max_input_tokens: The most tokens the model embeds in one input,
+                such as 512 for BGE Small. A text splitter beside these
+                embeddings keeps its chunks within it. Unset, OpenAI's own
+                models report their known limit (`KNOWN_INPUT_LIMITS`) and
+                other models none.
+        """
         super().__init__()
+        if max_input_tokens is not None and max_input_tokens < 1:
+            raise ValueError("max_input_tokens must be at least 1")
         mconf = OpenAIEmbeddingConf.model_validate(model_conf)
 
         self.embedding = OpenAIEmbeddings(
             model=model_name,
             deployment=deployment or model_name,
             conf=mconf,
+            max_input_tokens=max_input_tokens or KNOWN_INPUT_LIMITS.get(model_name),
         )
 
     def resolve(self, org_id: str, guild_id: str, agent_id: str) -> Embeddings:

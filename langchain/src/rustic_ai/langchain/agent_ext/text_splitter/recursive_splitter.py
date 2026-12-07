@@ -3,8 +3,11 @@ from typing import Callable, List, Literal, Optional, Union
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from pydantic import BaseModel
 
-from rustic_ai.core.guild.agent_ext.depends import DependencyResolver
-from rustic_ai.core.guild.agent_ext.depends.text_splitter import TextSplitter
+from rustic_ai.core.guild.agent_ext.depends.text_splitter import (
+    EMBEDDINGS_KEY,
+    EmbeddingsFittedSplitterResolver,
+    TextSplitter,
+)
 from rustic_ai.core.utils import JsonDict
 
 
@@ -76,13 +79,36 @@ class RecursiveSplitter(TextSplitter):
         return self.splitter.split_text(text)
 
 
-class RecursiveSplitterResolver(DependencyResolver[TextSplitter]):
-    memoize_resolution: bool = False
+class RecursiveSplitterResolver(EmbeddingsFittedSplitterResolver):
+    """
+    Resolves a recursive text splitter. When the agent or guild has
+    embeddings under `embeddings_key` and the model says how many tokens it
+    takes, chunks are kept small enough for it, so the splitter and the
+    vector store that embeds its chunks always agree.
 
-    def __init__(self, conf: JsonDict = {}):
-        super().__init__()
-        splitter_conf = RecursiveSplitterConf.model_validate(conf)
-        self.splitter = RecursiveSplitter(splitter_conf)
+    Args:
+        conf: The splitter's settings (`RecursiveSplitterConf`).
+        embeddings_key: The key of the embeddings to fit, `embeddings` by
+            default.
+        fit_to_embeddings: Set it to False to keep `chunk_size` as set.
+    """
 
-    def resolve(self, org_id: str, guild_id: str, agent_id: str) -> TextSplitter:
-        return self.splitter
+    def __init__(
+        self,
+        conf: JsonDict = {},
+        embeddings_key: str = EMBEDDINGS_KEY,
+        fit_to_embeddings: bool = True,
+    ):
+        self.conf = RecursiveSplitterConf.model_validate(conf)
+        super().__init__(
+            chunk_size=self.conf.chunk_size,
+            chunk_overlap=self.conf.chunk_overlap,
+            counts_tokens=self.conf.hf_tokenizer_model is not None,
+            embeddings_key=embeddings_key,
+            fit_to_embeddings=fit_to_embeddings,
+        )
+
+    def build_splitter(self, chunk_size: int, chunk_overlap: int) -> TextSplitter:
+        return RecursiveSplitter(
+            self.conf.model_copy(update={"chunk_size": chunk_size, "chunk_overlap": chunk_overlap})
+        )
