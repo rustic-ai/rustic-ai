@@ -199,10 +199,14 @@ A chunk longer than the embeddings model takes is truncated or refused when
 the vector store embeds it. So when the agent or guild also has embeddings
 under `embeddings_key` (`embeddings` by default, the key `ChromaResolver`
 injects its embeddings under) and the model reports `max_input_tokens`, the
-resolver lowers `chunk_size` to `max_input_tokens × 3` (`CHARS_PER_TOKEN`).
-English prose and code run four to five characters a token, so this leaves
-room. Chinese, Japanese and similar scripts run nearer one character a token:
-count tokens for them with the recursive splitter.
+resolver lowers `chunk_size` to one character per token, less 8 for the
+model's own markers: `(max_input_tokens - 8) × 1` (`SPECIAL_TOKENS`,
+`CHARS_PER_TOKEN`). English prose runs four to five characters a token, but
+web pages full of links, identifiers, numbers, and scripts such as Chinese or
+Japanese run near one, and tokenizers rarely make more than one token of a
+character. Only models with small limits are affected: a 512-token model gets
+504-character chunks, while an 8191-token model keeps a chunk size of 1000.
+For exact sizes, count tokens with the recursive splitter.
 
 This splitter cuts only at its separator, so a single passage longer than the
 chunk size stays whole (LangChain logs a warning). Use the
@@ -234,7 +238,7 @@ guild_builder.add_dependency_resolver(
         properties={"conf": {"chunk_size": 4000, "chunk_overlap": 200}},
     ),
 )
-# Chunks are at most 1536 characters, with an overlap of 76.
+# Chunks are at most 504 characters, with an overlap of 25.
 ```
 
 The fitting lives in core

@@ -17,6 +17,11 @@ from rustic_ai.core.guild.agent_ext.depends.text_splitter import (
 from rustic_ai.core.guild.dsl import DependencySpec
 
 
+def char_limit(max_input_tokens: int) -> int:
+    """The longest chunk, in characters, for a model taking this many tokens."""
+    return (max_input_tokens - SPECIAL_TOKENS) * CHARS_PER_TOKEN
+
+
 class FixedEmbeddings(Embeddings):
     def __init__(self, max_input_tokens):
         self.max_input_tokens = max_input_tokens
@@ -91,12 +96,21 @@ class TestFitChunkSize:
         assert fit_chunk_size(4000, 200, 0, counts_tokens=False) == ChunkSize(4000, 200)
 
     def test_keeps_a_size_that_already_fits(self):
-        assert fit_chunk_size(1000, 100, 512, counts_tokens=False) == ChunkSize(1000, 100)
+        assert fit_chunk_size(400, 40, 512, counts_tokens=False) == ChunkSize(400, 40)
+        assert fit_chunk_size(1000, 100, 8191, counts_tokens=False) == ChunkSize(1000, 100)
+
+    def test_lowers_a_default_size_for_a_512_token_model(self):
+        # Web pages full of links run near one character a token, so a
+        # 1000-character chunk overflowed BGE Small's 512 tokens.
+        fitted = fit_chunk_size(1000, 100, 512, counts_tokens=False)
+
+        assert fitted.size == 512 - SPECIAL_TOKENS
+        assert fitted.overlap == 100 * fitted.size // 1000
 
     def test_lowers_a_character_size_and_scales_the_overlap(self):
         fitted = fit_chunk_size(4000, 200, 512, counts_tokens=False)
 
-        assert fitted.size == 512 * CHARS_PER_TOKEN
+        assert fitted.size == char_limit(512)
         assert fitted.overlap == 200 * fitted.size // 4000
 
     def test_leaves_room_for_special_tokens_when_counting_tokens(self):
@@ -128,7 +142,7 @@ class TestEmbeddingsFittedSplitterResolver:
         assert longest_chunk(splitter_resolver({})) == 4000
 
     def test_fits_chunks_to_the_embeddings_beside_it(self):
-        assert longest_chunk(splitter_resolver({"embeddings": embeddings(default=512)})) == 512 * CHARS_PER_TOKEN
+        assert longest_chunk(splitter_resolver({"embeddings": embeddings(default=512)})) == char_limit(512)
 
     def test_keeps_its_size_when_the_model_reports_no_limit(self):
         assert longest_chunk(splitter_resolver({"embeddings": embeddings(silent=True)})) == 4000
@@ -142,7 +156,7 @@ class TestEmbeddingsFittedSplitterResolver:
     def test_reads_the_embeddings_under_its_key(self):
         specs = {"embeddings": embeddings(default=8191), "small": embeddings(default=100)}
 
-        assert longest_chunk(splitter_resolver(specs, embeddings_key="small")) == 100 * CHARS_PER_TOKEN
+        assert longest_chunk(splitter_resolver(specs, embeddings_key="small")) == char_limit(100)
         assert longest_chunk(splitter_resolver(specs)) == 4000
 
     def test_refuses_an_empty_key(self):
@@ -159,7 +173,7 @@ class TestEmbeddingsFittedSplitterResolver:
     def test_fits_each_guild_and_builds_one_splitter_per_size(self):
         resolver = splitter_resolver({"embeddings": embeddings(limits={"small": 100, "large": 8191})})
 
-        assert longest_chunk(resolver, "small") == 100 * CHARS_PER_TOKEN
+        assert longest_chunk(resolver, "small") == char_limit(100)
         assert longest_chunk(resolver, "large") == 4000
         assert resolver.resolve("org", "small", "agent") is resolver.resolve("org", "small", "agent")
         assert resolver.built == 2
@@ -169,4 +183,4 @@ class TestEmbeddingsFittedSplitterResolver:
 
         with caplog.at_level(logging.INFO):
             resolver.resolve("org", "guild", "agent")
-        assert "Text chunks of at most 1536 characters (not 4000)" in caplog.text
+        assert "Text chunks of at most 504 characters (not 4000)" in caplog.text
