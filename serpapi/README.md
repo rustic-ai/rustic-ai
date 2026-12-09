@@ -19,7 +19,7 @@ pip install "rusticai-serpapi[local]"
 python -m rustic_ai.serpapi.local_setup   # optional one-time step: accept consent pages, solve a CAPTCHA, sign in
 ```
 
-In the guild spec, use `"class_name": "rustic_ai.serpapi.local_agent.LocalSERPAgent"`. Set `"headless": false` for a real, minimized Chrome window: Google is far less likely to block it, and if a CAPTCHA does appear, the window pops up so you can solve it. When a search is blocked or fails, the agent sends a `SearchError` with a `reason` and doesn't switch engines by itself.
+In the guild spec, use `"class_name": "rustic_ai.serpapi.local_agent.LocalSERPAgent"`. Set `"headless": false` for a real, minimized Chrome window: Google is far less likely to block it, and if a CAPTCHA does appear, the window pops up so you can solve it. While the window waits for you, the agent sends a `SearchUpdate` (`engine`, `reason`, `wait_s`) so the guild can tell the user. When a search is blocked or fails, the agent sends a `SearchError` with a `reason` and doesn't switch engines by itself. The browser profile lives in `~/.rustic_ai/rustic_assistant/search` by default; a profile in the old default folder, `~/.rustic_ai/local_serp/profile`, is moved there on first start.
 
 See [docs/agents/serpapi/local_serp_agent.md](../docs/agents/serpapi/local_serp_agent.md) for modes, errors and configuration.
 

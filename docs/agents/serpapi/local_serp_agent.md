@@ -30,6 +30,7 @@ The messages are the same as `SERPAgent`'s, so switching agents only means chang
 - **Input:** `SERPQuery(engine, query, id, num, start)`. The `engine` can be `google`, `bing` or `duckduckgo`.
 - **Output:** `SERPResults`. Each result is a `MediaLink` with the same metadata keys as `SERPAgent` (`title`, `snippet`, `date`, `search_position`, `query_id`, `favicon`), plus `engine` and `source: "local_browser"`. A search that finds nothing returns an empty `SERPResults`.
 - **Errors:** `SearchError`. The agent searches only the requested engine and never switches to another one on its own.
+- **While waiting for the user:** `SearchUpdate(id, engine, reason, wait_s)`, sent when the window comes forward for the user to solve a CAPTCHA or consent page, before the `SERPResults` or `SearchError`. `engine` is the engine's display name (`Google`, `Bing`, `DuckDuckGo`), `reason` is `captcha` or `consent`, and `wait_s` is how long the search waits. Nothing is sent in headless mode or with `captcha_wait_s: 0`, which never wait.
 
 ### Errors
 
@@ -84,7 +85,7 @@ Close the window when you're done. Stop any running `LocalSERPAgent` first, beca
 | `hide_window` | `true` | Headed mode: keep the window minimized except while a CAPTCHA needs solving. |
 | `captcha_wait_s` | `120` | Headed mode: seconds to wait for the user to solve a CAPTCHA or consent page. `0` turns waiting off. |
 | `browser_channel` | `"chrome"` | Playwright browser channel. `null` uses bundled Chromium. |
-| `user_data_dir` | `~/.rustic_ai/local_serp/profile` | Root folder of the persistent browser profile. |
+| `user_data_dir` | `~/.rustic_ai/rustic_assistant/search` | Root folder of the persistent browser profile. With the default, a profile left at the old default, `~/.rustic_ai/local_serp/profile`, is moved there on first start, unless the new folder already exists. |
 | `hl` / `gl` | `"en"` / `"us"` | Language and region. |
 | `min_delay_s` / `max_delay_s` | `1.0` / `3.0` | Random pause between result pages. |
 | `max_pages` | `5` | Maximum result pages loaded per search. |

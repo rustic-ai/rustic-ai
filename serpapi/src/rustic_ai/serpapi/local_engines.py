@@ -81,6 +81,8 @@ class LocalSearchEngine(ABC):
     """A search engine the agent can drive: how to build its URLs, paginate, and parse its result pages."""
 
     name: str
+    # The name shown to people, such as "Google".
+    display_name: str
     page_size: int
     # Playwright selectors for buttons that dismiss a cookie/consent wall.
     consent_selectors: Tuple[str, ...] = ()
@@ -114,6 +116,7 @@ class LocalSearchEngine(ABC):
 
 class GoogleEngine(LocalSearchEngine):
     name = "google"
+    display_name = "Google"
     page_size = 10
     consent_selectors = (
         'button:has-text("Reject all")',
@@ -190,6 +193,7 @@ class GoogleEngine(LocalSearchEngine):
 
 class BingEngine(LocalSearchEngine):
     name = "bing"
+    display_name = "Bing"
     page_size = 10
     consent_selectors = ("#bnp_btn_accept", "button#bnp_btn_reject")
     # Bing ignores `first=` on a fresh request and serves page 1 again; its own "Next" link paginates reliably.
@@ -239,6 +243,7 @@ class BingEngine(LocalSearchEngine):
 
 class DuckDuckGoEngine(LocalSearchEngine):
     name = "duckduckgo"
+    display_name = "DuckDuckGo"
     page_size = 10
     next_page_selector = "input[type='submit'][value='Next']"
 

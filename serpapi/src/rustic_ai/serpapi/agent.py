@@ -64,6 +64,18 @@ class SERPResults(BaseModel):
     total_results: Optional[int] = Field(default=None)
 
 
+class SearchUpdate(BaseModel):
+    """
+    Sent while a search waits for the user: the engine showed a CAPTCHA or consent page in a visible browser window,
+    and the search waits up to `wait_s` seconds for the user to clear it. A `SERPResults` or `SearchError` follows.
+    """
+
+    id: str = Field(default="")
+    engine: str = Field(description='The engine\'s display name, such as "Google".')
+    reason: str = Field(description='"captcha" or "consent".')
+    wait_s: float = Field(description="The longest the search waits for the user, in seconds.")
+
+
 class SearchError(BaseModel):
 
     id: str = Field(default="")

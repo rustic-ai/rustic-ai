@@ -38,6 +38,7 @@ from rustic_ai.serpapi.local_engines import (
     LocalSearchEngine,
     RawResult,
 )
+from rustic_ai.serpapi.search import OnBlocked
 
 # Extra time the caller waits beyond the search's own deadline, so the search can cancel itself cleanly first.
 _DEADLINE_SLACK_S = 15.0
@@ -83,7 +84,7 @@ class LocalSERPConfig(BaseAgentProps):
     )
     user_data_dir: Optional[str] = Field(
         default=None,
-        description="Persistent browser profile root. Defaults to ~/.rustic_ai/local_serp/profile.",
+        description="Persistent browser profile root. Defaults to ~/.rustic_ai/rustic_assistant/search.",
     )
     hl: str = Field(default="en", description="Interface language.")
     gl: str = Field(default="us", description="Country / region.")
@@ -145,11 +146,17 @@ class LocalBrowserSearch:
         self._search_lock = asyncio.Lock()
         self._loop_thread = get_playwright_loop_thread()
 
-    def search(self, query: SERPQuery) -> SERPResults:
-        """Search synchronously; raises `LocalSearchFailure` when the search cannot be completed."""
+    def search(self, query: SERPQuery, on_blocked: Optional[OnBlocked] = None) -> SERPResults:
+        """
+        Search synchronously; raises `LocalSearchFailure` when the search cannot be completed.
+
+        `on_blocked` is called once per wait for the user, just before it. It runs on the browser's event-loop thread,
+        not the caller's, and must return quickly; an exception it raises is logged and ignored.
+        """
         try:
             results, total_results = self._loop_thread.run_coroutine(
-                self._run_search(self.engine_for(query), query), timeout=self.deadline_s() + _DEADLINE_SLACK_S
+                self._run_search(self.engine_for(query), query, on_blocked),
+                timeout=self.deadline_s() + _DEADLINE_SLACK_S,
             )
         except Exception as e:
             raise self.as_failure(e) from e
@@ -229,18 +236,26 @@ class LocalBrowserSearch:
         user_wait = 0.0 if self.config.headless else self.config.captcha_wait_s
         return self.config.search_timeout_s + user_wait
 
-    async def _run_search(self, engine: LocalSearchEngine, query: SERPQuery) -> Tuple[List[RawResult], Optional[int]]:
+    async def _run_search(
+        self, engine: LocalSearchEngine, query: SERPQuery, on_blocked: Optional[OnBlocked] = None
+    ) -> Tuple[List[RawResult], Optional[int]]:
         async with self._search_lock:
             if self._browser is None:
                 self._browser = self._create_browser()
             try:
-                return await asyncio.wait_for(self._collect(self._browser, engine, query), self.deadline_s())
+                return await asyncio.wait_for(
+                    self._collect(self._browser, engine, query, on_blocked), self.deadline_s()
+                )
             finally:
                 if self.config.close_browser_after_request:
                     await self._browser.close()
 
     async def _collect(
-        self, browser: LocalBrowser, engine: LocalSearchEngine, query: SERPQuery
+        self,
+        browser: LocalBrowser,
+        engine: LocalSearchEngine,
+        query: SERPQuery,
+        on_blocked: Optional[OnBlocked] = None,
     ) -> Tuple[List[RawResult], Optional[int]]:
         """Collect `query.num` results starting at `query.start`, page by page."""
         offset = query.start or 0
@@ -265,7 +280,7 @@ class LocalBrowserSearch:
             if parsed.block_reason is not None:
                 if not asked_user:
                     asked_user = True  # at most once per search, so an unattended guild is not stalled repeatedly
-                    content = await self._wait_for_user(browser, engine, parsed.block_reason)
+                    content = await self._wait_for_user(browser, engine, parsed.block_reason, on_blocked)
                     if content is not None:
                         continue
                 if collected:
@@ -306,15 +321,26 @@ class LocalBrowserSearch:
         return await browser.goto(self._search_url(engine, query, offset), engine.consent_selectors)
 
     async def _wait_for_user(
-        self, browser: LocalBrowser, engine: LocalSearchEngine, reason: BlockReason
+        self,
+        browser: LocalBrowser,
+        engine: LocalSearchEngine,
+        reason: BlockReason,
+        on_blocked: Optional[OnBlocked] = None,
     ) -> Optional[PageContent]:
         """
-        Headed mode: show the window and wait for the user to clear a CAPTCHA / consent page.
+        Headed mode: show the window and wait for the user to clear a CAPTCHA / consent page; `on_blocked` is told
+        first.
 
         Returns the page once it is no longer blocked, or None when waiting is disabled or the user does not respond.
         """
         if browser.headless or self.config.captcha_wait_s <= 0:
             return None
+
+        if on_blocked is not None:
+            try:
+                on_blocked(engine.display_name, reason.value, self.config.captcha_wait_s)
+            except Exception:
+                self.logger.exception("The on_blocked callback failed; waiting for the user anyway")
 
         self.logger.warning(
             f"{engine.name} is showing a {reason.value} page. Please complete it in the browser window within "

@@ -21,11 +21,13 @@ from rustic_ai.core.guild.dsl import GuildSpec
 from rustic_ai.core.messaging.core.message import AgentTag, Message
 from rustic_ai.core.utils.basic_class_utils import get_qualified_class_name
 from rustic_ai.core.utils.priority import Priority
-from rustic_ai.serpapi.agent import SearchError, SERPQuery, SERPResults
+from rustic_ai.serpapi.agent import SearchError, SearchUpdate, SERPQuery, SERPResults
 from rustic_ai.serpapi.search import (
     LocalBrowserSearchResolver,
     SearchProvider,
     SearchProviderError,
+    SearchRun,
+    SerpApiSearchProvider,
     SerpApiSearchResolver,
     WebSearchAgent,
 )
@@ -207,6 +209,81 @@ class TestLocalBrowserProvider:
         assert error.response["code"] == error.response["reason"] == "captcha"
         assert error.response["engine"] == "bing"
 
+    def test_captcha_wait_sends_an_update_before_the_results(self, generator, browser):
+        fake, _ = browser
+        fake.pages["www.google.com"] = "google_captcha.html"
+        fake.solved_page = "google_page1.html"
+        fake.headless = False
+        agent, results = make_agent(local_spec(headless=False, captcha_wait_s=5))
+        send_query(generator, agent, engine="google", num=3)
+
+        assert [m.format for m in results] == [
+            get_qualified_class_name(SearchUpdate),
+            get_qualified_class_name(SERPResults),
+        ]
+        update = SearchUpdate.model_validate(results[0].payload)
+        assert update == SearchUpdate(id="q1", engine="Google", reason="captcha", wait_s=5)
+        assert SERPResults.model_validate(results[1].payload).count == 3
+
+    def test_unsolved_captcha_sends_the_update_then_the_error(self, generator, browser):
+        fake, _ = browser
+        fake.pages["www.google.com"] = "google_captcha.html"
+        fake.headless = False
+        agent, results = make_agent(local_spec(headless=False, captcha_wait_s=0.05))
+        send_query(generator, agent, engine="google")
+
+        assert results[0].format == get_qualified_class_name(SearchUpdate)
+        assert results[1].is_error_message
+        assert SearchError.model_validate(results[1].payload).response["code"] == "captcha"
+
+    @pytest.mark.parametrize(
+        "settings", [{"headless": True, "captcha_wait_s": 5}, {"headless": False, "captcha_wait_s": 0}]
+    )
+    def test_no_update_without_a_wait(self, generator, browser, settings):
+        fake, _ = browser
+        fake.pages["www.google.com"] = "google_captcha.html"
+        fake.solved_page = "google_page1.html"
+        fake.headless = settings["headless"]
+        agent, results = make_agent(local_spec(**settings))
+        send_query(generator, agent, engine="google")
+
+        assert len(results) == 1
+        assert results[0].is_error_message
+
+    def test_provider_calls_on_blocked_once_before_waiting(self, browser):
+        fake, _ = browser
+        fake.pages["www.google.com"] = "google_captcha.html"
+        fake.headless = False
+        calls = []
+
+        def on_blocked(engine, reason, wait_s):
+            calls.append((engine, reason, wait_s, list(fake.window)))
+
+        provider = LocalBrowserSearchResolver(
+            min_delay_s=0, max_delay_s=0, headless=False, captcha_wait_s=0.05
+        ).get_or_resolve("org", "guild", "agent_a")
+        with pytest.raises(SearchProviderError):
+            provider.search(SERPQuery(engine="google", query="x", id="q1"), on_blocked=on_blocked)
+
+        # Called once, before the window was shown for the wait.
+        assert calls == [("Google", "captcha", 0.05, [])]
+        assert fake.window == ["shown", "minimized"]
+
+    def test_a_failing_callback_does_not_stop_the_wait(self, browser):
+        fake, _ = browser
+        fake.pages["www.google.com"] = "google_captcha.html"
+        fake.solved_page = "google_page1.html"
+        fake.headless = False
+
+        def on_blocked(engine, reason, wait_s):
+            raise RuntimeError("boom")
+
+        provider = LocalBrowserSearchResolver(
+            min_delay_s=0, max_delay_s=0, headless=False, captcha_wait_s=5
+        ).get_or_resolve("org", "guild", "agent_a")
+        results = provider.search(SERPQuery(engine="google", query="x", id="q1", num=3), on_blocked=on_blocked)
+        assert results.count == 3
+
     def test_settings_are_validated(self):
         with pytest.raises(ValueError, match="max_delay_s"):
             LocalBrowserSearchResolver(min_delay_s=3, max_delay_s=1)
@@ -298,6 +375,72 @@ def canned(label: str) -> DependencySpec:
     return DependencySpec(class_name=get_qualified_class_name(CannedResolver), properties={"label": label})
 
 
+class CallbackProvider(SearchProvider):
+    """Calls `on_blocked` from another thread, as the local browser's event loop does."""
+
+    def search(self, query, on_blocked=None):
+        if on_blocked is not None:
+            thread = threading.Thread(target=lambda: on_blocked("Bing", "consent", 30.0))
+            thread.start()
+            thread.join()
+        return SERPResults(engine=query.engine, query=query.query, count=0, id=query.id, results=[])
+
+
+class CallbackResolver(DependencyResolver[SearchProvider]):
+    def resolve(self, org_id, guild_id, agent_id):
+        return CallbackProvider()
+
+
+class TestSearchUpdates:
+    def test_update_from_another_thread_is_sent_by_the_handler_before_the_results(self, generator):
+        building_threads = []
+
+        def recording_update(**fields):
+            building_threads.append(threading.get_ident())
+            return SearchUpdate(**fields)
+
+        agent, results = make_agent(
+            DependencySpec(class_name=get_qualified_class_name(CallbackResolver), properties={})
+        )
+        with patch("rustic_ai.serpapi.search.SearchUpdate", side_effect=recording_update):
+            send_query(generator, agent, engine="bing")
+
+        assert [m.format for m in results] == [
+            get_qualified_class_name(SearchUpdate),
+            get_qualified_class_name(SERPResults),
+        ]
+        assert SearchUpdate.model_validate(results[0].payload) == SearchUpdate(
+            id="q1", engine="Bing", reason="consent", wait_s=30.0
+        )
+        # The update is built and sent on the handler's thread (here the test's), not the one that reported the wait.
+        assert building_threads == [threading.get_ident()]
+
+    def test_serpapi_never_calls_on_blocked(self, monkeypatch):
+        on_blocked = MagicMock()
+        provider = SerpApiSearchProvider(API_KEY)
+        with patch("serpapi.Client.search", return_value=provider_results()):
+            provider.search(SERPQuery(engine="google", query="x", id="q1"), on_blocked=on_blocked)
+        on_blocked.assert_not_called()
+
+    def test_serpapi_agent_sends_no_update(self, generator, monkeypatch):
+        monkeypatch.setenv("SERP_API_KEY", API_KEY)
+        agent, results = make_agent(serpapi_spec())
+        with patch("serpapi.Client.search", return_value=provider_results()):
+            send_query(generator, agent)
+        assert [m.format for m in results] == [get_qualified_class_name(SERPResults)]
+
+    def test_search_run_raises_the_search_error_after_the_waits(self):
+        def search(on_blocked):
+            on_blocked("Google", "captcha", 1.0)
+            raise SearchProviderError({"code": "captcha"})
+
+        run = SearchRun(search)
+        assert list(run.waits()) == [("Google", "captcha", 1.0)]
+        assert list(run.waits()) == []
+        with pytest.raises(SearchProviderError):
+            run.result()
+
+
 class TestAnyProvider:
     def test_agent_reports_the_provider_error_response(self, generator):
         agent, results = make_agent(DependencySpec(class_name=get_qualified_class_name(FailingResolver), properties={}))
@@ -314,6 +457,7 @@ class TestAnyProvider:
         assert entry is not None
         sent = {(call.call_type, call.message_type) for call in entry.message_handlers["search"].send_message_calls}
         assert sent == {
+            ("send", get_qualified_class_name(SearchUpdate)),
             ("send", get_qualified_class_name(SERPResults)),
             ("send_error", get_qualified_class_name(SearchError)),
         }

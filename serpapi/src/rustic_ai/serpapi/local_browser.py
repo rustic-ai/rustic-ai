@@ -9,6 +9,8 @@ nothing about search engines or messages.
 from dataclasses import dataclass
 import logging
 import os
+import shutil
+import threading
 from typing import Any, Dict, List, NamedTuple, Optional, Sequence
 from urllib.parse import urljoin, urlparse
 
@@ -31,19 +33,70 @@ def _matches(error: PlaywrightError, markers: Sequence[str]) -> bool:
     return any(marker in str(error) for marker in markers)
 
 
+_module_logger = logging.getLogger(__name__)
+_migration_lock = threading.Lock()
+
+
 def default_profile_root() -> str:
+    return os.path.join(os.path.expanduser("~"), ".rustic_ai", "rustic_assistant", "search")
+
+
+def legacy_profile_root() -> str:
+    """Where the default profile lived before it moved to `default_profile_root()`."""
     return os.path.join(os.path.expanduser("~"), ".rustic_ai", "local_serp", "profile")
 
 
-def resolve_profile_dir(user_data_dir: Optional[str], channel: Optional[str], suffix: Optional[str] = None) -> str:
+def migrate_legacy_profile(logger: "logging.Logger | logging.LoggerAdapter | None" = None) -> None:
+    """
+    Move the profile from `legacy_profile_root()` to `default_profile_root()` when only the old one exists, keeping
+    its consent cookies and the trust search engines have given it. An existing new folder is never overwritten; when
+    the move fails, the browser starts on the new, empty folder.
+    """
+    log = logger or _module_logger
+    old, new = legacy_profile_root(), default_profile_root()
+    with _migration_lock:
+        if not os.path.isdir(old):
+            return
+        if os.path.lexists(new):
+            log.info(f"Not moving the old search browser profile {old}: {new} already exists")
+            return
+        staging = f"{new}.moving-{os.getpid()}"
+        try:
+            os.makedirs(os.path.dirname(new), exist_ok=True)
+            # Move to a staging name first, so a move that fails half-way never leaves a partial profile at `new`.
+            shutil.move(old, staging)
+            os.rename(staging, new)
+        except OSError as e:
+            log.warning(f"Could not move the search browser profile from {old} to {new} ({e}); starting a new profile")
+            if os.path.isdir(staging):
+                if os.path.isdir(old):
+                    shutil.rmtree(staging, ignore_errors=True)  # the copy failed; the old profile is intact
+                else:
+                    try:
+                        shutil.move(staging, old)  # put the profile back, so a later start can try again
+                    except OSError:
+                        log.warning(f"The old search browser profile was left at {staging}")
+            return
+        log.info(f"Moved the search browser profile from {old} to {new}")
+
+
+def resolve_profile_dir(
+    user_data_dir: Optional[str],
+    channel: Optional[str],
+    suffix: Optional[str] = None,
+    logger: "logging.Logger | logging.LoggerAdapter | None" = None,
+) -> str:
     """
     Create and return the persistent profile directory for a browser channel.
 
-    Each channel gets its own directory because Chromium refuses a profile written by a newer Chrome.
+    Each channel gets its own directory because Chromium refuses a profile written by a newer Chrome. With no
+    `user_data_dir`, the default root is used, after moving a profile left at the old default location there.
     """
     name = channel or "chromium"
     if suffix:
         name = f"{name}-{suffix}"
+    if not user_data_dir:
+        migrate_legacy_profile(logger)
     path = os.path.join(user_data_dir or default_profile_root(), name)
     os.makedirs(path, exist_ok=True)
     return path
@@ -242,7 +295,9 @@ class LocalBrowser:
         """Launch, adapting once to each recoverable problem: missing Chrome, missing display, locked profile."""
         assert self._playwright is not None
         while True:
-            self._profile_dir = resolve_profile_dir(self._options.user_data_dir, self._channel, self._profile_suffix)
+            self._profile_dir = resolve_profile_dir(
+                self._options.user_data_dir, self._channel, self._profile_suffix, self._logger
+            )
             try:
                 return await self._playwright.chromium.launch_persistent_context(
                     self._profile_dir, **self._launch_kwargs()

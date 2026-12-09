@@ -4,16 +4,17 @@ from datetime import datetime, timezone
 from enum import StrEnum
 import mimetypes
 import os
+import re
 import threading
-from typing import Any, List, Optional, Set, TypeVar
+from typing import Any, Dict, List, Optional, Sequence, Set, TypeVar
 from urllib.parse import urljoin, urlparse, urlsplit
 from uuid import uuid4
 
 from install_playwright import install
 from markdownify import markdownify as md
-from playwright.async_api import Browser, BrowserContext
+from playwright.async_api import BrowserContext
 from playwright.async_api import Error as PlaywrightError
-from playwright.async_api import Playwright, async_playwright
+from playwright.async_api import Frame, Page, Playwright, async_playwright
 from pydantic import BaseModel, Field
 import shortuuid
 
@@ -85,6 +86,7 @@ class WebScrapingRequest(BaseModel):
 class WebScrapingCompleted(BaseModel):
     id: str = Field(..., title="ID of the request")
     links: List[MediaLink] = Field(..., title="URL to scrape")
+    requested: int = Field(default=0, title="How many links the scrape was asked to read; links holds those read")
 
 
 class PlaywrightScraperConfig(BaseAgentProps):
@@ -123,6 +125,77 @@ class PlaywrightScraperConfig(BaseAgentProps):
         ),
         ge=1,
     )
+    browser_channel: Optional[str] = Field(
+        default="chrome",
+        title="Browser channel",
+        description=(
+            "Playwright channel to read pages with: 'chrome' uses the installed Google Chrome. When the channel can't "
+            "be launched, or is None, the bundled Chromium is used."
+        ),
+    )
+    user_data_dir: Optional[str] = Field(
+        default=None,
+        title="Browser profile folder",
+        description=(
+            "Folder of the persistent browser profile, which keeps cookies and consent choices between reads; one "
+            "profile per browser channel is kept inside it. Defaults to ~/.rustic_ai/rustic_assistant/reader."
+        ),
+    )
+
+
+def default_profile_root() -> str:
+    """Where the Web Reader keeps its browser profiles when `user_data_dir` is not set."""
+    return os.path.join(os.path.expanduser("~"), ".rustic_ai", "rustic_assistant", "reader")
+
+
+def resolve_profile_dir(user_data_dir: Optional[str], channel: Optional[str], suffix: Optional[str] = None) -> str:
+    """
+    Create and return the profile folder for a browser channel. Each channel gets its own folder, since Chromium
+    refuses a profile written by a newer Chrome; `suffix` names a profile private to one agent.
+    """
+    name = channel or "chromium"
+    if suffix:
+        name = f"{name}-{suffix}"
+    path = os.path.join(os.path.expanduser(user_data_dir) if user_data_dir else default_profile_root(), name)
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def unheadless_user_agent(user_agent: str) -> str:
+    """The browser's own user agent without the headless marker, which sites flag as a bot."""
+    return user_agent.replace("HeadlessChrome", "Chrome")
+
+
+_PROFILE_LOCKED = ("ProcessSingleton", "SingletonLock")
+_VIEWPORT = {"width": 1920, "height": 1080}
+
+# Accept buttons of common consent managers, tried before the button texts below.
+CONSENT_ACCEPT_SELECTORS: Sequence[str] = (
+    "#onetrust-accept-btn-handler",  # OneTrust
+    "#accept-recommended-btn-handler",  # OneTrust preference centre
+    "#CybotCookiebotDialogBodyLevelButtonLevelOptinAllowAll",  # Cookiebot
+    "#CybotCookiebotDialogBodyButtonAccept",  # Cookiebot
+    "#didomi-notice-agree-button",  # Didomi
+    ".qc-cmp2-summary-buttons button[mode='primary']",  # Quantcast
+    "#truste-consent-button",  # TrustArc banner
+    ".truste-consent-button",  # TrustArc
+    "button[data-testid='uc-accept-all-button']",  # Usercentrics (CSS reaches its open shadow root)
+    "#uc-btn-accept-banner",  # Usercentrics, older
+    "button#L2AGLb",  # Google's consent ("Accept all")
+    "form[action*='consent.google'] button[aria-label='Accept all']",  # Google's consent page
+)
+
+_CONSENT_ACCEPT_CSS = ", ".join(CONSENT_ACCEPT_SELECTORS)
+
+# A consent button by its text, matched whole and ignoring case ("Accept all cookies" too).
+CONSENT_BUTTON_TEXT = re.compile(r"^\s*(accept all|allow all|i agree|accept)( cookies)?\s*$", re.IGNORECASE)
+
+# Frames that hold a consent dialog, by their URL; other frames (ads, embeds) are never clicked in.
+CONSENT_FRAME_URL = re.compile(r"consent|cmp|cookie|privacy|gdpr|truste|didomi|usercentrics|sp_message", re.IGNORECASE)
+
+# How long to look for a consent banner once the page has loaded, and how long to let the page settle after.
+CONSENT_LOOK_S = 1.0
+CONSENT_SETTLE_MS = 3000
 
 
 # Documents the scraper keeps as they are, by the content type the server sends: a browser downloads them
@@ -275,10 +348,17 @@ def get_playwright_loop_thread() -> PlaywrightEventLoopThread:
 class PlaywrightScraperAgent(Agent[PlaywrightScraperConfig]):
     def __init__(self):
         self._playwright: Optional[Playwright] = None
-        self._browser: Optional[Browser] = None
+        # One persistent context (a browser on a profile folder) serves every scrape, so cookies and consent
+        # choices carry over from one page to the next and from one run to the next.
+        self._context: Optional[BrowserContext] = None
         self._browser_lock = asyncio.Lock()
         self._initialized = False
         self._chromium_installed = False
+        self._channel: Optional[str] = self.config.browser_channel or None
+        self._profile_suffix: Optional[str] = None
+        self._profile_dir: Optional[str] = None
+        self._user_agent: Optional[str] = None
+        self._browser_version: Optional[str] = None
         self._active_ops: int = 0
         self._idle_cleanup_task: Optional[asyncio.Task] = None
         self._loop_thread = get_playwright_loop_thread()
@@ -287,50 +367,110 @@ class PlaywrightScraperAgent(Agent[PlaywrightScraperConfig]):
         """Run a coroutine in the playwright event loop thread."""
         return self._loop_thread.run_coroutine(coro)
 
-    async def _ensure_browser(self, force: bool = False):
-        """Ensure browser is initialized and running."""
+    async def _ensure_context(self, force: bool = False) -> BrowserContext:
+        """Ensure the persistent browser context is launched and open."""
         async with self._browser_lock:
-            if force or not self._initialized or self._browser is None or not self._browser.is_connected():
-                await self._initialize_browser()
-            return self._browser
+            if force or not self._initialized or self._context is None:
+                await self._initialize_context()
+            assert self._context is not None
+            return self._context
 
-    async def _initialize_browser(self):
-        """Initialize or reinitialize the browser."""
+    def _forget_context(self, context: BrowserContext) -> None:
+        # The browser closed or crashed: the next scrape launches it again.
+        if self._context is context:
+            self._context = None
+            self._initialized = False
+
+    async def _initialize_context(self):
+        """Launch (or relaunch) the browser on its persistent profile."""
         try:
-            # Close existing browser if any
-            if self._browser:
-                try:
-                    await self._browser.close()
-                except Exception:
-                    pass
-
-            # Close existing playwright if any
-            if self._playwright:
-                try:
-                    await self._playwright.stop()
-                except Exception:
-                    pass
-
-            # Start new playwright and browser
+            await self._close_owned()
             self._playwright = await async_playwright().start()
-
-            # Install chromium if needed (only check once)
-            if not self._chromium_installed:
-                self.logger.info("Checking if Chromium is installed...")
-                if install([self._playwright.chromium]):
-                    self.logger.info("Chromium installation check completed")
-                    self._chromium_installed = True
-                else:
-                    raise RuntimeError("Failed to install Chromium browser")
-
-            # Launch browser
-            self._browser = await self._playwright.chromium.launch(headless=self.config.headless)
+            context = await self._launch_with_fallbacks()
+            if self.config.headless and self._user_agent is None:
+                # Headless Chrome names itself "HeadlessChrome"; relaunch with the browser's own user agent
+                # without that marker, true to its version, platform and engine.
+                probe = context.pages[0] if context.pages else await context.new_page()
+                user_agent = await probe.evaluate("navigator.userAgent")
+                self._user_agent = unheadless_user_agent(user_agent)
+                if self._user_agent != user_agent:
+                    await context.close()
+                    context = await self._launch_with_fallbacks()
+            if context.browser is not None:
+                self._browser_version = context.browser.version
+            context.on("close", self._forget_context)
+            self._context = context
             self._initialized = True
-
-            self.logger.info("Browser initialized successfully")
+            mode = "headless" if self.config.headless else "headed"
+            self.logger.info(
+                f"Browser initialized ({self._channel or 'chromium'}, {mode}, profile {self._profile_dir})"
+            )
         except Exception as e:
             self.logger.error(f"Failed to initialize browser: {e}")
             raise
+
+    async def _launch_with_fallbacks(self) -> BrowserContext:
+        """
+        Launch the persistent context, falling back to the bundled Chromium when the configured channel can't be
+        launched, and to a profile private to this agent when the shared one is open in another browser.
+        """
+        assert self._playwright is not None
+        while True:
+            self._profile_dir = resolve_profile_dir(self.config.user_data_dir, self._channel, self._profile_suffix)
+            if self._channel is None:
+                self._install_chromium()
+            try:
+                return await self._playwright.chromium.launch_persistent_context(
+                    self._profile_dir, **self._launch_kwargs()
+                )
+            except PlaywrightError as e:
+                if any(marker in str(e) for marker in _PROFILE_LOCKED) and not self._profile_suffix:
+                    self.logger.warning(f"The browser profile {self._profile_dir} is in use; using a private profile")
+                    self._profile_suffix = self.id
+                elif self._channel is not None:
+                    self.logger.warning(
+                        f"Browser channel '{self._channel}' could not be launched ({e}); using Chromium"
+                    )
+                    self._channel = None
+                else:
+                    raise
+
+    def _install_chromium(self):
+        """Install the bundled Chromium if needed (checked once)."""
+        assert self._playwright is not None
+        if self._chromium_installed:
+            return
+        self.logger.info("Checking if Chromium is installed...")
+        if not install([self._playwright.chromium]):
+            raise RuntimeError("Failed to install Chromium browser")
+        self.logger.info("Chromium installation check completed")
+        self._chromium_installed = True
+
+    def _launch_kwargs(self) -> Dict[str, Any]:
+        # No user agent is set when headed: the browser sends its own.
+        kwargs: Dict[str, Any] = {"headless": self.config.headless, "viewport": _VIEWPORT}
+        if self._channel:
+            kwargs["channel"] = self._channel
+        if self.config.headless and self._user_agent:
+            kwargs["user_agent"] = self._user_agent
+        return kwargs
+
+    async def _close_owned(self):
+        """Close the browser and the playwright driver this agent owns."""
+        context, playwright = self._context, self._playwright
+        self._context = None
+        self._playwright = None
+        self._initialized = False
+        if context is not None:
+            try:
+                await context.close()
+            except Exception:
+                pass
+        if playwright is not None:
+            try:
+                await playwright.stop()
+            except Exception:
+                pass
 
     async def _extract_links(self, page, base_url: str, request: WebScrapingRequest) -> List[str]:
         """Extract valid links from a page."""
@@ -383,6 +523,8 @@ class PlaywrightScraperAgent(Agent[PlaywrightScraperConfig]):
                         error_message=f"HTTP error: {response.status} for URL: {url}",
                     )
                     return None, [], error
+
+                await self._accept_consent(page)
 
                 # Extract content. A page can still be mid-navigation (e.g. a client-side
                 # redirect firing right after "domcontentloaded") when we read it, which makes
@@ -462,6 +604,58 @@ class PlaywrightScraperAgent(Agent[PlaywrightScraperConfig]):
                     await page.close()
                 except Exception:
                     pass
+
+    async def _accept_consent(self, page: Page) -> None:
+        """
+        Accept a cookie consent banner covering the page, in the page or its consent iframe: the accept button of a
+        common consent manager, or a button reading "Accept all", "Allow all", "I agree" or "Accept". The choice is
+        kept in the profile, so a site asks once. A banner that isn't recognised is left alone, and nothing here ever
+        fails the page.
+        """
+        try:
+            try:
+                # Consent managers usually show their banner once the page's scripts have loaded.
+                await page.wait_for_load_state("load", timeout=5000)
+            except PlaywrightError:
+                pass
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + CONSENT_LOOK_S
+            while True:
+                if await self._click_consent(page):
+                    try:
+                        await page.wait_for_load_state("networkidle", timeout=CONSENT_SETTLE_MS)
+                    except PlaywrightError:
+                        pass
+                    return
+                if loop.time() >= deadline:
+                    return
+                await asyncio.sleep(0.25)
+        except Exception as e:
+            self.logger.debug(f"Consent banner step skipped for {page.url}: {e}")
+
+    async def _click_consent(self, page: Page) -> bool:
+        """Click a visible consent accept button in the page or a consent iframe; True when one was clicked."""
+        frames: List[Frame] = [page.main_frame] + [
+            frame
+            for frame in page.frames
+            if frame is not page.main_frame
+            and (CONSENT_FRAME_URL.search(frame.url) or CONSENT_FRAME_URL.search(frame.name))
+        ]
+        for frame in frames:
+            button = (
+                frame.locator(_CONSENT_ACCEPT_CSS)
+                .or_(frame.get_by_role("button", name=CONSENT_BUTTON_TEXT))
+                .filter(visible=True)
+                .first
+            )
+            try:
+                if await button.count():
+                    await button.click(timeout=2000)
+                    self.logger.debug(f"Accepted a consent banner on {page.url}")
+                    return True
+            except PlaywrightError:
+                continue
+        return False
 
     async def _open(self, page, url: str, context: BrowserContext, request: WebScrapingRequest, filesystem: FileSystem):
         """
@@ -641,25 +835,15 @@ class PlaywrightScraperAgent(Agent[PlaywrightScraperConfig]):
         This runs in the playwright event loop thread.
         """
         self._active_ops += 1
-        context = None
         try:
-            browser = await self._ensure_browser()
-
-            # Create a new context for this scraping session
+            context = await self._ensure_context()
             try:
-                context = await browser.new_context(
-                    viewport={"width": 1920, "height": 1080},
-                    user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-                )
+                # A cheap round trip to the browser: a closed or crashed one is relaunched once.
+                await context.cookies()
             except Exception as e:
-                # Check for specific error indicating browser connection loss
                 if "closed" in str(e).lower() or "transport" in str(e).lower():
-                    self.logger.warning(f"Browser context creation failed, re-initializing browser: {e}")
-                    browser = await self._ensure_browser(force=True)
-                    context = await browser.new_context(
-                        viewport={"width": 1920, "height": 1080},
-                        user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-                    )
+                    self.logger.warning(f"Browser connection lost, re-initializing browser: {e}")
+                    context = await self._ensure_context(force=True)
                 else:
                     raise
 
@@ -710,20 +894,16 @@ class PlaywrightScraperAgent(Agent[PlaywrightScraperConfig]):
             return scraped_docs, errors
 
         finally:
-            try:
-                if context is not None:
-                    await context.close()
-            finally:
-                # Balance startup, context creation, scraping, close and cancellation failures.
-                self._active_ops -= 1
-                if self.config.browser_lifecycle == BrowserLifecycle.PER_REQUEST:
-                    await self._cleanup(only_idle=True)
-                elif self.config.browser_lifecycle == BrowserLifecycle.IDLE_TIMEOUT and self._active_ops == 0:
-                    # Idle retention must not delay successful scrape results.
-                    previous = getattr(self, "_idle_cleanup_task", None)
-                    if previous is not None and not previous.done():
-                        previous.cancel()
-                    self._idle_cleanup_task = asyncio.create_task(self._cleanup_after_idle())
+            # Balance startup, liveness check, scraping and cancellation failures.
+            self._active_ops -= 1
+            if self.config.browser_lifecycle == BrowserLifecycle.PER_REQUEST:
+                await self._cleanup(only_idle=True)
+            elif self.config.browser_lifecycle == BrowserLifecycle.IDLE_TIMEOUT and self._active_ops == 0:
+                # Idle retention must not delay successful scrape results.
+                previous = getattr(self, "_idle_cleanup_task", None)
+                if previous is not None and not previous.done():
+                    previous.cancel()
+                self._idle_cleanup_task = asyncio.create_task(self._cleanup_after_idle())
 
     @agent.processor(
         WebScrapingRequest, depends_on=[agent.AgentDependency(dependency_key="filesystem", guild_level=True)]
@@ -744,24 +924,15 @@ class PlaywrightScraperAgent(Agent[PlaywrightScraperConfig]):
 
         # Get unique documents and send completion message
         unique_scraped_docs = list({doc.name: doc for doc in scraped_docs}.values())
-        ctx.send(WebScrapingCompleted(id=scraping_request.id, links=unique_scraped_docs))
+        requested = len({link.url for link in scraping_request.links})
+        ctx.send(WebScrapingCompleted(id=scraping_request.id, links=unique_scraped_docs, requested=requested))
 
     async def _cleanup(self, only_idle: bool = False):
         """Cleanup method to free up resources."""
         async with self._browser_lock:
             if only_idle and self._active_ops:
                 return
-            if self._browser:
-                try:
-                    await self._browser.close()
-                except Exception:
-                    pass
-            if self._playwright:
-                try:
-                    await self._playwright.stop()
-                except Exception:
-                    pass
-            self._initialized = False
+            await self._close_owned()
 
     async def _cleanup_after_idle(self):
         try:

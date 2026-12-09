@@ -1,6 +1,6 @@
 import asyncio
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
@@ -12,7 +12,7 @@ from rustic_ai.core.guild.builders import AgentBuilder
 from rustic_ai.core.messaging.core.message import AgentTag, Message
 from rustic_ai.core.utils.basic_class_utils import get_qualified_class_name
 from rustic_ai.core.utils.priority import Priority
-from rustic_ai.serpapi.agent import SearchError, SERPQuery, SERPResults
+from rustic_ai.serpapi.agent import SearchError, SearchUpdate, SERPQuery, SERPResults
 from rustic_ai.serpapi.local_agent import LocalSERPAgent
 from rustic_ai.serpapi.local_browser import PageContent
 
@@ -48,6 +48,8 @@ class FakeBrowser:
         self.headless = True
         self.pages: Dict[str, str] = {}  # host -> fixture name, overriding the defaults
         self.solved_page: Optional[str] = None
+        # When set, the "user" solves the page only once this returns True.
+        self.solve_if: Optional[Callable[[], bool]] = None
         self.requests: List[str] = []
         self.window: List[str] = []
         self.closed = 0
@@ -70,7 +72,7 @@ class FakeBrowser:
         return self._current
 
     async def snapshot(self) -> Optional[PageContent]:
-        if self.solved_page is not None:
+        if self.solved_page is not None and (self.solve_if is None or self.solve_if()):
             self._current = PageContent(fixture(self.solved_page), "https://www.google.com/search?q=x")
         return self._current
 
@@ -292,6 +294,12 @@ class TestErrors:
         assert "has been closed" in response["error"]
 
 
+def search_update(message: Message) -> SearchUpdate:
+    assert message.format == get_qualified_class_name(SearchUpdate)
+    assert not message.is_error_message
+    return SearchUpdate.model_validate(message.payload)
+
+
 class TestHeadedMode:
     @pytest.fixture(autouse=True)
     def google_captcha(self, browser):
@@ -302,22 +310,50 @@ class TestHeadedMode:
         agent, results = make_agent(headless=False, captcha_wait_s=5)
         search(generator, agent, engine="google", num=5)
 
-        assert only_results(results).results[0].url == "https://example.com/g/1"
+        assert search_update(results[0]) == SearchUpdate(id="q1", engine="Google", reason="captcha", wait_s=5)
+        assert only_results(results[1:]).results[0].url == "https://example.com/g/1"
         assert browser.window == ["shown", "minimized"]
+
+    def test_update_is_sent_while_the_search_waits(self, generator, browser):
+        browser.solved_page = "google_page1.html"
+        agent, results = make_agent(headless=False, captcha_wait_s=5)
+        # The "user" solves the CAPTCHA only once the update has reached the guild, so this search finishes only if
+        # the update is sent during the wait rather than after the search returns.
+        browser.solve_if = lambda: len(results) > 0
+        search(generator, agent, engine="google", num=5)
+
+        assert [m.format for m in results] == [
+            get_qualified_class_name(SearchUpdate),
+            get_qualified_class_name(SERPResults),
+        ]
 
     def test_unsolved_captcha_returns_error(self, generator, browser):
         agent, results = make_agent(headless=False, captcha_wait_s=0.05)
         search(generator, agent, engine="google")
 
-        assert only_error(results)["reason"] == "captcha"
+        assert search_update(results[0]).wait_s == 0.05
+        assert only_error(results[1:])["reason"] == "captcha"
         assert browser.window == ["shown", "minimized"]
+
+    def test_consent_page_reason(self, generator, browser):
+        async def consent_wall(url, consent_selectors=()):
+            browser._current = PageContent(fixture("google_empty.html"), "https://consent.google.com/ml?continue=x")
+            return browser._current
+
+        browser.goto = consent_wall
+        agent, results = make_agent(headless=False, captcha_wait_s=0.05)
+        search(generator, agent, engine="google")
+
+        assert search_update(results[0]).reason == "consent"
+        assert only_error(results[1:])["reason"] == "consent"
 
     def test_window_left_open_when_not_hiding(self, generator, browser):
         browser.solved_page = "google_page1.html"
         agent, results = make_agent(headless=False, hide_window=False, captcha_wait_s=5)
         search(generator, agent, engine="google", num=5)
 
-        assert only_results(results).count == 5
+        assert search_update(results[0]).engine == "Google"
+        assert only_results(results[1:]).count == 5
         assert browser.window == ["shown"]
 
     def test_waiting_disabled(self, generator, browser):
@@ -325,7 +361,7 @@ class TestHeadedMode:
         agent, results = make_agent(headless=False, captcha_wait_s=0)
         search(generator, agent, engine="google")
 
-        assert only_error(results)["reason"] == "captcha"
+        assert only_error(results)["reason"] == "captcha"  # no SearchUpdate
         assert browser.window == []
 
     def test_headless_never_waits_for_user(self, generator, browser):
@@ -333,8 +369,17 @@ class TestHeadedMode:
         agent, results = make_agent(headless=True, captcha_wait_s=5)
         search(generator, agent, engine="google")
 
-        assert only_error(results)["reason"] == "captcha"
+        assert only_error(results)["reason"] == "captcha"  # no SearchUpdate
         assert browser.window == []
+
+    def test_engine_display_names(self):
+        from rustic_ai.serpapi.local_engines import ENGINES
+
+        assert {name: engine.display_name for name, engine in ENGINES.items()} == {
+            "google": "Google",
+            "bing": "Bing",
+            "duckduckgo": "DuckDuckGo",
+        }
 
 
 class TestConfig:
@@ -386,6 +431,7 @@ class TestDeprecatedAlias:
         assert entry is not None
         sent = {(call.call_type, call.message_type) for call in entry.message_handlers["search"].send_message_calls}
         assert sent == {
+            ("send", get_qualified_class_name(SearchUpdate)),
             ("send", get_qualified_class_name(SERPResults)),
             ("send_error", get_qualified_class_name(SearchError)),
         }

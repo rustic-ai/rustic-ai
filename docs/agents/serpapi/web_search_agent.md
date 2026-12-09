@@ -42,6 +42,8 @@ The messages are the same as [`SERPAgent`](serp_agent.md) and [`LocalSERPAgent`]
 
 The local browser provider also sets `engine` and `reason` (the same value as `code`).
 
+- **Progress:** `SearchUpdate(id, engine, reason, wait_s)`, when the local browser's window waits for the user to solve a CAPTCHA (`reason: "captcha"`) or consent page (`"consent"`) shown by `engine` (its display name, such as `Google`), for up to `wait_s` seconds. It is sent as the wait starts, before the `SERPResults` or `SearchError`. SerpAPI never sends one.
+
 If the `search` dependency itself cannot be created, the agent does not start: for example, `SerpApiSearchResolver` checks that its key is set.
 
 ## Providers
@@ -64,7 +66,7 @@ from rustic_ai.serpapi.search import SearchProvider, SearchProviderError
 
 
 class MySearch(SearchProvider):
-    def search(self, query: SERPQuery) -> SERPResults:
+    def search(self, query: SERPQuery, on_blocked=None) -> SERPResults:
         ...  # on failure: raise SearchProviderError({"status": "Error", "provider": "my_search", "code": "...", "error": "..."})
 
 
@@ -72,3 +74,5 @@ class MySearchResolver(DependencyResolver[SearchProvider]):
     def resolve(self, org_id: str, guild_id: str, agent_id: str) -> SearchProvider:
         return MySearch()
 ```
+
+A provider that waits for the user calls `on_blocked(engine, reason, wait_s)` once per wait, just before it, from any thread; the agent sends it on as a `SearchUpdate`. A provider whose `search` takes only the query still works and never sends one.
