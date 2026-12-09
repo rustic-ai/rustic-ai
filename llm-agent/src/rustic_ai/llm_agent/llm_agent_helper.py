@@ -25,6 +25,19 @@ if TYPE_CHECKING:
     from rustic_ai.llm_agent.llm_agent_conf import LLMAgentConfig
 
 
+def response_code_for_status(status_code: int) -> ResponseCodes:
+    """The `ResponseCodes` member for a provider's HTTP status.
+
+    A status `ResponseCodes` doesn't list becomes `INTERNAL_SERVER_ERROR`, so
+    the caller still sends a `ChatCompletionError` instead of raising inside
+    its error handler.
+    """
+    try:
+        return ResponseCodes(status_code)
+    except ValueError:
+        return ResponseCodes.INTERNAL_SERVER_ERROR
+
+
 @dataclass
 class LLMCompletionResult:
     """
@@ -235,7 +248,9 @@ class LLMAgentHelper:
         )
 
         # Normalize and deduplicate messages before calling the LLM
-        final_request = LLMAgentHelper._normalize_messages(final_request)
+        final_request = LLMAgentHelper._normalize_messages(
+            final_request, keep_repeated=bool(getattr(config, "keep_repeated_messages", False))
+        )
 
         controller = getattr(config, "completion_controller", None)
         if controller:
@@ -283,7 +298,7 @@ class LLMAgentHelper:
         )
 
     @staticmethod
-    def _normalize_messages(request: ChatCompletionRequest) -> ChatCompletionRequest:
+    def _normalize_messages(request: ChatCompletionRequest, keep_repeated: bool = False) -> ChatCompletionRequest:
         """
         Normalize messages in the request.
 
@@ -291,7 +306,8 @@ class LLMAgentHelper:
            system message, and prepends it to the list. This ensures models that
            require system messages at the beginning (e.g., Qwen) work correctly.
         2. Deduplicates non-system messages to save tokens when history enrichment
-           causes overlapping messages.
+           causes overlapping messages, unless `keep_repeated` is set: then they
+           are kept as sent, so a repeated "yes" or "continue" still reaches the model.
         """
         system_contents: List[str] = []
         system_seen: set = set()
@@ -306,7 +322,7 @@ class LLMAgentHelper:
                     system_contents.append(content)
             else:
                 msg_key = json.dumps(msg.model_dump(exclude_none=True), sort_keys=True)
-                if msg_key not in msg_seen:
+                if keep_repeated or msg_key not in msg_seen:
                     msg_seen.add(msg_key)
                     other_messages.append(msg)
 
@@ -517,15 +533,31 @@ class LLMAgentHelper:
 
             return result.response
 
-        except openai.APIStatusError as e:  # pragma: no cover
+        except openai.APIStatusError as e:
             logging.error(f"Error in LLM completion: {e}")
             report_rejected_credentials(ctx, e.status_code, e.message, dependency_key="llm")
             error = LLMAgentHelper.process_api_status_error(
                 model_name=config.model,
                 ctx=ctx,
-                status_code=ResponseCodes(e.status_code),
+                status_code=response_code_for_status(e.status_code),
                 error=e,
                 messages=ctx.payload.messages,
+            )
+            ctx.send_error(error)
+            return error
+
+        except openai.APIConnectionError as e:
+            # Timeouts are connection errors too, without an HTTP status.
+            logging.error(f"Provider connection error in LLM completion: {e}")
+            error = ChatCompletionError(
+                status_code=(
+                    ResponseCodes.API_TIMEOUT_ERROR
+                    if isinstance(e, openai.APITimeoutError)
+                    else ResponseCodes.API_CONNECTION_ERROR
+                ),
+                message=str(e),
+                model=str(config.model) if config.model else agent.name,
+                request_messages=ctx.payload.messages,
             )
             ctx.send_error(error)
             return error

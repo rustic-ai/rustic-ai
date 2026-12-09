@@ -92,13 +92,16 @@ class TextContinuationController(CompletionController):
             if not novel_chunk.strip():
                 raise CompletionControllerError("The text continuation made no progress.")
 
+            # A single answer that finished is returned whatever its length:
+            # the limit bounds only answers built from continuations.
+            if choice.finish_reason == FinishReason.stop and len(responses) == 1:
+                return response
+
             accumulated += novel_chunk
             if len(accumulated) > self.combined_max_characters:
                 raise CompletionControllerError("The combined text response exceeded its configured limit.")
 
             if choice.finish_reason == FinishReason.stop:
-                if len(responses) == 1:
-                    return response
                 return self._combined_response(response, current_response, accumulated, responses, request)
 
             if continuations >= self.max_continuations:

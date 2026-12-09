@@ -174,7 +174,8 @@ def serpapi_search(client: Client, search_query: SERPQuery) -> SERPResults:
             link = build_result_link(
                 url=result["link"],
                 title=result["title"],
-                snippet=result["snippet"],
+                # SerpAPI omits the snippet for some results; the link is still worth reading.
+                snippet=result.get("snippet") or "",
                 position=result["position"],
                 query_id=search_query.id,
                 favicon=result.get("favicon", ""),

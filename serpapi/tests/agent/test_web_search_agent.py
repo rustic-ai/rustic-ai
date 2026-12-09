@@ -95,6 +95,24 @@ class TestSerpApiProvider:
         result = SERPResults.model_validate(results[0].payload)
         assert (result.id, result.count, result.results[0].url) == ("q1", 1, "https://rustic.ai/")
 
+    def test_a_result_without_a_snippet_is_kept(self, generator, monkeypatch):
+        monkeypatch.setenv("SERP_API_KEY", API_KEY)
+        agent, results = make_agent(serpapi_spec())
+        payload = {
+            "search_metadata": {"status": "Success"},
+            "organic_results": [
+                {"position": 1, "title": "Rustic AI", "link": "https://rustic.ai/", "snippet": "Multi-agent systems."},
+                {"position": 2, "title": "A paper", "link": "https://example.org/paper"},
+            ],
+        }
+        with patch("serpapi.Client.search", return_value=provider_results(payload)):
+            send_query(generator, agent)
+
+        assert not results[0].is_error_message
+        result = SERPResults.model_validate(results[0].payload)
+        assert [link.url for link in result.results] == ["https://rustic.ai/", "https://example.org/paper"]
+        assert result.results[1].metadata["snippet"] == ""
+
     def test_api_key_env_is_configurable(self, generator, monkeypatch):
         monkeypatch.delenv("SERP_API_KEY", raising=False)
         monkeypatch.setenv("STUDIO_SERP_KEY", API_KEY)

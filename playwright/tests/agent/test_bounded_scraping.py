@@ -127,7 +127,7 @@ async def test_crawl_filters_visited_and_unsupported_links_before_page_cap():
 
     async def page(url, *args):
         fetched.append(url)
-        return MediaLink(url=url), [root, root + "download.pdf", child, child] if url == root else [], None
+        return MediaLink(url=url), [root, root + "download.zip", child, child] if url == root else [], None
 
     state._scrape_page = page
     state._scrape_url_with_depth = MethodType(PlaywrightScraperAgent._scrape_url_with_depth, state)
@@ -357,3 +357,82 @@ async def test_idle_expiry_during_new_request_and_renewal_shutdown_leave_no_clea
         if pending is not None:
             pending.cancel()
             await asyncio.gather(pending, return_exceptions=True)
+
+
+PDF_BYTES = b"%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\ntrailer << /Root 1 0 R >>\n%%EOF\n"
+
+
+@pytest.mark.asyncio
+async def test_a_pdf_is_saved_by_its_content_type_whatever_its_url(tmp_path):
+    """A link that serves a PDF, at a URL with no .pdf in it, is saved as the PDF and listed as an
+    application/pdf MediaLink; HTML pages are scraped as before, and an oversized PDF is an error."""
+
+    class Server(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path.startswith("/paper"):
+                body, kind = PDF_BYTES, "application/pdf"
+            elif self.path == "/big.pdf":
+                body, kind = PDF_BYTES * 100, "application/pdf"
+            else:
+                body, kind = b"<title>Article</title><p>Harbor 42000</p>", "text/html"
+            self.send_response(200)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Server)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    agent, _ = wrap_agent_for_testing(
+        AgentBuilder(PlaywrightScraperAgent)
+        .set_id("browser")
+        .set_name("Browser")
+        .set_description("Local crawler")
+        .set_properties({"browser_lifecycle": "per_request", "max_document_bytes": 1000})
+        .build_spec(),
+        {
+            "filesystem": DependencySpec(
+                class_name="rustic_ai.core.guild.agent_ext.depends.filesystem.FileSystemResolver",
+                properties={"path_base": str(tmp_path), "protocol": "file", "storage_options": {"auto_mkdir": True}},
+            )
+        },
+    )
+    fs = agent._dependency_resolvers["filesystem"].get_or_resolve(agent.get_organization(), agent.guild_id, None)
+    base = f"http://127.0.0.1:{server.server_port}"
+    try:
+        request = WebScrapingRequest(
+            id="batch-1",
+            links=[
+                MediaLink(url=f"{base}/paper?id=7"),
+                MediaLink(url=f"{base}/article"),
+                MediaLink(url=f"{base}/big.pdf"),
+            ],
+            output_format="text/markdown",
+        )
+        docs, errors = await asyncio.to_thread(agent._run_in_playwright_loop, agent._do_scrape(request, fs))
+        by_type = {doc.mimetype: doc for doc in docs}
+        assert set(by_type) == {"application/pdf", "text/markdown"}
+        pdf = by_type["application/pdf"]
+        assert pdf.name.endswith(".pdf") and pdf.on_filesystem
+        assert pdf.metadata["request_id"] == "batch-1"
+        assert pdf.metadata["source_uri"] == f"{base}/paper?id=7"
+        assert fs.cat_file(pdf.url.removeprefix("file:///")) == PDF_BYTES
+        assert [error.error_type for error in errors] == ["DOCUMENT_TOO_LARGE"]
+    finally:
+        agent.on_shutdown()
+        server.shutdown()
+        server.server_close()
+        thread.join(5)
+
+
+def test_document_mimetype_reads_the_content_type():
+    from rustic_ai.playwright.agent import document_mimetype
+
+    assert document_mimetype("application/pdf") == "application/pdf"
+    assert document_mimetype("Application/PDF; charset=binary") == "application/pdf"
+    assert document_mimetype("text/html; charset=utf-8") is None
+    assert document_mimetype(None) is None

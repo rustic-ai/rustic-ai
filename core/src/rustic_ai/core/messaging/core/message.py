@@ -59,6 +59,10 @@ class AgentTag(BaseModel):
         id (str): The id of the agent.
     """
 
+    # AgentSpec strips its id and name, so a tag strips them too: a route's
+    # AgentTag (" Adam ") must match the agent it names ("Adam").
+    model_config = ConfigDict(str_strip_whitespace=True)
+
     id: Annotated[Optional[str], Field(default=None)] = None
     name: Annotated[Optional[str], Field(default=None)] = None
 

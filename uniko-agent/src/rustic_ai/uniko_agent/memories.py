@@ -2,6 +2,7 @@
 
 from contextlib import nullcontext
 from hashlib import sha256
+import logging
 from typing import Any, List, Optional
 
 from pydantic import BaseModel, Field
@@ -42,6 +43,7 @@ class UnikoMemoriesStore(LLMCallWrapper):
 
     defer_recording: bool = False
     query_message_count: int = Field(default=3, ge=1)
+    query_max_characters: int = Field(default=4000, ge=1)
     recall_token_budget: int = Field(default=2000, ge=1, le=10000)
     recall_item_limit: int = Field(default=10, ge=1)
     recall_max_characters: int = Field(default=6000, ge=1)
@@ -84,7 +86,20 @@ class UnikoMemoriesStore(LLMCallWrapper):
     def _query(self, request: ChatCompletionRequest) -> str:
         messages = [self._text_content(message) for message in request.messages if isinstance(message, UserMessage)]
         visible = [message for message in messages if message]
-        return "\n".join(visible[-self.query_message_count :])
+        return "\n".join(visible[-self.query_message_count :])[: self.query_max_characters].strip()
+
+    @staticmethod
+    def _normalized(text: str) -> str:
+        return " ".join(text.split()).casefold()
+
+    def _present_texts(self, request: ChatCompletionRequest) -> list[str]:
+        """The texts of the request's own turns, normalized as recalled items are."""
+        texts = [
+            self._normalized(self._text_content(message))
+            for message in request.messages
+            if not isinstance(message, SystemMessage)
+        ]
+        return [text for text in texts if text]
 
     @staticmethod
     def _record_text(kind: str, record_id: str, sender_id: str, content: str) -> str:
@@ -105,7 +120,8 @@ class UnikoMemoriesStore(LLMCallWrapper):
             return None, content
         return kind.replace("_", " "), body.strip()
 
-    def _memory_block(self, items: list[Any]) -> Optional[SystemMessage]:
+    def _memory_block(self, items: list[Any], present: Optional[list[str]] = None) -> Optional[SystemMessage]:
+        present = present or []
         ranked = sorted(items, key=lambda item: float(getattr(item, "score", 0)), reverse=True)
         retained: list[str] = []
         seen: set[str] = set()
@@ -134,8 +150,12 @@ class UnikoMemoriesStore(LLMCallWrapper):
                     break
             if record_kind is None:
                 continue
-            key = " ".join(content.split()).casefold()
+            key = self._normalized(content)
             if not content or key in seen:
+                continue
+            # A turn the request already carries (the caller sends recent turns)
+            # would only repeat it and crowd out older memories.
+            if any(key in text for text in present):
                 continue
             native_kind = str(getattr(item, "kind", "memory"))
             label = f"Category: {record_kind}; Uniko kind: {native_kind}\nSource IDs: {', '.join(source_ids)}\n"
@@ -182,9 +202,12 @@ class UnikoMemoriesStore(LLMCallWrapper):
                 query, Scope().sessions([session_id]), limit=50, token_budget=self.recall_token_budget
             )
             merged = {item.node_id: item for item in [*bundle.items, *legacy.items]}
-            memory = self._memory_block(list(merged.values()))
+            memory = self._memory_block(list(merged.values()), self._present_texts(request))
         except Exception as exc:
-            raise RuntimeError(MEMORY_RECALL_FAILED) from exc
+            # Recall only adds context: the turn goes on without memories. The
+            # category is logged, never the store's own message.
+            logging.warning("%s (%s)", MEMORY_RECALL_FAILED, type(exc).__name__)
+            return request
 
         if memory is None:
             return request

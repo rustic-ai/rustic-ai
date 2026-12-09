@@ -1,12 +1,12 @@
 """Research workflow manager agent."""
 
 import textwrap
-from typing import Dict
+from typing import Dict, List, Tuple
 
-from pydantic import BaseModel, Field
 import shortuuid
-
-from rustic_ai.core import Agent, AgentTag
+from pydantic import BaseModel, Field
+from rustic_ai.core import Agent
+from rustic_ai.core.agents.commons.media import Document
 from rustic_ai.core.agents.indexing.vector_agent import VectorSearchQuery
 from rustic_ai.core.guild import BaseAgentProps, agent
 from rustic_ai.core.guild.agent import ProcessContext
@@ -43,9 +43,44 @@ class ResearchManagerConf(BaseAgentProps):
     context_max: int = Field(default=100000)
 
 
+SEARCHING_THE_WEB = "Searching the web"
+NO_TEXT_REPLY = "Ask a question in text; attached files aren't read."
+NOTHING_FOUND_REPLY = "I couldn't find anything on the web for that. Try different words."
+EMPTY_ANSWER_REPLY = "The model returned no answer. Try again."
+LOST_QUESTION_REPLY = "I lost track of this question while restarting. Ask it again."
+
+ANSWER_PROMPT = textwrap.dedent("""\
+    You are a helpful question-answering assistant.
+    The user asks a question and gives you numbered sources from the web as context.
+    Use the context to answer the question. Answer only from the context provided.
+    If the context doesn't contain the answer, just say that you don't know.
+    Keep the answer concise: at most a short paragraph.
+    Cite the sources you use as [n], and list them after the answer with their URLs.""")
+
+
+def label_sources(documents: List[Document]) -> str:
+    """
+    Join the chunks into one context, grouped by page: each page is numbered once, in the order it first
+    appears, and labelled `[n] title (url)` from the metadata the Web Reader records.
+    """
+    pages: Dict[str, Tuple[str, List[str]]] = {}
+    for doc in documents:
+        metadata = doc.metadata or {}
+        url = str(metadata.get("scraped_url") or metadata.get("source_uri") or "")
+        key = url or str(metadata.get("doc_id") or doc.id)
+        if key not in pages:
+            n = len(pages) + 1
+            title = str(metadata.get("title") or doc.name or f"Source {n}").strip()
+            label = f"[{n}] {title} ({url})" if url else f"[{n}] {title}"
+            pages[key] = (label, [])
+        pages[key][1].append(doc.content)
+    return "\n\n".join(label + "\n" + "\n\n".join(chunks) for label, chunks in pages.values())
+
+
 class ResearchManager(Agent[ResearchManagerConf]):
     """
-    Agent that manages the research process.
+    Agent that manages the research process: every question searches the web, the pages found are read into the
+    Knowledge Base, and the answer comes from that question's own pages, with citations.
     """
 
     def __init__(self):
@@ -56,112 +91,119 @@ class ResearchManager(Agent[ResearchManagerConf]):
 
         self.queries: Dict[str, str] = {}
         self.query_status: Dict[str, str] = {}
-        self.query_users: Dict[str, AgentTag] = {}
         self.query_attempts: Dict[str, int] = {}
+
+    def _update(self, ctx: ProcessContext, query_id: str, query: str, update: str):
+        self.query_status[query_id] = update
+        ctx.send(ResearchUpdates(id=query_id, query=query, update=update))
+
+    def _search_web(self, ctx: ProcessContext, query_id: str, query: str):
+        """Send the attempt's web search: attempt n reads results from (n - 1) * serp_results on."""
+        attempts = self.query_attempts.get(query_id, 1)
+        ctx.send(
+            SERPQuery(
+                engine="google",
+                query=query,
+                num=self.serp_results,
+                id=query_id,
+                start=(attempts - 1) * self.serp_results,
+            )
+        )
+        self._update(ctx, query_id, query, SEARCHING_THE_WEB)
 
     def _process_query(self, query_id: str, query: str, ctx: ProcessContext):
         """
-        Process the user query.
+        Process the user query: search the web first.
         """
         self.queries[query_id] = query
-
-        if ctx.routing_origin.origin_sender:
-            self.query_users[query_id] = ctx.routing_origin.origin_sender
-
-        self.query_attempts[query_id] = 0
-        ctx.send(VectorSearchQuery(query=query, id=query_id, k=self.vector_results))
-        self.query_status[query_id] = "Searching vector index"
-        ctx.send(ResearchUpdates(id=query_id, query=query, update=self.query_status[query_id]))
+        self.query_attempts[query_id] = 1
+        self._search_web(ctx, query_id, query)
 
     @agent.processor(ChatCompletionRequest)
     def process_user_query(self, ctx: ProcessContext[ChatCompletionRequest]):
         """
-        Run the user query against the vector index.
+        Start research on the text of the user's message.
         """
         messages = ctx.payload.messages
         user_messages = [msg.content for msg in messages if isinstance(msg, UserMessage)]
-        question = ""
+        parts: List[str] = []
         for u_msg in user_messages:
             if isinstance(u_msg, ArrayOfContentParts):
                 for msg_part in u_msg:
                     content = msg_part[1]
-                    text_msgs = [msg.text for msg in content if isinstance(msg, TextContentPart)]
-                    question += "".join(text_msgs)
+                    parts.extend(msg.text for msg in content if isinstance(msg, TextContentPart))
             elif isinstance(u_msg, str):
-                question = u_msg
-        if len(question) > 0:
+                parts = [u_msg]
+        question = " ".join(part.strip() for part in parts if part and part.strip())
+        if question:
             query: UserQuery = UserQuery(query=question)
             self._process_query(query.id, query.query, ctx)
         else:
-            ctx.send(TextFormat(text="No results found"))
+            ctx.send(TextFormat(text=NO_TEXT_REPLY))
 
-    @agent.processor(VectorSearchResults, depends_on=[AgentDependency(dependency_key="llm", guild_level=True)])
+    @agent.processor(VectorSearchResults, depends_on=[AgentDependency(dependency_key="llm")])
     def process_vector_results(self, ctx: ProcessContext[VectorSearchResults], llm: LLM):
         """
-        Process the vector search results.
+        Answer from the question's own pages, or search the web again when there are none.
         """
         data: VectorSearchResults = ctx.payload
         query_id = data.query_id
+        # The results carry the question, so they can be answered after a restart too.
+        query = self.queries.setdefault(query_id, data.query)
 
         if data.documents:
-            # If vector search had results are found, generate a response using the LLM model
-            context = "\n".join([doc.content for doc in data.documents])
+            context = label_sources(data.documents)
 
             if len(context) > self.context_max:
                 context = context[: self.context_max]
 
-            self.query_status[query_id] = "Generating response"
-            ctx.send(ResearchUpdates(id=query_id, query=self.queries[query_id], update=self.query_status[query_id]))
+            self._update(ctx, query_id, query, "Generating response")
 
             completion_request = ChatCompletionRequest(
                 messages=[
-                    SystemMessage(content=textwrap.dedent("""You are a helpful question-answering assistant.
-                            User will ask you question and will provide you the context of the question.
-                            Use the context to answer the question. You need to provide the answer to the question based on the context provided.
-                            If the context doesn't contain the answer, just say that you don't know.
-                            Use three sentences maximum and keep the answer concise.""")),
-                    UserMessage(
-                        content=f"Question: {data.query}\nContext: {context}",
-                        name=self.query_users[query_id].id,
-                    ),
+                    SystemMessage(content=ANSWER_PROMPT),
+                    UserMessage(content=f"Question: {query}\nContext:\n{context}"),
                 ],
             )
             response = llm.completion(completion_request)
-            self.query_status[query_id] = "Response generated"
+            answer = None
             if response.choices and response.choices[0].message:
-                ctx.send(TextFormat(text=response.choices[0].message.content))
+                answer = response.choices[0].message.content
+            if isinstance(answer, str) and answer.strip():
+                self.query_status[query_id] = "Response generated"
+                ctx.send(TextFormat(text=answer))
+            else:
+                self.query_status[query_id] = "No response"
+                ctx.send(TextFormat(text=EMPTY_ANSWER_REPLY))
 
-        elif self.query_attempts[query_id] >= self.max_serp_attempts:
-            # If the maximum number of serp attempts is reached, return no results
-            self.query_status[query_id] = "No results found"
-            ctx.send(ResearchUpdates(id=query_id, query=self.queries[query_id], update=self.query_status[query_id]))
-            ctx.send(TextFormat(text="No results found"))
+        elif self.query_attempts.get(query_id, 1) >= self.max_serp_attempts:
+            self._update(ctx, query_id, query, "No results found")
+            ctx.send(TextFormat(text=NOTHING_FOUND_REPLY))
 
         else:
-            # If no results are found, start serp search and scrape the responses
-            self.query_attempts[query_id] += 1
-            serp_query = SERPQuery(
-                engine="google",
-                query=self.queries[query_id],
-                num=self.serp_results,
-                id=query_id,
-                start=self.query_attempts[query_id] * self.serp_results,
-            )
-            ctx.send(serp_query)
-            self.query_status[query_id] = "Searching SERP API"
-            ctx.send(ResearchUpdates(id=query_id, query=self.queries[query_id], update=self.query_status[query_id]))
+            self.query_attempts[query_id] = self.query_attempts.get(query_id, 1) + 1
+            self._search_web(ctx, query_id, query)
 
     @agent.processor(WebScrapingCompleted)
     def process_scraping_completion(self, ctx: ProcessContext[WebScrapingCompleted]):
         """
-        Process the scraping completion.
+        Search the Knowledge Base for the question, among the pages read for it only.
         """
         data: WebScrapingCompleted = ctx.payload
         query_id = data.id
-        query = self.queries[query_id]
+        query = self.queries.get(query_id)
+        if query is None:
+            # Scraping results carry no question: one asked before a restart can't be answered.
+            ctx.send(TextFormat(text=LOST_QUESTION_REPLY))
+            return
 
-        self.query_status[query_id] = "Scraping completed"
-        ctx.send(ResearchUpdates(id=data.id, query=query, update=self.query_status[data.id]))
-        ctx.send(VectorSearchQuery(query=query, id=query_id, k=self.vector_results))
-        self.query_status[data.id] = "Searching vector index again"
-        ctx.send(ResearchUpdates(id=data.id, query=query, update=self.query_status[data.id]))
+        self._update(ctx, query_id, query, "Scraping completed")
+        ctx.send(
+            VectorSearchQuery(
+                query=query,
+                id=query_id,
+                k=self.vector_results,
+                metadata_filter={"request_id": query_id},
+            )
+        )
+        self._update(ctx, query_id, query, "Searching the pages read")

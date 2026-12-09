@@ -114,6 +114,35 @@ class PlaywrightScraperConfig(BaseAgentProps):
         description="How long to wait before closing browser when using IDLE_TIMEOUT lifecycle strategy.",
         ge=0.0,
     )
+    max_document_bytes: int = Field(
+        default=16 * 1024 * 1024,
+        title="Largest document to save (bytes)",
+        description=(
+            "A link that serves a PDF is saved as the PDF itself, up to this size; a larger one is reported as a "
+            "DOCUMENT_TOO_LARGE error."
+        ),
+        ge=1,
+    )
+
+
+# Documents the scraper keeps as they are, by the content type the server sends: a browser downloads them
+# instead of showing a page, whatever the URL looks like.
+DOCUMENT_MIMETYPES = {"application/pdf": ".pdf"}
+
+# Links never followed: files the scraper can't read. PDFs are read, by their content type.
+SKIPPED_EXTENSIONS = (".zip", ".doc", ".docx", ".xls", ".xlsx")
+
+
+def document_mimetype(content_type: Optional[str]) -> Optional[str]:
+    """The document type `content_type` names, if the scraper saves that type as it is."""
+    mimetype = (content_type or "").split(";", 1)[0].strip().lower()
+    return mimetype if mimetype in DOCUMENT_MIMETYPES else None
+
+
+def _is_download_error(error: Exception) -> bool:
+    """A navigation that ended because the browser downloads the response instead of showing it."""
+    text = str(error)
+    return "Download is starting" in text or "net::ERR_ABORTED" in text
 
 
 class PlaywrightEventLoopThread:
@@ -339,7 +368,9 @@ class PlaywrightScraperAgent(Agent[PlaywrightScraperConfig]):
                 page = await context.new_page()
                 page.set_default_timeout(30000)  # 30 seconds
 
-                response = await page.goto(url, wait_until="domcontentloaded")
+                response, document = await self._open(page, url, context, request, filesystem)
+                if document is not None:
+                    return document
 
                 if not response:
                     self.logger.error(f"No response received for URL: {url}")
@@ -397,22 +428,7 @@ class PlaywrightScraperAgent(Agent[PlaywrightScraperConfig]):
                 else:
                     filesystem.pipe_file(f"scraped_data/{filename}", content.encode("utf-8"))
 
-                hostname = urlparse(response.url).hostname
-
-                metadata = {
-                    "scraped_url": url,
-                    "title": title,
-                    "request_id": request.id,
-                    "source_system": f"internet:{hostname}" if hostname else "internet",
-                    "was_derived_from": response.url,
-                    "was_generated_by": "playwright_scraper_agent",
-                    "description": f"Web page scraped from {url}",
-                    "tags": ["web", "scraped", hostname] if hostname else ["web", "scraped"],
-                    "was_retrieved_at": str(datetime.now(timezone.utc)),
-                    "created_at": response.headers.get("last-modified", str(datetime.now(timezone.utc))),
-                    "source_etag": response.headers.get("etag", ""),
-                    "source_uri": response.url,
-                }
+                metadata = self._source_metadata(url, response.url, title, request, response.headers)
 
                 output = MediaLink(
                     url=f"scraped_data/{filename}",
@@ -447,6 +463,105 @@ class PlaywrightScraperAgent(Agent[PlaywrightScraperConfig]):
                 except Exception:
                     pass
 
+    async def _open(self, page, url: str, context: BrowserContext, request: WebScrapingRequest, filesystem: FileSystem):
+        """
+        Navigate `page` to `url`. Returns `(response, None)`, or `(None, result)` when the URL serves a document the
+        scraper keeps (a PDF), whatever the URL looks like.
+        """
+        try:
+            response = await page.goto(url, wait_until="domcontentloaded")
+        except PlaywrightError as e:
+            if not _is_download_error(e):
+                raise
+            # The browser downloads what it can't show, such as a PDF: fetch it as a document.
+            document = await self._fetch_document(url, context, request, filesystem)
+            if document is None:
+                raise
+            return None, document
+        if response and response.status < 400 and document_mimetype(response.headers.get("content-type")):
+            # A browser with a PDF viewer shows the document as a page: save the document instead.
+            document = await self._fetch_document(url, context, request, filesystem)
+            if document is not None:
+                return None, document
+        return response, None
+
+    @staticmethod
+    def _source_metadata(url: str, response_url: str, title: str, request: WebScrapingRequest, headers) -> dict:
+        hostname = urlparse(response_url).hostname
+        now = str(datetime.now(timezone.utc))
+        return {
+            "scraped_url": url,
+            "title": title,
+            "request_id": request.id,
+            "source_system": f"internet:{hostname}" if hostname else "internet",
+            "was_derived_from": response_url,
+            "was_generated_by": "playwright_scraper_agent",
+            "description": f"Web page scraped from {url}",
+            "tags": ["web", "scraped", hostname] if hostname else ["web", "scraped"],
+            "was_retrieved_at": now,
+            "created_at": headers.get("last-modified", now),
+            "source_etag": headers.get("etag", ""),
+            "source_uri": response_url,
+        }
+
+    async def _fetch_document(
+        self,
+        url: str,
+        context: BrowserContext,
+        request: WebScrapingRequest,
+        filesystem: FileSystem,
+    ):
+        """
+        Fetch `url` outside the page and save it as it is when its content type is a document the scraper keeps
+        (a PDF). Returns the `_scrape_page` result, or None when the response is not such a document.
+        """
+        response = await context.request.get(url, timeout=30000)
+        if response.status >= 400:
+            error = ErrorMessage(
+                agent_type=self.get_qualified_class_name(),
+                error_type=f"HTTP_ERROR_{response.status}",
+                error_message=f"HTTP error: {response.status} for URL: {url}",
+            )
+            return None, [], error
+        mimetype = document_mimetype(response.headers.get("content-type"))
+        if mimetype is None:
+            return None
+        limit = self.config.max_document_bytes
+        declared = response.headers.get("content-length", "")
+        body = None if declared.isdigit() and int(declared) > limit else await response.body()
+        if body is not None and not body:
+            error = ErrorMessage(
+                agent_type=self.get_qualified_class_name(),
+                error_type="EMPTY_DOCUMENT",
+                error_message=f"Empty document at URL: {url}",
+            )
+            return None, [], error
+        if body is None or len(body) > limit:
+            error = ErrorMessage(
+                agent_type=self.get_qualified_class_name(),
+                error_type="DOCUMENT_TOO_LARGE",
+                error_message=f"Document over {limit} bytes at URL: {url}",
+            )
+            return None, [], error
+
+        filename = uuid4().hex + DOCUMENT_MIMETYPES[mimetype]
+        if getattr(filesystem, "asynchronous", False):
+            await filesystem._pipe_file(f"scraped_data/{filename}", body)
+        else:
+            filesystem.pipe_file(f"scraped_data/{filename}", body)
+
+        title = os.path.basename(urlsplit(response.url).path) or url
+        metadata = self._source_metadata(url, response.url, title, request, response.headers)
+        metadata["description"] = f"Document downloaded from {url}"
+        output = MediaLink(
+            url=f"scraped_data/{filename}",
+            name=filename,
+            metadata=metadata,
+            on_filesystem=True,
+            mimetype=mimetype,
+        )
+        return output, [], None
+
     async def _scrape_url_with_depth(
         self,
         url: str,
@@ -466,7 +581,7 @@ class PlaywrightScraperAgent(Agent[PlaywrightScraperConfig]):
             visited = set()
         if (
             url in visited
-            or url.endswith((".zip", ".pdf", ".doc", ".docx", ".xls", ".xlsx"))
+            or url.endswith(SKIPPED_EXTENSIONS)
             or (request.max_pages is not None and len(visited) >= request.max_pages)
         ):
             return
@@ -493,7 +608,7 @@ class PlaywrightScraperAgent(Agent[PlaywrightScraperConfig]):
                     batch = []
                     batch_urls = []
                     for link in candidates:
-                        if link in visited or link.endswith((".zip", ".pdf", ".doc", ".docx", ".xls", ".xlsx")):
+                        if link in visited or link.endswith(SKIPPED_EXTENSIONS):
                             continue
                         batch_urls.append(link)
                         batch.append(

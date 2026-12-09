@@ -200,7 +200,20 @@ def test_empty_repeated_and_oversized_chunks_fail_closed():
         )
 
     with pytest.raises(CompletionControllerError, match="exceeded its configured limit"):
-        complete(response("x" * 257), combined_max_characters=256)
+        complete(
+            response("x" * 200, FinishReason.length),
+            [response("y" * 57 + " end.")],
+            combined_max_characters=256,
+        )
+
+
+def test_single_finished_answer_is_returned_whatever_its_length():
+    initial = response("x" * 257)
+
+    result, llm, _ = complete(initial, combined_max_characters=256)
+
+    assert result is initial
+    assert llm.requests == []
 
 
 def test_invalid_choice_finish_reason_and_tool_calls_fail_closed():

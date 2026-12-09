@@ -66,6 +66,10 @@ from rustic_ai.core.utils.yaml_utils import load_yaml
 
 _MUSTACHE_VARIABLE = re.compile(r"{{\s*([A-Za-z0-9_.-]+)\s*}}")
 
+# Set by Forge on a guild spec it has already rendered with its configuration.
+# Rendering such a spec again would replace a {{name}} a launch value contains.
+CONFIGURATION_RENDERED_PROPERTY = "configuration_rendered"
+
 
 def _json_escape_template_values(value: Any) -> Any:
     if isinstance(value, str):
@@ -493,7 +497,8 @@ class GuildBuilder:
             elif isinstance(gateway_data, GatewayConfig):
                 builder.guild_spec_dict[KeyConstants.GATEWAY] = gateway_data
 
-        if configuration:
+        already_rendered = (spec_dict.get(KeyConstants.PROPERTIES) or {}).get(CONFIGURATION_RENDERED_PROPERTY) is True
+        if configuration and not already_rendered:
             updated_agents = []
             updated_routes = []
             for agent_spec in spec_dict.get(KeyConstants.AGENTS, []):

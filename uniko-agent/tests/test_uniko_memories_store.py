@@ -312,19 +312,62 @@ def test_missing_user_proxy_identity_fails_closed(sender_id):
         store.preprocess(plugin_agent(FakeUniko()), context(request, sender_id), request, Mock())
 
 
-def test_recall_failure_uses_fixed_category():
+def test_recall_failure_goes_on_without_memories_and_logs_a_fixed_category(caplog):
     store = UnikoMemoriesStore()
     request = ChatCompletionRequest(messages=[UserMessage(content="hello")])
 
-    with pytest.raises(RuntimeError, match=MEMORY_RECALL_FAILED) as error:
-        store.preprocess(
+    with caplog.at_level("WARNING"):
+        result = store.preprocess(
             plugin_agent(FakeUniko(recall_error=ValueError("private database error"))),
             context(request),
             request,
             Mock(),
         )
 
-    assert "private database error" not in str(error.value)
+    assert result == request
+    assert MEMORY_RECALL_FAILED in caplog.text
+    assert "private database error" not in caplog.text
+
+
+def test_recalled_items_the_request_already_carries_are_dropped():
+    items = [
+        SimpleNamespace(
+            node_id=1, score=0.9, content="Make it shorter please", category="user_assertion", sources=[], kind="m"
+        ),
+        SimpleNamespace(
+            node_id=2, score=0.8, content="I prefer   TEA to coffee", category="user_assertion", sources=[], kind="m"
+        ),
+        SimpleNamespace(
+            node_id=3, score=0.7, content="My dog is called Rex", category="user_assertion", sources=[], kind="m"
+        ),
+    ]
+    store = UnikoMemoriesStore(query_message_count=1)
+    request = ChatCompletionRequest(
+        messages=[
+            UserMessage(content="I prefer tea to coffee"),
+            AssistantMessage(content="Noted."),
+            UserMessage(content="Make it shorter please"),
+        ]
+    )
+    engine = FakeUniko(items=items)
+
+    result = store.preprocess(plugin_agent(engine), context(request), request, Mock())
+
+    memory = result.messages[0].content
+    assert "Rex" in memory
+    assert "TEA" not in memory and "shorter" not in memory
+    # Recall queries with the current message only.
+    assert engine.recalls[0][0] == "Make it shorter please"
+
+
+def test_recall_query_is_cut_to_its_limit():
+    store = UnikoMemoriesStore(query_message_count=1, query_max_characters=10)
+    request = ChatCompletionRequest(messages=[UserMessage(content="x" * 50)])
+    engine = FakeUniko()
+
+    store.preprocess(plugin_agent(engine), context(request), request, Mock())
+
+    assert engine.recalls[0][0] == "x" * 10
 
 
 def test_failed_atomic_commit_records_neither_turn_and_uses_fixed_category():
@@ -420,6 +463,7 @@ def test_configuration_serializes_public_contract():
         "depends_on": ["uniko"],
         "defer_recording": False,
         "query_message_count": 3,
+        "query_max_characters": 4000,
         "recall_token_budget": 2000,
         "recall_item_limit": 10,
         "recall_max_characters": 6000,
@@ -430,7 +474,6 @@ def test_configuration_serializes_public_contract():
 @pytest.mark.parametrize(
     ("uniko", "expected"),
     [
-        (FakeUniko(recall_error=ValueError("private recall detail")), MEMORY_RECALL_FAILED),
         (FakeUniko(session=FakeSession(fail_commit=True)), MEMORY_RECORD_FAILED),
     ],
 )

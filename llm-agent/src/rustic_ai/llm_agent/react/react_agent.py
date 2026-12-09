@@ -45,7 +45,10 @@ from rustic_ai.llm_agent.completion_controllers import (
     CompletionControllerError,
 )
 from rustic_ai.llm_agent.llm_agent_conf import Models
-from rustic_ai.llm_agent.llm_agent_helper import LLMAgentHelper
+from rustic_ai.llm_agent.llm_agent_helper import (
+    LLMAgentHelper,
+    response_code_for_status,
+)
 from rustic_ai.llm_agent.llm_plugin_mixin import LLMPluginMixin, build_plugins
 from rustic_ai.llm_agent.plugins.llm_call_wrapper import LLMCallWrapper
 from rustic_ai.llm_agent.plugins.request_preprocessor import RequestPreprocessor
@@ -409,7 +412,7 @@ class ReActAgent(Agent[ReActAgentConfigT], Generic[ReActAgentConfigT]):
             logger.error("Provider error in ReAct loop: %s", e, exc_info=True)
             report_rejected_credentials(ctx, e.status_code, e.message, dependency_key="llm")
             error = ChatCompletionError(
-                status_code=ResponseCodes(e.status_code),
+                status_code=response_code_for_status(e.status_code),
                 message=e.message,
                 response=e.response.text if e.response else None,
                 model=str(self.config.model) if self.config.model else self.name,

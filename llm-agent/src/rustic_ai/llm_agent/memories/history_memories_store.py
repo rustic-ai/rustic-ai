@@ -74,22 +74,16 @@ class HistoryBasedMemoriesStore(MemoriesStore):
         return UserMessage(content=message.content, name=message.name or sender_name)
 
     def _filter_text_messages(self, messages):
+        """Keep each message's text parts, once; drop messages with no text."""
         text_messages = []
         for msg in messages:
             if isinstance(msg.content, str):
                 text_messages.append(msg)
             elif isinstance(msg.content, ArrayOfContentParts):
-                is_text = False
-                for part in msg.content.root:
-                    if isinstance(part, TextContentPart):
-                        is_text = True
-                    else:
-                        msg.content.root.remove(part)
-
-                    if is_text:
-                        text_messages.append(msg)
-        messages = text_messages
-        return messages
+                text_parts = [part for part in msg.content.root if isinstance(part, TextContentPart)]
+                if text_parts:
+                    text_messages.append(msg.model_copy(update={"content": ArrayOfContentParts(root=text_parts)}))
+        return text_messages
 
     def _deduplicate_messages(self, messages):
         seen_content = set()

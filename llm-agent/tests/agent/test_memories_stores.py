@@ -404,3 +404,21 @@ def test_history_based_memories_store_shows_other_agents_replies_as_named_user_t
         ("AssistantMessage", None, "Air scatters blue light."),
         ("UserMessage", "Model 2", "Blue light scatters most."),
     ]
+
+
+def test_history_text_filter_drops_every_file_part_and_keeps_each_message_once():
+    from rustic_ai.core.guild.agent_ext.depends.llm.models import (
+        FileContentPart,
+        FileUrl,
+    )
+
+    files = [FileContentPart(file_url=FileUrl(url=f"file:///f{i}.txt", name=f"f{i}.txt")) for i in range(3)]
+    original = UserMessage(content=ArrayOfContentParts(root=[TextContentPart(text="Read these"), *files]))
+    only_files = UserMessage(content=ArrayOfContentParts(root=list(files)))
+
+    filtered = HistoryBasedMemoriesStore(text_only=True)._filter_text_messages([original, only_files])
+
+    assert len(filtered) == 1
+    assert filtered[0].content.root == [TextContentPart(text="Read these")]
+    # The input message is left as it was.
+    assert len(original.content.root) == 4
