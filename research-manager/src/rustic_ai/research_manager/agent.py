@@ -45,6 +45,8 @@ class ResearchManagerConf(BaseAgentProps):
     vector_results: int = Field(default=5)
     max_serp_attempts: int = Field(default=2)
     context_max: int = Field(default=100000)
+    # The answer is a short paragraph plus its sources; the limit stops a model that keeps going.
+    answer_max_tokens: Optional[int] = Field(default=1024, ge=1)
 
 
 NOT_IN_SOURCES = "NOT_IN_SOURCES"
@@ -220,6 +222,7 @@ class ResearchManager(Agent[ResearchManagerConf]):
                 *state.history,
                 UserMessage(content=f"Question: {state.question}\nContext:\n{context}"),
             ],
+            max_tokens=self.config.answer_max_tokens,
         )
         response = llm.completion(completion_request)
         answer = None

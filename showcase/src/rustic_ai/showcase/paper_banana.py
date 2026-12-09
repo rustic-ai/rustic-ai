@@ -560,14 +560,7 @@ class PaperBananaCoordinatorAgent(Agent[PaperBananaConfig]):
                                 ],
                             }
                         ],
-                        response_format={
-                            "type": "json_schema",
-                            "json_schema": {
-                                "name": "paperbanana_critique",
-                                "strict": True,
-                                "schema": PaperBananaCritique.model_json_schema(),
-                            },
-                        },
+                        response_format=PaperBananaCritique.model_json_schema(),
                         max_tokens=1000,
                     ),
                 )

@@ -117,6 +117,17 @@ class LLMAgentConfig(BaseAgentProps, LLMPluginMixin):
     conversation the caller sends whole.
     """
 
+    repair_reasoning_only_replies: bool = True
+    """
+    Without a `completion_controller`, handle a reply that holds reasoning but no
+    answer instead of passing it on empty. With `finish_reason: stop`, make one
+    repair call: the same request plus a user message asking for the final answer
+    (the reasoning is not sent back); if that is still empty, the call fails. With
+    `finish_reason: length`, fail with the code `reasoning_exhausted_output_budget`.
+    Set to False to pass such replies on unchanged. A completion controller applies
+    its own rules instead.
+    """
+
     vertex_location: Optional[str] = None
     """
     Place where vertex model is deployed (us-central1, asia-southeast1, etc.). If None, attempts to use the VERTEXAI_LOCATION environment variable.
@@ -138,6 +149,7 @@ class LLMAgentConfig(BaseAgentProps, LLMPluginMixin):
         "send_response",
         "completion_controller",
         "keep_repeated_messages",
+        "repair_reasoning_only_replies",
     }
 
     @field_validator("completion_controller", mode="before")

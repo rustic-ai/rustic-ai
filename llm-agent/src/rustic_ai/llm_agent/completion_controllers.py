@@ -31,6 +31,92 @@ class RepairableCompletionControllerError(CompletionControllerError):
     """A malformed chunk that may be replaced by one bounded repair call."""
 
 
+REASONING_EXHAUSTED_OUTPUT_BUDGET = "reasoning_exhausted_output_budget"
+"""Error code for a reply cut off by its output limit before any answer, after reasoning only."""
+
+REASONING_REPAIR_INSTRUCTION = "Write your final answer now, without further reasoning."
+"""The user message a reasoning-only reply's repair call adds to the request."""
+
+
+class ReasoningExhaustedOutputBudgetError(CompletionControllerError):
+    """The model spent its whole output budget on reasoning and wrote no answer.
+
+    It has its own `code` so that an app can tell it from a model that said nothing.
+    """
+
+    code = REASONING_EXHAUSTED_OUTPUT_BUDGET
+
+    def __init__(self, message: str = "The model used its output budget on reasoning and wrote no answer."):
+        super().__init__(message)
+
+
+def is_reasoning_only(response: ChatCompletionResponse) -> bool:
+    """Whether a reply holds reasoning but no answer: one choice, no tool calls, no text content."""
+    if len(response.choices) != 1:
+        return False
+    message = response.choices[0].message
+    if message.tool_calls:
+        return False
+    content = message.content
+    if isinstance(content, str) and content.strip():
+        return False
+    reasoning = message.reasoning_content
+    return isinstance(reasoning, str) and bool(reasoning.strip())
+
+
+def reasoning_repair_request(request: ChatCompletionRequest) -> ChatCompletionRequest:
+    """The request for the one repair call after a reasoning-only reply.
+
+    It is the same request plus one user message. No assistant message is added:
+    OpenAI-compatible providers reject an assistant message with neither content
+    nor tool calls. The reasoning is not sent back either.
+    """
+    return request.model_copy(
+        update={"messages": [*request.messages, UserMessage(content=REASONING_REPAIR_INSTRUCTION)]}
+    )
+
+
+def repair_reasoning_only_reply(
+    request: ChatCompletionRequest,
+    response: ChatCompletionResponse,
+    llm: LLM,
+    model: Optional[str] = None,
+) -> ChatCompletionResponse:
+    """Apply the reasoning-only rule to a reply from a call made without a completion controller.
+
+    - A reply that is not reasoning-only is returned unchanged.
+    - Reasoning-only with `finish_reason: length` raises `ReasoningExhaustedOutputBudgetError`.
+    - Reasoning-only with `finish_reason: stop` makes one repair call
+      (`reasoning_repair_request`). Its reply is returned when it holds text
+      content; otherwise the rule fails with a `CompletionControllerError`.
+    """
+    if not is_reasoning_only(response):
+        return response
+    finish_reason = response.choices[0].finish_reason
+    if finish_reason == FinishReason.length:
+        raise ReasoningExhaustedOutputBudgetError()
+    if finish_reason != FinishReason.stop:
+        return response
+
+    repaired = llm.completion(reasoning_repair_request(request).model_copy(deep=True), model)
+    if is_reasoning_only(repaired) and repaired.choices[0].finish_reason == FinishReason.length:
+        raise ReasoningExhaustedOutputBudgetError()
+    if len(repaired.choices) != 1 or repaired.choices[0].message.tool_calls:
+        raise CompletionControllerError("The repair call did not return a plain answer.")
+    content = repaired.choices[0].message.content
+    if not isinstance(content, str) or not content.strip():
+        raise CompletionControllerError("The provider returned reasoning but no answer, even after a repair call.")
+
+    usage = None
+    if response.usage is not None and repaired.usage is not None:
+        usage = CompletionUsage(
+            completion_tokens=response.usage.completion_tokens + repaired.usage.completion_tokens,
+            prompt_tokens=response.usage.prompt_tokens + repaired.usage.prompt_tokens,
+            total_tokens=response.usage.total_tokens + repaired.usage.total_tokens,
+        )
+    return repaired.model_copy(update={"usage": usage, "input_messages": request.messages})
+
+
 class CompletionController(BasePlugin, ABC):
     """Controls bounded follow-up calls before normal response postprocessing."""
 
@@ -52,7 +138,14 @@ class CompletionController(BasePlugin, ABC):
 
 
 class TextContinuationController(CompletionController):
-    """Reconstruct a bounded plain-text answer after provider truncation."""
+    """Reconstruct a bounded plain-text answer after provider truncation.
+
+    A reply with reasoning and no text content is handled as `repair_reasoning_only_reply`
+    describes: with `finish_reason: length` it fails with
+    `ReasoningExhaustedOutputBudgetError`; with `stop` it gets one repair call, which
+    counts against `max_continuations` (so a controller with no continuations left
+    fails instead).
+    """
 
     max_continuations: int = Field(default=3, ge=0)
     combined_max_characters: int = Field(default=16000, ge=256)
@@ -82,11 +175,27 @@ class TextContinuationController(CompletionController):
         del agent, ctx  # The controller is intentionally stateless and emits no messages.
 
         responses = [response]
+        current_request = request
         current_response = response
         accumulated = ""
         continuations = 0
+        repaired = False
 
         while True:
+            if is_reasoning_only(current_response):
+                finish_reason = current_response.choices[0].finish_reason
+                if finish_reason == FinishReason.length:
+                    raise ReasoningExhaustedOutputBudgetError()
+                # One repair call, which counts against the continuation budget.
+                # Without budget left, the chunk fails as empty below.
+                if finish_reason == FinishReason.stop and not repaired and continuations < self.max_continuations:
+                    repaired = True
+                    continuations += 1
+                    current_request = reasoning_repair_request(current_request)
+                    current_response = llm.completion(current_request.model_copy(deep=True), model)
+                    responses.append(current_response)
+                    continue
+
             chunk, choice = self._parse_chunk(current_response)
             novel_chunk = self._remove_overlap(accumulated, chunk)
             if not novel_chunk.strip():
@@ -108,12 +217,12 @@ class TextContinuationController(CompletionController):
                 raise CompletionControllerError("The text response remained incomplete after bounded continuation.")
 
             continuations += 1
-            continuation_request = self._continuation_request(
+            current_request = self._continuation_request(
                 request,
                 accumulated,
                 continuations,
             )
-            current_response = llm.completion(continuation_request.model_copy(deep=True), model)
+            current_response = llm.completion(current_request.model_copy(deep=True), model)
             responses.append(current_response)
 
     @staticmethod

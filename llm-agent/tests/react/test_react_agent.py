@@ -979,7 +979,7 @@ class TestReActAgent:
         assert trace[0]["observation"] == "4"
 
     def test_agent_with_system_message_appended(self, generator, build_message_from_payload):
-        """Test that incoming SystemMessage is preserved and appended before ReAct prompt."""
+        """Test that an incoming SystemMessage is merged after the ReAct prompt into one system message."""
         agent_spec: AgentSpec = (
             AgentBuilder(ReActAgent)
             .set_id("react_agent")
@@ -1031,16 +1031,11 @@ class TestReActAgent:
         assert len(captured_requests) == 1
         llm_request = captured_requests[0]
 
-        # The messages should have: user's SystemMessage, ReAct SystemMessage, UserMessage
-        assert len(llm_request.messages) >= 3
-
-        # First message should be the user's custom system message
+        # One system message at index 0: the ReAct prompt first, then the incoming one
+        system_messages = [m for m in llm_request.messages if isinstance(m, SystemMessage)]
+        assert len(system_messages) == 1
         assert isinstance(llm_request.messages[0], SystemMessage)
-        assert llm_request.messages[0].content == custom_system_content
-
-        # Second message should be the ReAct system prompt
-        assert isinstance(llm_request.messages[1], SystemMessage)
-        assert llm_request.messages[1].content == DEFAULT_REACT_SYSTEM_PROMPT
+        assert llm_request.messages[0].content == f"{DEFAULT_REACT_SYSTEM_PROMPT}\n{custom_system_content}"
 
         # Last message should be the user query
         assert isinstance(llm_request.messages[-1], UserMessage)

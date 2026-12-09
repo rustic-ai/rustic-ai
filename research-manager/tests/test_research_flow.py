@@ -194,6 +194,7 @@ def test_a_question_the_saved_pages_answer_costs_one_model_call_and_no_search(re
     assert _texts(results) == [PARIS]
     assert len(REQUESTS) == 1
     assert _of(results, SERPQuery) == []
+    assert REQUESTS[0].max_tokens == 1024
     answer = next(m for m in results if m.format == get_qualified_class_name(TextFormat))
     assert answer.session_state["conversation_user"] == "someone"
     assert answer.session_state["request_id"] == query_id

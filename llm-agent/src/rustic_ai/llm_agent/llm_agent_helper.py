@@ -7,7 +7,9 @@ import openai
 from pydantic import BaseModel
 
 from rustic_ai.core.guild.agent import Agent, ProcessContext
-from rustic_ai.core.guild.agent_ext.depends.llm.credentials import report_rejected_credentials
+from rustic_ai.core.guild.agent_ext.depends.llm.credentials import (
+    report_rejected_credentials,
+)
 from rustic_ai.core.guild.agent_ext.depends.llm.llm import LLM
 from rustic_ai.core.guild.agent_ext.depends.llm.models import (
     ChatCompletionError,
@@ -18,11 +20,36 @@ from rustic_ai.core.guild.agent_ext.depends.llm.models import (
     ResponseCodes,
     SystemMessage,
 )
-from rustic_ai.llm_agent.completion_controllers import CompletionControllerError
+from rustic_ai.llm_agent.completion_controllers import (
+    CompletionControllerError,
+    repair_reasoning_only_reply,
+)
 from rustic_ai.llm_agent.llm_plugin_mixin import PluginConfigProtocol
 
 if TYPE_CHECKING:
     from rustic_ai.llm_agent.llm_agent_conf import LLMAgentConfig
+
+
+CONTROLLER_ERROR_MESSAGE = "The model response could not be completed reliably."
+
+
+def completion_controller_error(
+    exc: CompletionControllerError, model: Optional[str], request_messages: list
+) -> ChatCompletionError:
+    """The `ChatCompletionError` sent for a failure to complete one logical response.
+
+    A failure with its own `code` (such as `reasoning_exhausted_output_budget`) carries
+    that code as its message, as `attachment_read_failed` does, so an app can tell it
+    apart. Any other failure gets one fixed message: controller errors never carry
+    the rejected provider content.
+    """
+    code = getattr(exc, "code", None)
+    return ChatCompletionError(
+        status_code=ResponseCodes.RESPONSE_PROCESSING_ERROR,
+        message=code if isinstance(code, str) and code else CONTROLLER_ERROR_MESSAGE,
+        model=model,
+        request_messages=request_messages,
+    )
 
 
 def response_code_for_status(status_code: int) -> ResponseCodes:
@@ -253,8 +280,8 @@ class LLMAgentHelper:
         )
 
         controller = getattr(config, "completion_controller", None)
-        if controller:
-            try:
+        try:
+            if controller:
                 final_request = controller.prepare_request(final_request)
                 # Provider adapters may normalize response_format in place. Keep
                 # the controller's canonical request intact so it can recover
@@ -268,22 +295,25 @@ class LLMAgentHelper:
                     llm=llm,
                     model=model,
                 )
-            except CompletionControllerError as exc:
-                # Controller errors contain only bounded validation categories;
-                # never log the rejected provider content.
-                logging.warning("Completion controller rejected provider output: %s", exc)
-                return LLMCompletionResult(
-                    response=ChatCompletionError(
-                        status_code=ResponseCodes.RESPONSE_PROCESSING_ERROR,
-                        message="The model response could not be completed reliably.",
-                        model=agent.name,
-                        request_messages=ctx.payload.messages if ctx.payload else [],
-                    ),
-                    final_request=final_request,
-                    plugin_messages=[],
-                )
-        else:
-            response = llm.completion(final_request, model)
+            elif getattr(config, "repair_reasoning_only_replies", False):
+                # Keep final_request as sent: the repair call extends it.
+                response = llm.completion(final_request.model_copy(deep=True), model)
+                response = repair_reasoning_only_reply(final_request, response, llm, model)
+            else:
+                response = llm.completion(final_request, model)
+        except CompletionControllerError as exc:
+            # Controller errors contain only bounded validation categories;
+            # never log the rejected provider content.
+            logging.warning("Completion controller rejected provider output: %s", exc)
+            return LLMCompletionResult(
+                response=completion_controller_error(
+                    exc,
+                    model=agent.name,
+                    request_messages=ctx.payload.messages if ctx.payload else [],
+                ),
+                final_request=final_request,
+                plugin_messages=[],
+            )
 
         # Postprocess with retry logic
         return LLMAgentHelper._postprocess_with_retry(
@@ -298,45 +328,61 @@ class LLMAgentHelper:
         )
 
     @staticmethod
-    def _normalize_messages(request: ChatCompletionRequest, keep_repeated: bool = False) -> ChatCompletionRequest:
+    def merge_system_messages(request: ChatCompletionRequest) -> ChatCompletionRequest:
         """
-        Normalize messages in the request.
+        Merge every system message into one, at the start of the request.
 
-        1. Extracts all system messages, deduplicates them, combines into a single
-           system message, and prepends it to the list. This ensures models that
-           require system messages at the beginning (e.g., Qwen) work correctly.
-        2. Deduplicates non-system messages to save tokens when history enrichment
-           causes overlapping messages, unless `keep_repeated` is set: then they
-           are kept as sent, so a repeated "yes" or "continue" still reaches the model.
+        Some chat templates (Qwen's, for one) refuse a system message anywhere
+        but at index 0. The parts keep the order they had in the request, each
+        given once, joined by newlines. Other messages keep their order. A request
+        with no system message, or with only one already at index 0, is returned
+        as it is.
         """
-        system_contents: List[str] = []
-        system_seen: set = set()
-        other_messages: List[DiscriminatedLLMMessage] = []
-        msg_seen: set = set()
-
-        for msg in request.messages:
-            if isinstance(msg, SystemMessage):
-                content = msg.content
-                if content not in system_seen:
-                    system_seen.add(content)
-                    system_contents.append(content)
-            else:
-                msg_key = json.dumps(msg.model_dump(exclude_none=True), sort_keys=True)
-                if keep_repeated or msg_key not in msg_seen:
-                    msg_seen.add(msg_key)
-                    other_messages.append(msg)
-
-        if not system_contents and len(other_messages) == len(
-            [m for m in request.messages if not isinstance(m, SystemMessage)]
-        ):
+        system_indexes = [i for i, msg in enumerate(request.messages) if isinstance(msg, SystemMessage)]
+        if not system_indexes or system_indexes == [0]:
             return request
 
-        normalized_messages: List[DiscriminatedLLMMessage] = list(other_messages)
-        if system_contents:
-            combined_system = SystemMessage(content="\n".join(system_contents))
-            normalized_messages.insert(0, combined_system)
+        system_contents: List[str] = []
+        for msg in request.messages:
+            if isinstance(msg, SystemMessage) and msg.content not in system_contents:
+                system_contents.append(msg.content)
 
-        return request.model_copy(update={"messages": normalized_messages})
+        merged: List[DiscriminatedLLMMessage] = [SystemMessage(content="\n".join(system_contents))]
+        merged.extend(msg for msg in request.messages if not isinstance(msg, SystemMessage))
+        return request.model_copy(update={"messages": merged})
+
+    @staticmethod
+    def dedupe_messages(request: ChatCompletionRequest, keep_repeated: bool = False) -> ChatCompletionRequest:
+        """
+        Drop each non-system message identical to an earlier one.
+
+        This saves tokens when history enrichment adds a message twice. With
+        `keep_repeated`, the request is returned as it is, so a repeated "yes"
+        or "continue" still reaches the model. System messages are left alone.
+        """
+        if keep_repeated:
+            return request
+
+        kept: List[DiscriminatedLLMMessage] = []
+        seen: set = set()
+        for msg in request.messages:
+            if not isinstance(msg, SystemMessage):
+                msg_key = json.dumps(msg.model_dump(exclude_none=True), sort_keys=True)
+                if msg_key in seen:
+                    continue
+                seen.add(msg_key)
+            kept.append(msg)
+
+        if len(kept) == len(request.messages):
+            return request
+        return request.model_copy(update={"messages": kept})
+
+    @staticmethod
+    def _normalize_messages(request: ChatCompletionRequest, keep_repeated: bool = False) -> ChatCompletionRequest:
+        """
+        Normalize messages in the request: `merge_system_messages`, then `dedupe_messages`.
+        """
+        return LLMAgentHelper.dedupe_messages(LLMAgentHelper.merge_system_messages(request), keep_repeated)
 
     @staticmethod
     def _postprocess_with_retry(

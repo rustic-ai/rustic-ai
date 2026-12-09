@@ -11,6 +11,8 @@ import time
 from typing import Any
 from uuid import uuid4
 
+from pydantic import ValidationError
+
 from rustic_ai.core.agents.commons.message_formats import ErrorMessage
 from rustic_ai.core.guild.agent import Agent, ProcessContext, ProcessorHelper, processor
 from rustic_ai.core.guild.agent_ext.depends.llm.models import (
@@ -20,7 +22,6 @@ from rustic_ai.core.guild.agent_ext.depends.llm.models import (
     ChatCompletionRequest,
     ChatCompletionResponse,
     ImageContentPart,
-    SystemMessage,
     TextContentPart,
     ToolMessage,
     UserMessage,
@@ -42,7 +43,11 @@ from rustic_ai.uniko_agent.conversation import (
     ConversationMemoryError,
 )
 from rustic_ai.uniko_agent.integration import tokenizer
-from rustic_ai.uniko_agent.memories import UnikoMemoriesStore
+from rustic_ai.uniko_agent.memories import (
+    UnikoMemoriesStore,
+    insert_before_last_user,
+    untrusted_context,
+)
 
 from .document_sources import (
     MessageTooLong,
@@ -67,6 +72,13 @@ _CATEGORY = re.compile(r"^[a-z][a-z0-9]*(_[a-z0-9]+)+$")
 _MAX_ROUNDS = 3
 _RECENT_USERS = 256
 _KNOWN_SOURCES = 1024
+
+
+def _tool_error(code: str, message: str) -> str:
+    """A rejected tool call's result, in ReActAgent's shape."""
+    return json.dumps(
+        {"status": "error", "error": {"code": code, "message": message}}, ensure_ascii=True, separators=(",", ":")
+    )
 
 
 def _join(names: list[str]) -> str:
@@ -130,6 +142,7 @@ class _Turn:
     user: str = ""
     history: list = field(default_factory=list)
     has_attachments: bool = False
+    calls_rejected: bool = False
 
 
 @dataclass
@@ -633,7 +646,11 @@ class SemanticMemoryAssistantCoordinatorAgent(Agent[SemanticMemoryAssistantConfi
                         action = self._terminal(state, "uploaded_evidence_unavailable")
                     else:
                         if usable:
-                            state.messages.append(SystemMessage(content=evidence))
+                            # User-role context before the current message, never
+                            # system content: documents are untrusted evidence.
+                            state.messages = insert_before_last_user(
+                                state.messages, untrusted_context("evidence", "", evidence)
+                            )
                         action = self._model(state)
                 actions = [action]
             else:
@@ -703,57 +720,7 @@ class SemanticMemoryAssistantCoordinatorAgent(Agent[SemanticMemoryAssistantConfi
                 choice = ctx.payload.choices[0]
                 message = choice.message
                 if message.tool_calls:
-                    if (
-                        choice.finish_reason != "tool_calls"
-                        or len(message.tool_calls) > 4
-                        or state.round >= _MAX_ROUNDS
-                    ):
-                        raise ValueError(
-                            "scrape_round_limit_exceeded" if state.round >= _MAX_ROUNDS else "model_output_invalid"
-                        )
-                    calls = {}
-                    if (
-                        sum(len(call.function.arguments) for call in message.tool_calls) > 4000
-                        or len(message.content or "") > 2000
-                    ):
-                        raise ValueError("model_output_invalid")
-                    remaining = 32 - state.page_attempts
-                    if remaining < len(message.tool_calls):
-                        raise ValueError("source_attempt_limit_exceeded")
-                    prior_ids = {m.tool_call_id for m in state.messages if isinstance(m, ToolMessage)}
-                    for call in message.tool_calls:
-                        if (
-                            not call.id
-                            or len(call.id) > 256
-                            or call.id in calls
-                            or call.id in prior_ids
-                            or call.function.name != "web_scrape"
-                        ):
-                            raise ValueError("model_output_invalid")
-                        args = json.loads(call.function.arguments)
-                        request = WebScrapingRequest.model_validate(args)
-                        if (
-                            not request.links
-                            or len(request.links) > min(8, remaining // len(message.tool_calls))
-                            or request.depth < 0
-                            or request.depth > 3
-                            or any(not link.url.startswith(("http://", "https://")) for link in request.links)
-                        ):
-                            raise ValueError("model_output_invalid")
-                        request = request.model_copy(
-                            update={
-                                "id": "sma-scrape:" + uuid4().hex,
-                                "max_pages": min(request.max_pages or 8, 8, remaining // len(message.tool_calls)),
-                                "force": True,
-                            }
-                        )
-                        calls[call.id] = _Call(call.id, request)
-                    state.round += 1
-                    state.stage, state.calls, state.web_required = "tools", calls, True
-                    state.page_attempts += sum(call.request.max_pages for call in calls.values())
-                    # Drop model reasoning from the live continuation as well as memory.
-                    state.messages.append(message.model_copy(update={"reasoning_content": None}))
-                    actions = [_Action(state, call.request, "tools", state.round, call.id) for call in calls.values()]
+                    actions = self._tool_calls(state, choice)
                 else:
                     answer = UnikoMemoriesStore._text_content(message)
                     cut = choice.finish_reason == "length"
@@ -782,6 +749,99 @@ class SemanticMemoryAssistantCoordinatorAgent(Agent[SemanticMemoryAssistantConfi
                     category = str(exc)
                 actions = [self._terminal(state, category)]
         self._publish(actions)
+
+    def _tool_calls(self, state: _Turn, choice) -> list[_Action]:
+        """Start a scrape round, or return the model its rejected calls once.
+
+        A call that breaks a rule is answered with a tool result naming the
+        rule, as ReActAgent does, and the model is asked again. That spends one
+        of the scrape rounds; a second rejected reply in the turn ends it.
+        """
+        message = choice.message
+        if state.round >= _MAX_ROUNDS:
+            raise ValueError("scrape_round_limit_exceeded")
+        # Calls that can't be answered one by one end the turn as before.
+        prior_ids = {m.tool_call_id for m in state.messages if isinstance(m, ToolMessage)}
+        ids = [call.id for call in message.tool_calls]
+        if any(not call_id or len(call_id) > 256 or call_id in prior_ids for call_id in ids) or len(set(ids)) != len(
+            ids
+        ):
+            raise ValueError("model_output_invalid")
+
+        rule = None
+        if choice.finish_reason != "tool_calls":
+            rule = "The reply was cut off or did not finish as a tool call; send complete web_scrape calls."
+        elif len(message.tool_calls) > 4:
+            rule = "At most 4 web_scrape calls are allowed in one reply."
+        elif sum(len(call.function.arguments) for call in message.tool_calls) > 4000:
+            rule = "The arguments of a reply's web_scrape calls must total at most 4,000 characters."
+        elif len(message.content or "") > 2000:
+            rule = "The text sent with web_scrape calls must be at most 2,000 characters."
+
+        remaining = 32 - state.page_attempts
+        if rule is None and remaining < len(message.tool_calls):
+            raise ValueError("source_attempt_limit_exceeded")
+        limit = min(8, max(1, remaining // len(message.tool_calls)))
+        calls: dict[str, _Call] = {}
+        errors: dict[str, str] = {}
+        for call in message.tool_calls:
+            error, request = self._scrape_request(call, limit)
+            if error:
+                errors[call.id] = error
+            elif request:
+                calls[call.id] = _Call(call.id, request)
+
+        # Drop model reasoning from the live continuation as well as memory.
+        assistant = message.model_copy(update={"reasoning_content": None})
+        if rule is None and not errors:
+            state.round += 1
+            state.stage, state.calls, state.web_required = "tools", calls, True
+            state.page_attempts += sum(call.request.max_pages or 0 for call in calls.values())
+            state.messages.append(assistant)
+            return [_Action(state, call.request, "tools", state.round, call.id) for call in calls.values()]
+
+        if state.calls_rejected:
+            raise ValueError("model_output_invalid")
+        state.calls_rejected = True
+        state.round += 1
+        state.messages.append(assistant)
+        for call in message.tool_calls:
+            if call.id in errors or rule:
+                result = _tool_error("invalid_arguments", errors.get(call.id) or rule or "")
+            else:
+                result = _tool_error("not_run", "Not run: another web_scrape call in this reply was invalid.")
+            state.messages.append(ToolMessage(tool_call_id=call.id, content=result))
+        return [self._model(state)]
+
+    @staticmethod
+    def _scrape_request(call, limit: int) -> tuple[str | None, WebScrapingRequest | None]:
+        """Check one web_scrape call: the rule it breaks, or the request to send."""
+        if call.function.name != "web_scrape":
+            return "Unknown tool: only web_scrape is available.", None
+        try:
+            args = json.loads(call.function.arguments)
+        except ValueError:
+            return "The arguments are not valid JSON.", None
+        try:
+            request = WebScrapingRequest.model_validate(args)
+        except ValidationError as exc:
+            fields = "; ".join(
+                ".".join(str(part) for part in error["loc"]) + ": " + error["msg"] for error in exc.errors()[:4]
+            )
+            return f"The arguments do not match web_scrape's parameters ({fields[:300]}).", None
+        if not request.links or len(request.links) > limit:
+            return f"links must list between 1 and {limit} URLs.", None
+        if request.depth < 0 or request.depth > 3:
+            return "depth must be between 0 and 3.", None
+        if any(not link.url.startswith(("http://", "https://")) for link in request.links):
+            return "Every link must be an http:// or https:// URL.", None
+        return None, request.model_copy(
+            update={
+                "id": "sma-scrape:" + uuid4().hex,
+                "max_pages": min(request.max_pages or 8, 8, limit),
+                "force": True,
+            }
+        )
 
     def _commit(self, state: _Turn, answer: str) -> _Action:
         state.stage, state.memory_requested = "commit", True

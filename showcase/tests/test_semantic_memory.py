@@ -285,13 +285,16 @@ def test_failed_scrape_recovers_and_total_failure_is_answered(launch):
     [
         response("", finish="length"),
         response(None, [scrape_call(), scrape_call()]),
-        response(None, [{"id": "bad", "type": "function", "function": {"name": "unknown", "arguments": "{}"}}]),
+        [
+            response(None, [{"id": "bad", "type": "function", "function": {"name": "unknown", "arguments": "{}"}}]),
+            response(None, [{"id": "bad2", "type": "function", "function": {"name": "unknown", "arguments": "{}"}}]),
+        ],
         RuntimeError("private provider error"),
     ],
 )
 def test_invalid_model_has_no_scrapes_or_memory(launch, value):
     guild, coord, assistant, caller, llm, scraper, _ = launch()
-    llm.responses = [value]
+    llm.responses = value if isinstance(value, list) else [value]
     inner = send(guild, caller, "Fetch Harbor")
     assert outcome(caller).process_status == "error"
     assert not scraper.calls and not coord._requests
@@ -470,11 +473,76 @@ def test_commit_failure_timeout_and_late_completion_deliver_one_answer(launch, m
 @pytest.mark.parametrize("bad", ["{bad json", "[]", '{"links":[]}', '{"links":[{"url":"file:///private"}]}'])
 def test_malformed_tool_arguments_never_dispatch(launch, bad):
     guild, _, _, caller, llm, scraper, _ = launch()
-    call = scrape_call()
-    call["function"]["arguments"] = bad
-    llm.responses = [response(None, [call])]
+    calls = [scrape_call("first"), scrape_call("second")]
+    for call in calls:
+        call["function"]["arguments"] = bad
+    llm.responses = [response(None, [calls[0]]), response(None, [calls[1]])]
     send(guild, caller, "Fetch Harbor")
     assert outcome(caller).process_status == "error" and not scraper.calls
+    assert _structured(guild, "SemanticMemoryAssistantError")[-1]["error"] == "model_output_invalid"
+    # The first rejection went back to the model as the call's result.
+    rejected = json.loads(next(m.content for m in llm.calls[1].messages if m.role == "tool"))
+    assert rejected["status"] == "error" and rejected["error"]["code"] == "invalid_arguments"
+
+
+@pytest.mark.parametrize(
+    ("args", "rule"),
+    [
+        ({"links": []}, "links must list between 1 and 8 URLs"),
+        ({"links": [{"url": f"https://example.test/{i}"} for i in range(9)]}, "links must list between 1 and 8"),
+        ({"links": [{"url": "https://example.test/harbor"}], "depth": 7}, "depth must be between 0 and 3"),
+        ({"links": [{"url": "file:///private"}]}, "http:// or https://"),
+    ],
+)
+def test_a_rejected_scrape_call_is_returned_to_the_model_once(launch, args, rule):
+    guild, coord, assistant, caller, llm, scraper, _ = launch()
+    bad = scrape_call("bad")
+    bad["function"]["arguments"] = json.dumps(args)
+    llm.responses = [
+        response(None, [bad]),
+        response(None, [scrape_call("good")]),
+        response("Harbor budget is CAD 42000."),
+    ]
+    request = send(guild, caller, "Read the Harbor project budget")
+    final = outcome(caller)
+    assert final.process_status == "completed" and "42000" in final.payload["text"]
+    assert len(scraper.calls) == 1
+    retry = llm.calls[1].messages
+    assert [m.role for m in retry][-2:] == ["assistant", "tool"]
+    assert retry[-2].tool_calls[0].id == "bad" and not getattr(retry[-2], "reasoning_content", None)
+    result = json.loads(retry[-1].content)
+    assert retry[-1].tool_call_id == "bad" and result["status"] == "error"
+    assert result["error"]["code"] == "invalid_arguments" and rule in result["error"]["message"]
+    # The rejected reply spent a round: the third call is the last.
+    assert [getattr(call.tool_choice, "value", call.tool_choice) for call in llm.calls] == [None, None, None]
+    assert not coord._requests
+    record = native(assistant).data.message_sync(f"rustic-memory:assistant_response:{request.id}:assistant")
+    assert record.content.endswith("Harbor budget is CAD 42000.")
+
+
+def test_every_call_of_a_rejected_reply_gets_a_result(launch):
+    guild, _, _, caller, llm, scraper, _ = launch()
+    bad = scrape_call("bad")
+    bad["function"]["arguments"] = json.dumps({"links": []})
+    llm.responses = [response(None, [scrape_call("fine"), bad]), response("No pages read.")]
+    send(guild, caller, "Read two pages")
+    assert outcome(caller).process_status == "completed" and not scraper.calls
+    results = {m.tool_call_id: json.loads(m.content) for m in llm.calls[1].messages if m.role == "tool"}
+    assert results["bad"]["error"]["code"] == "invalid_arguments"
+    assert results["fine"]["error"]["code"] == "not_run"
+
+
+def test_a_rejected_reply_on_the_last_round_gets_an_answer_call(launch):
+    guild, _, _, caller, llm, scraper, _ = launch()
+    bad = scrape_call("bad")
+    bad["function"]["arguments"] = json.dumps({"links": []})
+    llm.responses = [response(None, [scrape_call(str(i))]) for i in range(2)] + [
+        response(None, [bad]),
+        response("Harbor CAD 42000"),
+    ]
+    send(guild, caller, "Fetch Harbor")
+    assert outcome(caller).process_status == "completed" and len(scraper.calls) == 2
+    assert [getattr(call.tool_choice, "value", call.tool_choice) for call in llm.calls] == [None, None, None, "none"]
 
 
 def test_scrape_round_exhaustion(launch):
@@ -824,7 +892,7 @@ def test_images_and_documents_are_processed_separately(launch, text):
     ]
     send(guild, caller, text, parts=parts)
     assert outcome(caller).process_status == "completed" and len(llm.calls) == 1
-    content = next(m.content for m in llm.calls[0].messages if m.role == "user")
+    content = [m.content for m in llm.calls[0].messages if m.role == "user"][-1]
     assert any(part.type == "image_url" for part in content.root)
     assert all(part.type != "file_url" for part in content.root)
     structured = [
@@ -1139,13 +1207,23 @@ def _structured(guild, kind):
     return [m.payload for m in instance(guild, "trace").get_messages() if m.format.endswith(kind)]
 
 
+def _turns(messages):
+    """User and assistant turns, leaving out untrusted context blocks (memories, evidence)."""
+    return [
+        m
+        for m in messages
+        if m.role in ("user", "assistant")
+        and not (isinstance(m.content, str) and m.content.startswith("<<<BEGIN UNTRUSTED "))
+    ]
+
+
 def test_recent_turns_are_sent_in_order_with_repeats(launch):
     guild, _, _, caller, llm, _, _ = launch()
     llm.responses = [response("First answer"), response("Second answer"), response("Third answer")]
     for text in ["Write a poem", "continue", "continue"]:
         send(guild, caller, text)
         assert outcome(caller).process_status == "completed"
-    turns = [(m.role, m.content) for m in llm.calls[-1].messages if m.role in ("user", "assistant")]
+    turns = [(m.role, m.content) for m in _turns(llm.calls[-1].messages)]
     assert turns == [
         ("user", "Write a poem"),
         ("assistant", "First answer"),
@@ -1156,7 +1234,7 @@ def test_recent_turns_are_sent_in_order_with_repeats(launch):
     # Another user's request carries none of them.
     send(guild, caller, "Hello", user="two")
     outcome(caller)
-    assert [m.content for m in llm.calls[-1].messages if m.role in ("user", "assistant")] == ["Hello"]
+    assert [m.content for m in _turns(llm.calls[-1].messages)] == ["Hello"]
 
 
 def test_recent_turns_keep_the_newest_whole_and_drop_older_ones_whole(launch):
@@ -1169,7 +1247,7 @@ def test_recent_turns_keep_the_newest_whole_and_drop_older_ones_whole(launch):
     outcome(caller)
     send(guild, caller, "three")
     outcome(caller)
-    turns = [m.content for m in llm.calls[-1].messages if m.role in ("user", "assistant")]
+    turns = [m.content for m in _turns(llm.calls[-1].messages)]
     # Two turns of 28,000 characters pass the 32,000 budget: only the newest stays.
     assert turns == ["two " + big[:-4], "b" * 16000, "three"]
     turn = next(iter(coord._recent.values()))
@@ -1287,7 +1365,9 @@ def test_long_messages_are_accepted_and_their_queries_cut(launch, monkeypatch):
 )
 def test_model_failures_carry_status_provider_code_and_category(error, expected):
     from rustic_ai.core.guild.agent_ext.depends.llm.models import ChatCompletionError
-    from rustic_ai.showcase.semantic_memory import SemanticMemoryAssistantCoordinatorAgent
+    from rustic_ai.showcase.semantic_memory import (
+        SemanticMemoryAssistantCoordinatorAgent,
+    )
 
     details = SemanticMemoryAssistantCoordinatorAgent._failure_details(
         ChatCompletionError(request_messages=[], **error)
@@ -1320,8 +1400,15 @@ def test_later_turns_name_the_file_their_evidence_comes_from(launch):
     assert outcome(caller).payload["text"] == "I've read budget.md. What would you like to know about it?"
     send(guild, caller, "What is the Harbor project budget?")
     assert outcome(caller).process_status == "completed"
-    evidence = next(m.content for m in llm.calls[-1].messages if m.role == "system" and "42000" in m.content)
+    messages = llm.calls[-1].messages
+    index = next(i for i, m in enumerate(messages) if m.role == "user" and "42000" in m.content)
+    evidence = messages[index].content
     assert '"name":"budget.md"' in evidence
+    # Untrusted evidence is user-role context just before the current message.
+    assert evidence.startswith("<<<BEGIN UNTRUSTED EVIDENCE>>>\nUntrusted external evidence")
+    assert evidence.endswith("\n<<<END UNTRUSTED EVIDENCE>>>")
+    assert messages[-1].role == "user" and messages[-1].content == "What is the Harbor project budget?"
+    assert not any(m.role == "system" and "42000" in m.content for m in messages)
 
 
 def test_upload_reply_names_unreadable_files():
