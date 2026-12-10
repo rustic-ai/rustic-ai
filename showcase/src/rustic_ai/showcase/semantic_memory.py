@@ -953,8 +953,9 @@ class SemanticMemoryAssistantCoordinatorAgent(Agent[SemanticMemoryAssistantConfi
             details["status_code"] = int(error.status_code)
         except (TypeError, ValueError):
             pass
-        body = error.body if isinstance(error.body, dict) else {}
-        nested = body.get("error") if isinstance(body.get("error"), dict) else {}
+        body: dict = error.body if isinstance(error.body, dict) else {}
+        error_field = body.get("error")
+        nested: dict = error_field if isinstance(error_field, dict) else {}
         code = body.get("code") or nested.get("code")
         if isinstance(code, (str, int)) and not isinstance(code, bool) and len(str(code)) <= 64:
             details["provider_code"] = str(code)

@@ -473,9 +473,7 @@ class TestGuildBuilder:
 
         probe_agent_messages = probe_agent.get_messages()
         # The response, then (once the agent is up) the launch's outcome.
-        responses = [
-            m for m in probe_agent_messages if m.format == get_qualified_class_name(AgentLaunchResponse)
-        ]
+        responses = [m for m in probe_agent_messages if m.format == get_qualified_class_name(AgentLaunchResponse)]
         assert len(responses) == 1
 
         agent_launch_response = AgentLaunchResponse.model_validate(responses[0].payload)

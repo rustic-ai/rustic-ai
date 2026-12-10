@@ -139,29 +139,35 @@ def research(tmp_path, monkeypatch):
         async def content(self):
             return "<html><h1>Harbor</h1><p>Harbor budget is CAD 42000.</p></html>"
 
+        async def evaluate(self, expression):
+            return "Mozilla/5.0 Chrome/140.0.0.0 Safari/537.36"
+
+        async def wait_for_load_state(self, *args, **kwargs):
+            pass
+
         async def close(self):
             pass
 
     class Context:
+        # The Web Reader keeps a persistent browser profile, so it launches a context rather than a browser.
+        pages: list = []
+        browser = None
+
         async def new_page(self):
             return Page()
 
-        async def close(self):
+        def on(self, event, handler):
             pass
 
-    class Browser:
-        def is_connected(self):
-            return True
-
-        async def new_context(self, **kwargs):
-            return Context()
+        async def cookies(self):
+            return []
 
         async def close(self):
             pass
 
     class Chromium:
-        async def launch(self, **kwargs):
-            return Browser()
+        async def launch_persistent_context(self, user_data_dir, **kwargs):
+            return Context()
 
     class Playwright:
         chromium = Chromium()
@@ -173,6 +179,7 @@ def research(tmp_path, monkeypatch):
             pass
 
     monkeypatch.setattr(browser_module, "async_playwright", Playwright)
+    monkeypatch.setattr(browser_module, "default_profile_root", lambda: str(tmp_path / "reader-profile"))
     monkeypatch.setattr(browser_module, "install", lambda args: True)
 
     yield lambda name="uniko_research_guild.json", engine=ENGINES[0]: _launch_catalog(
