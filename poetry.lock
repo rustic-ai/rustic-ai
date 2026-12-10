@@ -9335,7 +9335,7 @@ url = "nats"
 
 [[package]]
 name = "rusticai-pandas-analyst"
-version = "0.3.1"
+version = "0.3.2"
 description = "Pandas and DuckDB powered implementation of data analyst dependency."
 optional = false
 python-versions = ">=3.13,<3.14"
@@ -9505,7 +9505,7 @@ url = "showcase"
 
 [[package]]
 name = "rusticai-skills"
-version = "0.5.1"
+version = "0.5.2"
 description = "Agent Skills support for Rustic AI - load, parse, and execute skills from the Agent Skills ecosystem"
 optional = false
 python-versions = ">=3.13,<3.14"
@@ -9529,7 +9529,7 @@ url = "skills"
 
 [[package]]
 name = "rusticai-slack"
-version = "0.2.1"
+version = "0.2.2"
 description = "A data connector for slack integration."
 optional = false
 python-versions = ">=3.13,<3.14"
@@ -9574,7 +9574,7 @@ url = "testing"
 
 [[package]]
 name = "rusticai-unidb"
-version = "0.1.1"
+version = "0.1.2"
 description = "Typed Uni-DB database capabilities for Rustic AI"
 optional = false
 python-versions = ">=3.13,<3.14"
@@ -9620,7 +9620,7 @@ url = "uniko-agent"
 
 [[package]]
 name = "rusticai-vertexai"
-version = "1.5.2"
+version = "1.5.3"
 description = "Rustic AI module with Vertex AI integrations"
 optional = false
 python-versions = ">=3.13,<3.14"
