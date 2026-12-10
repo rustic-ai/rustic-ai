@@ -107,7 +107,8 @@ The store no longer drops repeated messages. `LLMAgent` still drops exact repeat
 
 ## StateBackedMemoriesStore
 
-Persists memories to the agent's state store, enabling memory that survives agent restarts. Uses JSON Patch for efficient state updates.
+Keeps the agent's last `memory_size` messages in its agent state, so they survive a restart. Each turn
+is written as a JSON merge patch that adds the new messages and removes the ones trimmed.
 
 ### Configuration
 
@@ -117,13 +118,24 @@ Persists memories to the agent's state store, enabling memory that survives agen
 
 ### Requirements
 
-The agent must use the `StateRefresherMixin` to enable state persistence.
+The agent's state must be kept by a state manager, as a guild's manager does. Every agent class mixes
+in `StateRefresherMixin`. `LLMAgent` asks for its state as soon as it starts when this store is
+configured, so the first request after a restart sees the earlier memories.
 
 ### When to Use
 
 - Long-running conversations that need persistence
 - Agents that may be restarted but need to retain context
 - Per-agent memory isolation
+
+### What It Stores
+
+- User, assistant and tool messages. System messages aren't stored: the agent adds its system prompt
+  to every request.
+- One memory for the agent, shared by everyone who talks to it.
+
+After every update, the state manager sends the agent its whole state. Keep `memory_size` small when
+answers are long.
 
 ### Python Example
 
@@ -143,14 +155,15 @@ llm_request_wrappers:
 
 ### State Structure
 
-Memories are stored under the `memories` key in agent state:
+Memories are stored under the `memories` key in agent state, keyed by zero-padded timestamps that
+sort in the order the messages were remembered:
 
 ```json
 {
-  "memories": [
-    {"role": "user", "content": "Hello"},
-    {"role": "assistant", "content": "Hi there!"}
-  ]
+  "memories": {
+    "01796870574272192000": {"role": "user", "content": "Hello"},
+    "01796870574272193000": {"role": "assistant", "content": "Hi there!"}
+  }
 }
 ```
 

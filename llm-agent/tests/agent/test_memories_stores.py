@@ -1,13 +1,15 @@
-from collections import deque
+import json_merge_patch
 
 from rustic_ai.core.guild.agent_ext.depends.llm.models import (
     ArrayOfContentParts,
     AssistantMessage,
     ChatCompletionRequest,
+    SystemMessage,
     TextContentPart,
     UserMessage,
 )
 from rustic_ai.core.guild.agent_ext.mixins.state_refresher import StateRefresherMixin
+from rustic_ai.core.state.models import StateUpdateFormat
 from rustic_ai.llm_agent.memories.history_memories_store import (
     HistoryBasedMemoriesStore,
 )
@@ -17,17 +19,6 @@ from rustic_ai.llm_agent.memories.queue_memories_store import (
 from rustic_ai.llm_agent.memories.state_memories_store import (
     StateBackedMemoriesStore,
 )
-
-
-class FakeLLMMessage:
-    """Minimal stand-in for LLMMessage that supports model_dump and content field."""
-
-    def __init__(self, role: str, content):
-        self.role = role
-        self.content = content
-
-    def model_dump(self):
-        return {"role": self.role, "content": self.content}
 
 
 class DummyCtx:
@@ -40,16 +31,8 @@ class DummyCtx:
 
 
 class DummyAgent(StateRefresherMixin):
-    """An Agent that supports the minimal API used by StateBackedMemoriesStore."""
-
     def __init__(self, state=None):
         self._state = state or {}
-
-    def update_state(self, ctx, update_format, update, update_path="/"):
-        # jsonpatch.JsonPatch.apply returns a new dict when in_place=False
-        new_state = update.apply(self._state, in_place=False)
-        self._state.clear()
-        self._state.update(new_state)
 
     def get_agent_state(self):
         return self._state
@@ -90,40 +73,106 @@ def test_queue_based_memories_store_recall_returns_copy():
 # --------------------------------
 
 
-def test_state_backed_memories_store_updates_agent_state():
-    agent = DummyAgent({"memories": []})
+class StateAgent(StateRefresherMixin):
+    """Applies each update as the state manager does; with confirm=False, holds them back."""
+
+    id, guild_id = "agent", "guild"
+
+    def __init__(self, state=None, confirm=True):
+        self._state = state or {}
+        self._agent_state_version = 0 if state is not None else -1
+        self.confirm = confirm
+        self.held = []
+        self.state_requests = 0
+
+    def update_state(self, ctx, update_format, update, update_path=None):
+        assert update_format == StateUpdateFormat.JSON_MERGE_PATCH and update_path is None
+        self.held.append(update)
+        if self.confirm:
+            self.release()
+
+    def release(self):
+        for update in self.held:
+            self._state = json_merge_patch.merge(self._state, update)
+        self.held.clear()
+        self._agent_state_version = max(self._agent_state_version, 0) + 1
+
+    def request_state(self, ctx):
+        self.state_requests += 1
+
+    def get_agent_state(self):
+        return self._state
+
+
+def contents(messages):
+    return [m.content for m in messages]
+
+
+def test_state_backed_store_writes_to_a_fresh_state_and_recalls_typed_messages():
+    agent = StateAgent({})
+    store = StateBackedMemoriesStore(memory_size=12)
+    store.remember_many(agent, DummyCtx(), [SystemMessage(content="prompt"), UserMessage(content="hi")])
+    store.remember(agent, DummyCtx(), AssistantMessage(content="hello"))
+
+    # The system prompt isn't stored; keys sort in the order remembered.
+    stored = agent.get_agent_state()["memories"]
+    assert [m["content"] for _, m in sorted(stored.items())] == ["hi", "hello"]
+
+    recalled = store.recall(agent, DummyCtx(), [])
+    assert [type(m) for m in recalled] == [UserMessage, AssistantMessage]
+    assert contents(recalled) == ["hi", "hello"]
+
+
+def test_state_backed_store_trims_to_memory_size():
+    agent = StateAgent({})
     store = StateBackedMemoriesStore(memory_size=2)
+    for text in ("one", "two", "three"):
+        store.remember(agent, DummyCtx(), UserMessage(content=text))
 
-    # Initialize the underlying deque (the implementation doesn't do this itself)
-    store._memory = deque(maxlen=store.memory_size)
-
-    m1 = FakeLLMMessage("user", "hi")
-    m2 = FakeLLMMessage("assistant", "hello")
-
-    store.remember(agent, DummyCtx(), m1)
-    store.remember(agent, DummyCtx(), m2)
-
-    assert agent.get_agent_state()["memories"] == [m1.model_dump(), m2.model_dump()]
-
-    # Ensure maxlen behavior is respected via the internal deque
-    m3 = FakeLLMMessage("user", "again")
-    store.remember(agent, DummyCtx(), m3)
-    assert agent.get_agent_state()["memories"] == [m2.model_dump(), m3.model_dump()]
+    assert [m["content"] for _, m in sorted(agent.get_agent_state()["memories"].items())] == ["two", "three"]
+    assert contents(store.recall(agent, DummyCtx(), [])) == ["two", "three"]
 
 
-def test_state_backed_memories_store_recall_reads_from_state():
-    existing = [
-        FakeLLMMessage("user", "x").model_dump(),
-        FakeLLMMessage("assistant", "y").model_dump(),
-    ]
-    agent = DummyAgent({"memories": existing.copy()})
+def test_state_backed_store_recalls_writes_the_state_does_not_show_yet():
+    agent = StateAgent({}, confirm=False)
+    store = StateBackedMemoriesStore(memory_size=2)
+    for text in ("one", "two", "three"):
+        store.remember(agent, DummyCtx(), UserMessage(content=text))
 
-    store = StateBackedMemoriesStore(memory_size=5)
-    # internal _memory is irrelevant here; recall should overwrite from agent state
-    store._memory = deque(maxlen=store.memory_size)
+    assert contents(store.recall(agent, DummyCtx(), [])) == ["two", "three"]
 
-    recalled = store.recall(agent, DummyCtx(), context=[])
-    assert recalled == existing
+    agent.release()
+    assert [m["content"] for _, m in sorted(agent.get_agent_state()["memories"].items())] == ["two", "three"]
+    assert contents(store.recall(agent, DummyCtx(), [])) == ["two", "three"]
+    assert store._pending == {}
+
+
+def test_state_backed_store_keeps_memories_another_instance_wrote():
+    # As after a restart: the state already holds earlier memories.
+    earlier = StateAgent({})
+    first = StateBackedMemoriesStore(memory_size=3)
+    first.remember(earlier, DummyCtx(), UserMessage(content="before"))
+
+    agent = StateAgent(earlier.get_agent_state())
+    second = StateBackedMemoriesStore(memory_size=3)
+    second.remember(agent, DummyCtx(), UserMessage(content="after"))
+
+    assert contents(second.recall(agent, DummyCtx(), [])) == ["before", "after"]
+    assert agent.state_requests == 0
+
+
+def test_state_backed_store_asks_for_a_state_it_has_not_loaded():
+    agent = StateAgent()
+    store = StateBackedMemoriesStore()
+    assert store.recall(agent, DummyCtx(), []) == []
+    store.recall(agent, DummyCtx(), [])
+    assert agent.state_requests == 1
+
+
+def test_state_backed_store_ignores_agents_without_state():
+    store = StateBackedMemoriesStore()
+    store.remember(object(), DummyCtx(), UserMessage(content="hi"))
+    assert store.recall(object(), DummyCtx(), []) == []
 
 
 # HistoryBasedMemoriesStore: see test_history_memories_store.py.

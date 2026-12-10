@@ -4,7 +4,12 @@ from typing import Optional
 
 from fsspec.implementations.dirfs import DirFileSystem as FileSystem
 
-from rustic_ai.core.guild.agent import Agent, ProcessContext, processor
+from rustic_ai.core.guild.agent import (
+    Agent,
+    ProcessContext,
+    SelfReadyNotification,
+    processor,
+)
 from rustic_ai.core.guild.agent_ext.depends.llm.llm import LLM
 from rustic_ai.core.guild.agent_ext.depends.llm.models import (
     ArrayOfContentParts,
@@ -170,6 +175,20 @@ class LLMAgent(Agent[LLMAgentConfig]):
 
         request_copy.messages = converted_messages
         return request_copy
+
+    @processor(
+        SelfReadyNotification,
+        predicate=lambda self, msg: msg.sender == self.get_agent_tag()
+        and any(getattr(plugin, "loads_agent_state", False) for plugin in self.config.llm_request_wrappers or []),
+        handle_essential=True,
+    )
+    def load_state_when_ready(self, ctx: ProcessContext[SelfReadyNotification]):
+        """
+        Load the agent's state as soon as it starts, for a plugin that keeps data there (the state-backed
+        memories store). Nothing loads an agent's state otherwise, so after a restart its first request
+        would see none of it.
+        """
+        self.request_state(ctx)  # type: ignore[attr-defined]
 
     def _is_system_prompt_update(self, msg: Message) -> bool:
         config = self.config
