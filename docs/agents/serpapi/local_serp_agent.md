@@ -27,9 +27,9 @@ The messages are the same as `SERPAgent`'s, so switching agents only means chang
 }
 ```
 
-- **Input:** `SERPQuery(engine, query, id, num, start)`. The `engine` can be `google`, `bing` or `duckduckgo`.
-- **Output:** `SERPResults`. Each result is a `MediaLink` with the same metadata keys as `SERPAgent` (`title`, `snippet`, `date`, `search_position`, `query_id`, `favicon`), plus `engine` and `source: "local_browser"`. A search that finds nothing returns an empty `SERPResults`.
-- **Errors:** `SearchError`. The agent searches only the requested engine and never switches to another one on its own.
+- **Input:** `SERPQuery(engine, query, id, num, start)`. By default every query searches Google, Bing and DuckDuckGo at once (see [Several engines](#several-engines)), and `engine` is only echoed back in the results. With `engines: null`, the agent searches only `engine`, which can be `google`, `bing` or `duckduckgo`.
+- **Output:** `SERPResults`. Each result is a `MediaLink` with the same metadata keys as `SERPAgent` (`title`, `snippet`, `date`, `search_position`, `query_id`, `favicon`), plus `engine` (the first engine that returned the page), `engines` (every engine that did) and `source: "local_browser"`. A search that finds nothing returns an empty `SERPResults`.
+- **Errors:** `SearchError`, sent when every engine searched failed.
 - **While waiting for the user:** `SearchUpdate(id, engine, reason, wait_s)`, sent when the window comes forward for the user to solve a CAPTCHA or consent page, before the `SERPResults` or `SearchError`. `engine` is the engine's display name (`Google`, `Bing`, `DuckDuckGo`), `reason` is `captcha` or `consent`, and `wait_s` is how long the search waits. Nothing is sent in headless mode or with `captcha_wait_s: 0`, which never wait.
 
 ### Errors
@@ -53,6 +53,23 @@ When a search can't be completed, `SearchError.response` is:
 What to do next is up to the guild. For example, it can retry a `captcha` error with `engine: "bing"`, or pass the error back to the user.
 
 If an engine blocks the agent after one or more pages have already loaded, the agent returns the results collected so far instead of an error.
+
+When several engines are searched and all of them fail, `code` and `reason` are the first engine's, `error` lists every engine's failure, and `engines` maps each engine to its reason:
+
+```json
+{"status": "Error", "provider": "local_browser", "code": "captcha", "engine": "google", "reason": "captcha", "error": "No search engine completed the search (Google: ...; Bing: ...; DuckDuckGo: ...)", "engines": {"google": "captcha", "bing": "timeout", "duckduckgo": "captcha"}}
+```
+
+## Several engines
+
+The `engines` property lists the engines every query searches, by default `["google", "bing", "duckduckgo"]`. They run at the same time, each in its own tab of the agent's one browser, so a search takes about as long as the slowest engine rather than the sum of all of them.
+
+- **Merging.** The engines' lists are merged by reciprocal-rank fusion: a page scores `1 / (60 + rank)` on each engine that returns it. Pages several engines agree on come first, and pages at the same rank on different engines alternate in the order `engines` lists them. Each engine fetches `num` results from `start`, and the merged list keeps the first `num`.
+- **Duplicates.** A page appears once. Two URLs count as the same page when they differ only in scheme, a leading `www.`, a trailing slash, the fragment, tracking parameters (`utm_*`, `gclid` and similar) or parameter order. The listing from the earliest engine in `engines` is kept, with a snippet or date it lacks taken from another engine.
+- **Failures.** An engine that shows a CAPTCHA, times out or fails is left out, and the search succeeds with the others. The agent sends a `SearchError` only when every engine failed.
+- **CAPTCHAs.** In headed mode the user is asked to solve a CAPTCHA only when no engine returned anything: the agent then searches the first blocked engine again and waits for the user there, sending a `SearchUpdate` as usual.
+
+Set `engines` to one engine to always use that engine, or to `null` to use whichever engine each query names, as earlier versions did.
 
 ## Modes
 
@@ -81,6 +98,7 @@ Close the window when you're done. Stop any running `LocalSERPAgent` first, beca
 
 | Property | Default | Description |
 |---|---|---|
+| `engines` | `["google", "bing", "duckduckgo"]` | Engines every query searches at once, merged and de-duplicated (see [Several engines](#several-engines)). `null` searches only the engine the query names. |
 | `headless` | `true` | `false` runs a real, minimized Chrome window (see [Modes](#modes)). |
 | `hide_window` | `true` | Headed mode: keep the window minimized except while a CAPTCHA needs solving. |
 | `captcha_wait_s` | `120` | Headed mode: seconds to wait for the user to solve a CAPTCHA or consent page. `0` turns waiting off. |
@@ -95,12 +113,14 @@ Close the window when you're done. Stop any running `LocalSERPAgent` first, beca
 
 ## Notes
 
-- Each agent runs one search at a time.
+- Each agent runs one search at a time. With several engines, that search loads its engines in parallel tabs.
 - Google's result links point to encrypted `/goto?url=...` redirects. The agent resolves them to the real URLs using the browser's session, and only for the results it returns.
 - Bing and DuckDuckGo are paginated by clicking "Next". A large `start` therefore costs extra page loads and is limited by `max_pages`.
 - If another browser already has the shared profile open, the agent uses a separate profile of its own.
 
 ## Changes
+
+- Every query now searches Google, Bing and DuckDuckGo at once by default, and merges the results. Set `engines: null` to keep searching only the query's engine. Results carry a new `engines` metadata key, and an error from a multi-engine search carries an `engines` map.
 
 - `SearchError` is now sent with `send_error`, as `SERPAgent` and `WebSearchAgent` send it. It reaches the guild's error topic and any route for `SearchError`. A guild that relied on it arriving on the default route needs a route for `rustic_ai.serpapi.agent.SearchError`.
 - `SearchError.response` gained `provider` and `code`. The existing fields are unchanged.

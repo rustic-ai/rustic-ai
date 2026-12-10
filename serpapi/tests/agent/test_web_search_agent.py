@@ -67,7 +67,8 @@ def serpapi_spec(**properties) -> DependencySpec:
 def local_spec(**properties) -> DependencySpec:
     return DependencySpec(
         class_name=get_qualified_class_name(LocalBrowserSearchResolver),
-        properties={"min_delay_s": 0, "max_delay_s": 0, **properties},
+        # The query's engine only, unless a test names `engines`.
+        properties={"min_delay_s": 0, "max_delay_s": 0, "engines": None, **properties},
     )
 
 
@@ -260,7 +261,7 @@ class TestLocalBrowserProvider:
             calls.append((engine, reason, wait_s, list(fake.window)))
 
         provider = LocalBrowserSearchResolver(
-            min_delay_s=0, max_delay_s=0, headless=False, captcha_wait_s=0.05
+            min_delay_s=0, max_delay_s=0, headless=False, captcha_wait_s=0.05, engines=None
         ).get_or_resolve("org", "guild", "agent_a")
         with pytest.raises(SearchProviderError):
             provider.search(SERPQuery(engine="google", query="x", id="q1"), on_blocked=on_blocked)
@@ -279,7 +280,7 @@ class TestLocalBrowserProvider:
             raise RuntimeError("boom")
 
         provider = LocalBrowserSearchResolver(
-            min_delay_s=0, max_delay_s=0, headless=False, captcha_wait_s=5
+            min_delay_s=0, max_delay_s=0, headless=False, captcha_wait_s=5, engines=None
         ).get_or_resolve("org", "guild", "agent_a")
         results = provider.search(SERPQuery(engine="google", query="x", id="q1", num=3), on_blocked=on_blocked)
         assert results.count == 3
@@ -296,7 +297,7 @@ class TestLocalBrowserProvider:
             return browsers[private_profile_id]
 
         with patch("rustic_ai.serpapi.local_search.create_local_browser", side_effect=create):
-            resolver = LocalBrowserSearchResolver(min_delay_s=0, max_delay_s=0)
+            resolver = LocalBrowserSearchResolver(min_delay_s=0, max_delay_s=0, engines=None)
             first = resolver.get_or_resolve("org", "guild", "agent_a")
             second = resolver.get_or_resolve("org", "guild", "agent_b")
             assert first is not second
@@ -310,7 +311,7 @@ class TestLocalBrowserProvider:
         assert resolver.cache == {}
 
     def test_shutdown_before_any_search(self):
-        LocalBrowserSearchResolver(min_delay_s=0, max_delay_s=0).shutdown()
+        LocalBrowserSearchResolver(min_delay_s=0, max_delay_s=0, engines=None).shutdown()
 
     def test_shutdown_waits_for_a_search_in_progress(self):
         started = threading.Event()
@@ -324,7 +325,7 @@ class TestLocalBrowserProvider:
         slow = SlowBrowser()
         outcome = {}
         with patch("rustic_ai.serpapi.local_search.create_local_browser", return_value=slow):
-            resolver = LocalBrowserSearchResolver(min_delay_s=0, max_delay_s=0)
+            resolver = LocalBrowserSearchResolver(min_delay_s=0, max_delay_s=0, engines=None)
             provider = resolver.get_or_resolve("org", "guild", "serp_agent")
 
             def run():

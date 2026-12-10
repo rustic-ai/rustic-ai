@@ -15,6 +15,8 @@ from rustic_ai.core.utils.priority import Priority
 from rustic_ai.serpapi.agent import SearchError, SearchUpdate, SERPQuery, SERPResults
 from rustic_ai.serpapi.local_agent import LocalSERPAgent
 from rustic_ai.serpapi.local_browser import PageContent
+from rustic_ai.serpapi.local_engines import RawResult
+from rustic_ai.serpapi.local_search import LocalSERPConfig, fuse_results, result_key
 
 from rustic_ai.testing.helpers import wrap_agent_for_testing
 
@@ -54,6 +56,17 @@ class FakeBrowser:
         self.window: List[str] = []
         self.closed = 0
         self._current = PageContent("", "")
+        self.tabs: Dict[str, "FakeBrowser"] = {}
+
+    def tab(self, name: str) -> "FakeBrowser":
+        """A tab of its own page that shares the browser's settings and logs (`requests`, `window`)."""
+        if name not in self.tabs:
+            tab = FakeBrowser.__new__(FakeBrowser)
+            tab.__dict__.update(self.__dict__)
+            tab._current = PageContent("", "")
+            tab.tabs = {}
+            self.tabs[name] = tab
+        return self.tabs[name]
 
     def _load(self, host: str, url: str) -> PageContent:
         self._current = PageContent(fixture(self.pages.get(host) or _default_page(host, url)), url)
@@ -103,6 +116,8 @@ def browser():
 
 
 def make_agent(**properties):
+    """An agent searching the query's engine only, unless `engines` is given."""
+    properties.setdefault("engines", None)
     return wrap_agent_for_testing(
         AgentBuilder(LocalSERPAgent)
         .set_name("TestLocalSerpAgent")
@@ -161,6 +176,7 @@ class TestSearch:
             "date": "",
             "query_id": "q1",
             "engine": "google",
+            "engines": ["google"],
             "source": "local_browser",
         }
         # The /goto links on page one are beyond the 5 requested results, so none are resolved
@@ -435,3 +451,128 @@ class TestDeprecatedAlias:
             ("send", get_qualified_class_name(SERPResults)),
             ("send_error", get_qualified_class_name(SearchError)),
         }
+
+
+class TestSeveralEngines:
+    """`engines` set: every query searches all of them at once, each in its own tab, and merges the results."""
+
+    ENGINES = ["google", "bing", "duckduckgo"]
+
+    def test_defaults_to_google_bing_and_duckduckgo(self):
+        assert LocalSERPConfig().engines == self.ENGINES
+
+    def test_searches_every_engine_in_its_own_tab_and_merges(self, generator, browser):
+        agent, results = make_agent(engines=self.ENGINES)
+        search(generator, agent, engine="google", num=6)
+
+        response = only_results(results)
+        assert set(browser.tabs) == set(self.ENGINES)
+        assert response.engine == "google"  # the query's engine, as the guild sent it
+        # Equal ranks interleave in the configured order.
+        assert [link.url for link in response.results] == [
+            "https://example.com/g/1",
+            "https://example.org/b/1",
+            "https://example.net/d/1",
+            "https://example.com/g/2",
+            "https://example.org/b/2",
+            "https://example.net/d/2",
+        ]
+        assert [link.metadata["search_position"] for link in response.results] == [1, 2, 3, 4, 5, 6]
+        assert response.results[1].metadata["engines"] == ["bing"]
+
+    def test_query_engine_is_not_needed(self, generator, browser):
+        agent, results = make_agent(engines=["bing", "duckduckgo"])
+        search(generator, agent, engine="ebay", num=2)
+
+        assert len(only_results(results).results) == 2
+        assert set(browser.tabs) == {"bing", "duckduckgo"}
+
+    def test_a_blocked_engine_is_left_out(self, generator, browser):
+        browser.pages["www.google.com"] = "google_captcha.html"
+        agent, results = make_agent(engines=self.ENGINES, headless=False, captcha_wait_s=5)
+        search(generator, agent, engine="google", num=4)
+
+        response = only_results(results)  # no SearchUpdate: the other engines answered, so nobody is asked
+        assert {link.metadata["engine"] for link in response.results} == {"bing", "duckduckgo"}
+        assert browser.window == []
+
+    def test_a_failing_engine_is_left_out(self, generator, browser):
+        async def time_out(url, consent_selectors=()):
+            raise PlaywrightTimeoutError("Timeout 30000ms exceeded")
+
+        browser.tab("bing").goto = time_out  # type: ignore[method-assign]
+        agent, results = make_agent(engines=self.ENGINES)
+        search(generator, agent, engine="google", num=4)
+
+        assert {link.metadata["engine"] for link in only_results(results).results} == {"google", "duckduckgo"}
+
+    def test_every_engine_failing_is_an_error(self, generator, browser):
+        browser.pages.update(
+            {
+                "www.google.com": "google_captcha.html",
+                "www.bing.com": "bing_captcha.html",
+                "html.duckduckgo.com": "ddg_anomaly.html",
+            }
+        )
+        agent, results = make_agent(engines=self.ENGINES)
+        search(generator, agent, engine="google")
+
+        response = only_error(results)
+        assert response["reason"] == "captcha"
+        assert response["engines"] == {"google": "captcha", "bing": "captcha", "duckduckgo": "captcha"}
+        assert "Google" in response["error"] and "DuckDuckGo" in response["error"]
+
+    def test_user_is_asked_only_when_no_engine_answered(self, generator, browser):
+        browser.pages.update(
+            {
+                "www.google.com": "google_captcha.html",
+                "www.bing.com": "bing_captcha.html",
+                "html.duckduckgo.com": "ddg_anomaly.html",
+            }
+        )
+        browser.solved_page = "google_page1.html"
+        agent, results = make_agent(engines=self.ENGINES, headless=False, captcha_wait_s=5)
+        search(generator, agent, engine="google", num=3)
+
+        assert search_update(results[0]) == SearchUpdate(id="q1", engine="Google", reason="captcha", wait_s=5)
+        response = only_results(results[1:])
+        assert [link.metadata["engines"] for link in response.results] == [["google"]] * 3
+        assert browser.window == ["shown", "minimized"]
+
+    def test_no_results_anywhere_is_an_empty_response(self, generator, browser):
+        browser.pages.update({"www.google.com": "google_empty.html", "www.bing.com": "bing_captcha.html"})
+        agent, results = make_agent(engines=["google", "bing"])
+        search(generator, agent, engine="google")
+
+        assert only_results(results).count == 0  # Google answered, with nothing
+
+    def test_unknown_engines_rejected(self):
+        with pytest.raises(ValueError, match="yahoo"):
+            LocalSERPConfig(engines=["google", "yahoo"])
+        with pytest.raises(ValueError, match="at least one"):
+            LocalSERPConfig(engines=[])
+
+    def test_engine_names_are_normalized_and_deduplicated(self):
+        assert LocalSERPConfig(engines=[" Google", "bing", "google"]).engines == ["google", "bing"]
+        assert LocalSERPConfig(engines=None).engines is None
+
+
+class TestFusion:
+    def test_same_page_from_several_engines_appears_once_and_ranks_first(self):
+        google = [RawResult("https://a.example/x", "A"), RawResult("https://www.b.example/y/", "B", "from google")]
+        bing = [RawResult("http://b.example/y?utm_source=bing#top", "B (bing)", "from bing", "2 days ago")]
+        merged = fuse_results([("google", google), ("bing", bing)])
+
+        assert [(result.url, by) for result, by in merged] == [
+            ("https://www.b.example/y/", ["google", "bing"]),
+            ("https://a.example/x", ["google"]),
+        ]
+        assert merged[0][0].snippet == "from google"  # the preferred engine's listing is kept
+        assert merged[0][0].date == "2 days ago"  # a date it lacked is taken from the other engine
+
+    def test_result_key_ignores_what_does_not_change_the_page(self):
+        assert result_key("https://www.Example.com/a/?b=2&a=1&utm_medium=x#frag") == result_key(
+            "http://example.com/a?a=1&b=2"
+        )
+        assert result_key("https://example.com/a?id=1") != result_key("https://example.com/a?id=2")
+        assert result_key("https://example.com/a") != result_key("https://example.com/b")

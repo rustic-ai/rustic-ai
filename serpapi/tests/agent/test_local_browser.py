@@ -183,3 +183,43 @@ class TestDefaultProfile:
 
         assert calls[0].args[0] == str(home / ".rustic_ai" / "rustic_assistant" / "search" / "chrome")
         assert (home / ".rustic_ai" / "rustic_assistant" / "search" / "chrome" / "Cookies").read_text() == "old"
+
+
+class TestTabs:
+    def test_tabs_asking_at_once_launch_one_browser(self):
+        browser = LocalBrowser(BrowserOptions(), LOGGER)
+        launches = []
+
+        async def launch():
+            launches.append(1)
+            await asyncio.sleep(0.01)  # other callers arrive while the browser is starting
+            return MagicMock()
+
+        async def ask_three_times():
+            with patch.object(browser, "_launch", launch):
+                return await asyncio.gather(*(browser._ensure_context() for _ in range(3)))
+
+        contexts = asyncio.run(ask_three_times())
+        assert len(launches) == 1
+        assert contexts[0] is contexts[1] is contexts[2]
+
+    def test_each_named_tab_has_its_own_page_and_the_main_tab_is_kept(self):
+        browser = LocalBrowser(BrowserOptions(), LOGGER)
+        main = MagicMock(is_closed=MagicMock(return_value=False))
+        opened = []
+
+        async def new_page():
+            page = MagicMock(is_closed=MagicMock(return_value=False))
+            opened.append(page)
+            return page
+
+        context = MagicMock(pages=[main], new_page=new_page)
+
+        async def pages():
+            with patch.object(browser, "_ensure_context", AsyncMock(return_value=context)):
+                return [await browser.page("google"), await browser.page("bing"), await browser.page("google")]
+
+        google, bing, google_again = asyncio.run(pages())
+        assert google is google_again and google is not bing
+        assert opened == [google, bing]
+        assert browser._page is main

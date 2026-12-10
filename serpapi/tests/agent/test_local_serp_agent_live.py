@@ -12,7 +12,7 @@ The headed test opens a minimized Chrome window; if Google shows a CAPTCHA the w
 
 import os
 import re
-from typing import Iterator
+from typing import Iterator, Optional, Set
 
 import pytest
 
@@ -67,7 +67,8 @@ def run_search(generator, agent_id: str, engine: str, num: int = 5, **properties
         .set_id(agent_id)
         .set_description("LocalSERPAgent against live search engines")
         # Close the browser after the search so each test starts clean and leaves nothing running.
-        .set_properties({"close_browser_after_request": True, **properties})
+        # One engine per search unless a test names `engines`.
+        .set_properties({"close_browser_after_request": True, "engines": None, **properties})
         .build_spec(),
     )
     query = Message(
@@ -83,7 +84,8 @@ def run_search(generator, agent_id: str, engine: str, num: int = 5, **properties
     return results[0]
 
 
-def assert_found_results(reply: Message, engine: str, num: int) -> SERPResults:
+def assert_found_results(reply: Message, engine: str, num: int, engines: Optional[Set[str]] = None) -> SERPResults:
+    """`engines`: the engines results may come from; by default only `engine`."""
     assert reply.format == get_qualified_class_name(SERPResults), f"{engine} search failed: {reply.payload}"
     result = SERPResults.model_validate(reply.payload)
 
@@ -102,7 +104,7 @@ def assert_found_results(reply: Message, engine: str, num: int) -> SERPResults:
         assert link.metadata is not None
         assert link.metadata["title"], f"result {position} has no title"
         assert link.metadata["search_position"] == position
-        assert link.metadata["engine"] == engine
+        assert link.metadata["engine"] in (engines or {engine})
         assert link.metadata["source"] == "local_browser"
     return result
 
@@ -119,8 +121,38 @@ def test_pagination_collects_more_than_one_page(generator, agent_id, live_profil
     assert result.count > 10, f"expected results from a second page, got {result.count}"
 
 
+def test_headed_default_engines(generator, agent_id, live_profile_root):
+    """The setting Studio uses: a minimized Chrome window, all three engines."""
+    engines = {"google", "bing", "duckduckgo"}
+    reply = run_search(
+        generator,
+        agent_id,
+        "google",
+        num=10,
+        headless=False,
+        captcha_wait_s=60,
+        user_data_dir=live_profile_root,
+        engines=sorted(engines),
+    )
+    result = assert_found_results(reply, "google", num=10, engines=engines)
+    print(f"results from {sorted({name for link in result.results for name in link.metadata['engines']})}")
+
+
 def test_headed_google_search_finds_results(generator, agent_id, live_profile_root):
     reply = run_search(
         generator, agent_id, "google", headless=False, captcha_wait_s=60, user_data_dir=live_profile_root
     )
     assert_found_results(reply, "google", num=5)
+
+
+def test_default_engines_search_in_parallel_and_merge(generator, agent_id, live_profile_root):
+    """
+    Google, Bing and DuckDuckGo at once, headless: whichever answer are merged, with no duplicate pages. Headless
+    Google and DuckDuckGo often show a CAPTCHA; the search succeeds as long as one engine answers.
+    """
+    engines = {"google", "bing", "duckduckgo"}
+    reply = run_search(generator, agent_id, "google", num=10, user_data_dir=live_profile_root, engines=sorted(engines))
+    result = assert_found_results(reply, "google", num=10, engines=engines)
+    found_by = {name for link in result.results for name in link.metadata["engines"]}
+    assert found_by <= engines, found_by
+    print(f"results from {sorted(found_by)}")
