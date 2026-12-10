@@ -129,6 +129,23 @@ class TestGuildBuilder:
         assert spec.agents[0].name == prompt
         assert spec.agents[0].description == "R&D <review>"
 
+    def test_a_spec_forge_rendered_is_not_rendered_again(self, agent_spec):
+        agent = agent_spec.model_dump(mode="json")
+        agent["name"] = "Judge {{other}}"
+        spec_dict = {
+            "name": "Rendered guild",
+            "description": "Rendered guild",
+            "properties": {"configuration_rendered": True},
+            "configuration": {"other": "Jury"},
+            "agents": [agent],
+            "routes": {"steps": []},
+        }
+
+        spec = GuildBuilder._from_spec_dict(spec_dict).build_spec()
+
+        # The value a user typed keeps its braces.
+        assert spec.agents[0].name == "Judge {{other}}"
+
     def test_setting_client_type(self, guild_id, guild_name, guild_description):
         spec_builder = GuildBuilder(guild_id, guild_name, guild_description)
         spec_builder.set_property("client_type", MessageTrackingClient)
@@ -456,9 +473,7 @@ class TestGuildBuilder:
 
         probe_agent_messages = probe_agent.get_messages()
         # The response, then (once the agent is up) the launch's outcome.
-        responses = [
-            m for m in probe_agent_messages if m.format == get_qualified_class_name(AgentLaunchResponse)
-        ]
+        responses = [m for m in probe_agent_messages if m.format == get_qualified_class_name(AgentLaunchResponse)]
         assert len(responses) == 1
 
         agent_launch_response = AgentLaunchResponse.model_validate(responses[0].payload)

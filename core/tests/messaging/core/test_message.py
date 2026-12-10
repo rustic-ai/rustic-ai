@@ -729,3 +729,29 @@ class TestMessage:
             origin=origin,
             message_format=MessageConstants.RAW_JSON_FORMAT,
         )
+
+    def test_routing_rule_agent_name_ignores_outer_spaces(self):
+        # A launch form value " Adam " names the agent "Adam" (AgentSpec strips its name),
+        # so the route that names it must match the agent's messages too.
+        rule = RoutingRule.model_validate({"agent": {"name": " Adam "}})
+        assert rule.agent == AgentTag(name="Adam")
+        origin = RoutingOrigin(
+            origin_sender=AgentTag(id="origin", name="origin"),
+            origin_topic="inbox",
+            origin_message_format=MessageConstants.RAW_JSON_FORMAT,
+        )
+
+        assert rule.is_applicable(
+            agent=AgentTag(id="adam", name="Adam"),
+            agent_type="pkg.agents.ExampleAgent",
+            method_name="handle",
+            origin=origin,
+            message_format=MessageConstants.RAW_JSON_FORMAT,
+        )
+        assert not rule.is_applicable(
+            agent=AgentTag(id="eve", name="Eve"),
+            agent_type="pkg.agents.ExampleAgent",
+            method_name="handle",
+            origin=origin,
+            message_format=MessageConstants.RAW_JSON_FORMAT,
+        )

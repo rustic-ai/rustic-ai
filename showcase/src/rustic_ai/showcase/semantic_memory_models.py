@@ -18,6 +18,14 @@ class SemanticMemoryAssistantConfig(BaseAgentProps):
     completed_request_limit: int = Field(default=1024, ge=1, le=4096)
     max_source_bytes: int = Field(default=16 * 1024 * 1024, ge=1, le=128 * 1024 * 1024)
     max_workflow_bytes: int = Field(default=32 * 1024 * 1024, ge=1, le=128 * 1024 * 1024)
+    max_message_characters: int = Field(default=12000, ge=1, le=16000)
+    """The longest message text accepted; longer text belongs in a file."""
+    recent_turns_max_characters: int = Field(default=32000, ge=0, le=128000)
+    """Each user's recent turns sent with every request, newest whole; 0 sends none."""
+    evidence_max_characters: int = Field(default=6000, ge=1, le=32000)
+    """Characters of document evidence rendered per model call, split between a round's pages."""
+    evidence_token_budget: int = Field(default=2000, ge=1, le=10000)
+    """Tokens of document evidence rendered per model call, split between a round's pages."""
 
 
 class SemanticMemoryAssistantResult(BaseModel):
@@ -34,4 +42,10 @@ class SemanticMemoryAssistantError(BaseModel):
     request_id: str
     error: str
     message: str
+    status_code: int | None = None
+    """The model call's status, for `model_call_failed`."""
+    provider_code: str | None = Field(default=None, max_length=64)
+    """The provider's own error code, such as `insufficient_quota`, for `model_call_failed`."""
+    category: str | None = Field(default=None, max_length=64)
+    """A fixed failure category raised before the provider was called, such as `workflow_timed_out`."""
     sources: list[DocumentSourceOutcome] = Field(default_factory=list, max_length=32)

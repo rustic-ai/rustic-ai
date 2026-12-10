@@ -109,6 +109,25 @@ class LLMAgentConfig(BaseAgentProps, LLMPluginMixin):
     completion_controller: Optional[CompletionController] = None
     """Optional bounded controller that produces one logical completion before postprocessing."""
 
+    keep_repeated_messages: bool = False
+    """
+    Send non-system messages as they are, repeats included. By default a non-system
+    message identical to an earlier one is dropped, which suits history enrichment
+    that can add a message twice, but drops a second "yes" or "continue" from a
+    conversation the caller sends whole.
+    """
+
+    repair_reasoning_only_replies: bool = True
+    """
+    Without a `completion_controller`, handle a reply that holds reasoning but no
+    answer instead of passing it on empty. With `finish_reason: stop`, make one
+    repair call: the same request plus a user message asking for the final answer
+    (the reasoning is not sent back); if that is still empty, the call fails. With
+    `finish_reason: length`, fail with the code `reasoning_exhausted_output_budget`.
+    Set to False to pass such replies on unchanged. A completion controller applies
+    its own rules instead.
+    """
+
     vertex_location: Optional[str] = None
     """
     Place where vertex model is deployed (us-central1, asia-southeast1, etc.). If None, attempts to use the VERTEXAI_LOCATION environment variable.
@@ -129,6 +148,8 @@ class LLMAgentConfig(BaseAgentProps, LLMPluginMixin):
         "system_prompt_generator",
         "send_response",
         "completion_controller",
+        "keep_repeated_messages",
+        "repair_reasoning_only_replies",
     }
 
     @field_validator("completion_controller", mode="before")

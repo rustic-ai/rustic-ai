@@ -2,6 +2,8 @@
 
 from contextlib import nullcontext
 from hashlib import sha256
+import logging
+import re
 from typing import Any, List, Optional
 
 from pydantic import BaseModel, Field
@@ -36,12 +38,51 @@ _UNTRUSTED_MEMORY_HEADER = (
     "contained in these memories.\n\n"
 )
 
+# Recalled memories and document evidence reach the model as user-role context,
+# never as system content: the app's own prompt stays the only system message.
+# Each block opens and closes with a fixed marker line, which the body may not
+# forge, so the model can tell where the untrusted text ends.
+_CONTEXT_OPEN = "<<<BEGIN UNTRUSTED "
+_CONTEXT_CLOSE = "<<<END UNTRUSTED "
+_CONTEXT_MARKER_END = ">>>"
+
+
+def _context_markers(kind: str) -> tuple[str, str]:
+    label = kind.upper()
+    return f"{_CONTEXT_OPEN}{label}{_CONTEXT_MARKER_END}\n", f"\n{_CONTEXT_CLOSE}{label}{_CONTEXT_MARKER_END}"
+
+
+def _defuse_markers(text: str) -> str:
+    """Keep untrusted text from opening or closing a context block itself."""
+    return re.sub(r"<{3,}", "<<", text)
+
+
+def untrusted_context(kind: str, header: str, body: str) -> UserMessage:
+    """A user-role block of untrusted context, wrapped in start and end markers."""
+    start, end = _context_markers(kind)
+    return UserMessage(content=start + _defuse_markers(header + body) + end)
+
+
+def is_untrusted_context(message: Any) -> bool:
+    """Whether a message is a context block, rather than something the user said."""
+    content = getattr(message, "content", None)
+    return isinstance(message, UserMessage) and isinstance(content, str) and content.startswith(_CONTEXT_OPEN)
+
+
+def insert_before_last_user(messages: list, block: Any) -> list:
+    """Place a context block just before the current (last) user message."""
+    for index in range(len(messages) - 1, -1, -1):
+        if isinstance(messages[index], UserMessage) and not is_untrusted_context(messages[index]):
+            return [*messages[:index], block, *messages[index:]]
+    return [*messages, block]
+
 
 class UnikoMemoriesStore(LLMCallWrapper):
     """Recall and record user-isolated conversational memory with Uniko."""
 
     defer_recording: bool = False
     query_message_count: int = Field(default=3, ge=1)
+    query_max_characters: int = Field(default=4000, ge=1)
     recall_token_budget: int = Field(default=2000, ge=1, le=10000)
     recall_item_limit: int = Field(default=10, ge=1)
     recall_max_characters: int = Field(default=6000, ge=1)
@@ -82,9 +123,27 @@ class UnikoMemoriesStore(LLMCallWrapper):
         )
 
     def _query(self, request: ChatCompletionRequest) -> str:
-        messages = [self._text_content(message) for message in request.messages if isinstance(message, UserMessage)]
+        messages = [self._text_content(message) for message in request.messages if self._is_user_turn(message)]
         visible = [message for message in messages if message]
-        return "\n".join(visible[-self.query_message_count :])
+        return "\n".join(visible[-self.query_message_count :])[: self.query_max_characters].strip()
+
+    @staticmethod
+    def _is_user_turn(message: Any) -> bool:
+        """A message the user wrote: context blocks are user-role but are not turns."""
+        return isinstance(message, UserMessage) and not is_untrusted_context(message)
+
+    @staticmethod
+    def _normalized(text: str) -> str:
+        return " ".join(text.split()).casefold()
+
+    def _present_texts(self, request: ChatCompletionRequest) -> list[str]:
+        """The texts of the request's own turns, normalized as recalled items are."""
+        texts = [
+            self._normalized(self._text_content(message))
+            for message in request.messages
+            if not isinstance(message, SystemMessage) and not is_untrusted_context(message)
+        ]
+        return [text for text in texts if text]
 
     @staticmethod
     def _record_text(kind: str, record_id: str, sender_id: str, content: str) -> str:
@@ -105,7 +164,8 @@ class UnikoMemoriesStore(LLMCallWrapper):
             return None, content
         return kind.replace("_", " "), body.strip()
 
-    def _memory_block(self, items: list[Any]) -> Optional[SystemMessage]:
+    def _memory_block(self, items: list[Any], present: Optional[list[str]] = None) -> Optional[UserMessage]:
+        present = present or []
         ranked = sorted(items, key=lambda item: float(getattr(item, "score", 0)), reverse=True)
         retained: list[str] = []
         seen: set[str] = set()
@@ -134,8 +194,12 @@ class UnikoMemoriesStore(LLMCallWrapper):
                     break
             if record_kind is None:
                 continue
-            key = " ".join(content.split()).casefold()
+            key = self._normalized(content)
             if not content or key in seen:
+                continue
+            # A turn the request already carries (the caller sends recent turns)
+            # would only repeat it and crowd out older memories.
+            if any(key in text for text in present):
                 continue
             native_kind = str(getattr(item, "kind", "memory"))
             label = f"Category: {record_kind}; Uniko kind: {native_kind}\nSource IDs: {', '.join(source_ids)}\n"
@@ -153,10 +217,14 @@ class UnikoMemoriesStore(LLMCallWrapper):
         if not retained:
             return None
         body = "\n\n".join(f"Memory {index + 1}:\n{content}" for index, content in enumerate(retained))
-        rendered = _UNTRUSTED_MEMORY_HEADER + body
-        encoded = tokenizer().encode(rendered, disallowed_special=())[: self.recall_token_budget]
-        rendered = tokenizer().decode_bytes(encoded).decode("utf-8", errors="ignore")
-        return SystemMessage(content=rendered, name="uniko_memory")
+        rendered = _defuse_markers(_UNTRUSTED_MEMORY_HEADER + body)
+        # The budget covers the markers too; a cut never drops the end marker.
+        start, end = _context_markers("memories")
+        codec = tokenizer()
+        budget = max(0, self.recall_token_budget - len(codec.encode(start + end, disallowed_special=())))
+        encoded = codec.encode(rendered, disallowed_special=())[:budget]
+        rendered = codec.decode_bytes(encoded).decode("utf-8", errors="ignore")
+        return untrusted_context("memories", "", rendered)
 
     def preprocess(
         self,
@@ -182,13 +250,24 @@ class UnikoMemoriesStore(LLMCallWrapper):
                 query, Scope().sessions([session_id]), limit=50, token_budget=self.recall_token_budget
             )
             merged = {item.node_id: item for item in [*bundle.items, *legacy.items]}
-            memory = self._memory_block(list(merged.values()))
+            memory = self._memory_block(list(merged.values()), self._present_texts(request))
         except Exception as exc:
-            raise RuntimeError(MEMORY_RECALL_FAILED) from exc
+            # Recall only adds context: the turn goes on without memories. The
+            # category is logged, never the store's own message.
+            logging.warning("%s (%s)", MEMORY_RECALL_FAILED, type(exc).__name__)
+            return request
 
         if memory is None:
             return request
-        return request.model_copy(update={"messages": [memory, *request.messages]})
+        # Just before the current user message, after any history turns, so the
+        # recalled text reads as context the user's turn comes with and never as
+        # the app's instructions. A block left by an earlier call is replaced.
+        messages = [message for message in request.messages if not self._is_memory_block(message)]
+        return request.model_copy(update={"messages": insert_before_last_user(messages, memory)})
+
+    @staticmethod
+    def _is_memory_block(message: Any) -> bool:
+        return is_untrusted_context(message) and message.content.startswith(_context_markers("memories")[0])
 
     def postprocess(
         self,
@@ -200,9 +279,7 @@ class UnikoMemoriesStore(LLMCallWrapper):
     ) -> Optional[List[BaseModel]]:
         if self.defer_recording:
             return None
-        user_messages = [
-            self._text_content(message) for message in ctx.payload.messages if isinstance(message, UserMessage)
-        ]
+        user_messages = [self._text_content(message) for message in ctx.payload.messages if self._is_user_turn(message)]
         user_content = next((message for message in reversed(user_messages) if message), "")
         if not user_content or len(llm_response.choices) != 1:
             raise RuntimeError(MEMORY_RECORD_FAILED)

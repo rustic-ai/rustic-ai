@@ -42,22 +42,18 @@ class VisualizationFormat(DataFormat):
 
 
 class TextFormat(DataFormat):
-    """Format for displaying plain text or markdown messages.
+    """Format for displaying plain text messages.
 
-    Examples:
-        Plain text:
+    Rustic Studio shows the text as written: markdown is not rendered. To show
+    markdown, such as a model's answer, send the same payload with the format
+    `MarkdownFormat` (a route's `output_format`, or a transformer's `format`).
+    Forge already shows a `ChatCompletionResponse` sent to the chat as markdown.
+
+    Example:
         ```python
         text_msg = TextFormat(
             text="Hello, this is a plain text message!",
             title="Greeting"
-        )
-        ```
-
-        Markdown text:
-        ```python
-        markdown_msg = TextFormat(
-            text="# Welcome to the Project\\n\\nHere's a **bold** statement and some `code`.\\n\\n- Item 1\\n- Item 2\\n- Item 3",
-            title="Project Overview"
         )
         ```
     """

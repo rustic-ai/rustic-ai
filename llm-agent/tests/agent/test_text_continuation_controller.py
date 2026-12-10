@@ -189,8 +189,11 @@ def test_final_continuation_is_identified_and_exhaustion_fails_closed():
 
 def test_empty_repeated_and_oversized_chunks_fail_closed():
     for invalid in ("", "   "):
+        # Without reasoning there is nothing to repair (see test_reasoning_only_replies.py).
+        empty = response(invalid)
+        empty.choices[0].message.reasoning_content = None
         with pytest.raises(CompletionControllerError, match="no text content"):
-            complete(response(invalid))
+            complete(empty)
 
     repeated = "A repeated suffix."
     with pytest.raises(CompletionControllerError, match="made no progress"):
@@ -200,7 +203,20 @@ def test_empty_repeated_and_oversized_chunks_fail_closed():
         )
 
     with pytest.raises(CompletionControllerError, match="exceeded its configured limit"):
-        complete(response("x" * 257), combined_max_characters=256)
+        complete(
+            response("x" * 200, FinishReason.length),
+            [response("y" * 57 + " end.")],
+            combined_max_characters=256,
+        )
+
+
+def test_single_finished_answer_is_returned_whatever_its_length():
+    initial = response("x" * 257)
+
+    result, llm, _ = complete(initial, combined_max_characters=256)
+
+    assert result is initial
+    assert llm.requests == []
 
 
 def test_invalid_choice_finish_reason_and_tool_calls_fail_closed():

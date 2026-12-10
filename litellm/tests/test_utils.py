@@ -1,4 +1,5 @@
 from litellm.utils import ModelResponse as LitellmModelResponse
+from pydantic import BaseModel
 import pytest
 
 from rustic_ai.core.guild.agent_ext.depends.llm.models import (
@@ -6,7 +7,8 @@ from rustic_ai.core.guild.agent_ext.depends.llm.models import (
     FinishReason,
     ToolType,
 )
-from rustic_ai.litellm.utils import ResponseUtils
+from rustic_ai.core.utils.basic_class_utils import get_qualified_class_name
+from rustic_ai.litellm.utils import ResponseUtils, transform_response_format
 
 
 def make_basic_choice(content: str, finish_reason: str = "stop", index: int = 0):
@@ -335,3 +337,65 @@ def test_from_litellm_various_finish_reasons(finish_reason: str):
     converted = ResponseUtils.from_litellm(litellm_resp)
 
     assert converted.choices[0].finish_reason == finish_reason
+
+
+class _Answer(BaseModel):
+    answer: str
+
+
+def test_transform_response_format_none():
+    assert transform_response_format(None) is None
+
+
+def test_transform_response_format_wraps_bare_schema():
+    schema = {"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"]}
+    assert transform_response_format(schema) == {
+        "type": "json_schema",
+        "json_schema": {"name": "response", "schema": schema, "strict": True},
+    }
+
+
+def test_transform_response_format_wraps_bare_array_schema():
+    schema = {"type": "array", "items": {"type": "string"}, "maxItems": 6}
+    assert transform_response_format(schema) == {
+        "type": "json_schema",
+        "json_schema": {"name": "response", "schema": schema, "strict": True},
+    }
+
+
+def test_transform_response_format_passes_complete_json_schema_format_through():
+    response_format = {
+        "type": "json_schema",
+        "json_schema": {"name": "answer", "strict": True, "schema": _Answer.model_json_schema()},
+    }
+    result = transform_response_format(response_format)
+    assert result == {
+        "type": "json_schema",
+        "json_schema": {"name": "answer", "strict": True, "schema": _Answer.model_json_schema()},
+    }
+
+
+@pytest.mark.parametrize("format_type", ["json_object", "text"])
+def test_transform_response_format_passes_simple_formats_through(format_type):
+    assert transform_response_format({"type": format_type}) == {"type": format_type}
+
+
+def test_transform_response_format_wraps_json_schema_typed_dict_without_format_object():
+    # Without a "json_schema" object this is not a complete format, so it is treated as a schema.
+    value = {"type": "json_schema"}
+    assert transform_response_format(value) == {
+        "type": "json_schema",
+        "json_schema": {"name": "response", "schema": value, "strict": True},
+    }
+
+
+def test_transform_response_format_resolves_model_class_name():
+    assert transform_response_format(get_qualified_class_name(_Answer)) == {
+        "type": "json_schema",
+        "json_schema": {"name": "Answer", "schema": _Answer.model_json_schema(), "strict": True},
+    }
+
+
+def test_a_titled_schema_is_named_after_its_title():
+    schema = {"title": "Paper Critique", "type": "object", "properties": {}}
+    assert transform_response_format(schema)["json_schema"]["name"] == "Paper_Critique"

@@ -55,19 +55,25 @@ llm_request_wrappers:
 
 ## HistoryBasedMemoriesStore
 
-Extracts memories from the guild's message history rather than maintaining its own storage. This store reconstructs conversation context from `ChatCompletionRequest` and `ChatCompletionResponse` messages in the enriched history.
+Builds the conversation from the message chain rather than keeping its own storage. A message sent with `enrich_with_history: n` carries, in its context, the last `n` messages that led to it: for each hop, the message the agent there received. The store turns them into chat turns **by who sent each one**:
+
+- **Sent by this agent:** its own turn (assistant). A request a route built from its reply counts, so two agents that talk to each other each see their own turns as their own.
+- **Sent by anyone else** (the user, another agent, a tool): a user turn named after the sender.
+- **A typed message of one of this agent's tools** (from `ToolsManagerPlugin`): the tool call it was made from, with id `call_<message id>`. The message that answered it (its last hop received the tool message) becomes the call's result. A route may rebuild the call and result itself, with the same id; the store then keeps them as sent.
 
 ### Configuration
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `text_only` | `bool` | `True` | Filter to only include text messages (excludes images, etc.) |
+| `text_only` | `bool` | `True` | Keep only the text of recalled user turns, and drop those with none |
+| `since_user_message` | `bool` | `False` | Recall from the user's latest message on. Studio continues the chain from the last message in the chat, so without it a new topic still sees the previous conversation |
+| `merge_consecutive` | `bool` | `False` | Join consecutive user turns into one, each part headed by its speaker. For chat templates that require alternating roles (Gemma's) |
 
 ### When to Use
 
-- When you want memories derived from the actual message flow
-- Conversations that span multiple agents
-- Scenarios where message history is already being tracked
+- A chat whose agent should remember earlier messages (set `conversation_history_size` on the guild, and `enrich_with_history` on any route that doesn't come from the user proxy's own rule)
+- Agents that talk to each other through routes
+- A tool loop whose results come back to the agent through a route
 
 ### Python Example
 
@@ -83,20 +89,26 @@ memory_store = HistoryBasedMemoriesStore(text_only=True)
 llm_request_wrappers:
   - kind: rustic_ai.llm_agent.memories.history_memories_store.HistoryBasedMemoriesStore
     text_only: true
+    since_user_message: true
+    merge_consecutive: true
 ```
 
 ### How It Works
 
-The `remember()` method is a no-op since this store doesn't maintain its own storage. During `recall()`, it:
+`remember()` is a no-op: the chain is the memory. Before each model call the store:
 
-1. Extracts `enriched_history` from the process context
-2. Parses `ChatCompletionRequest` and `ChatCompletionResponse` messages
-3. Deduplicates messages by content
-4. Optionally filters to text-only content
+1. Reads `enriched_history` and puts it in chain order (the current message's hops; ids don't give the order)
+2. Skips the gateway's envelope around a user's message, and any message a later one forwards (`forward_header`), which it attributes to the original sender
+3. Renders each message by sender, as above; system messages inside recalled requests are dropped
+4. Keeps the request valid for every provider: assistant turns hold text only (no images or reasoning); each tool call is followed by its result, and a call with none is dropped; names are reduced to characters providers accept, at most 64
+5. Puts the recalled turns after the system prompt, then the request being answered
+
+The store no longer drops repeated messages. `LLMAgent` still drops exact repeats before the call unless `keep_repeated_messages` is set: set it, so a user's second "yes" reaches the model.
 
 ## StateBackedMemoriesStore
 
-Persists memories to the agent's state store, enabling memory that survives agent restarts. Uses JSON Patch for efficient state updates.
+Keeps the agent's last `memory_size` messages in its agent state, so they survive a restart. Each turn
+is written as a JSON merge patch that adds the new messages and removes the ones trimmed.
 
 ### Configuration
 
@@ -106,13 +118,24 @@ Persists memories to the agent's state store, enabling memory that survives agen
 
 ### Requirements
 
-The agent must use the `StateRefresherMixin` to enable state persistence.
+The agent's state must be kept by a state manager, as a guild's manager does. Every agent class mixes
+in `StateRefresherMixin`. `LLMAgent` asks for its state as soon as it starts when this store is
+configured, so the first request after a restart sees the earlier memories.
 
 ### When to Use
 
 - Long-running conversations that need persistence
 - Agents that may be restarted but need to retain context
 - Per-agent memory isolation
+
+### What It Stores
+
+- User, assistant and tool messages. System messages aren't stored: the agent adds its system prompt
+  to every request.
+- One memory for the agent, shared by everyone who talks to it.
+
+After every update, the state manager sends the agent its whole state. Keep `memory_size` small when
+answers are long.
 
 ### Python Example
 
@@ -132,14 +155,15 @@ llm_request_wrappers:
 
 ### State Structure
 
-Memories are stored under the `memories` key in agent state:
+Memories are stored under the `memories` key in agent state, keyed by zero-padded timestamps that
+sort in the order the messages were remembered:
 
 ```json
 {
-  "memories": [
-    {"role": "user", "content": "Hello"},
-    {"role": "assistant", "content": "Hi there!"}
-  ]
+  "memories": {
+    "01796870574272192000": {"role": "user", "content": "Hello"},
+    "01796870574272193000": {"role": "assistant", "content": "Hi there!"}
+  }
 }
 ```
 

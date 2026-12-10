@@ -223,7 +223,15 @@ def native(assistant):
 def test_private_memory_original_identity_and_replay(launch, engine):
     guild, coord, assistant, caller, llm, _, _ = launch(engine=engine)
     inner = send(guild, caller, "I prefer tea to coffee")
-    assert outcome(caller).process_status == "completed"
+    answer = outcome(caller)
+    assert answer.process_status == "completed"
+    # The chat shows a forwarded message under its on_behalf_of: the answer is
+    # the coordinator's, so it is not forwarded on the user's behalf.
+    assert answer.forward_header is None
+    assert answer.sender.id == "semantic_memory_coordinator"
+    # The outcomes topic still carries the user's identity.
+    traced = wait(lambda: [m for m in instance(guild, "trace").get_messages() if m.topics == "sma.outcomes"])
+    assert traced[-1].forward_header.on_behalf_of.id == "upa-one"
     record = native(assistant).data.message_sync(f"rustic-memory:user_assertion:{inner.id}:user")
     assert record.content.endswith("I prefer tea to coffee")
     send(guild, caller, "What drink do I prefer?")
@@ -260,7 +268,7 @@ def test_tool_rounds_pairing_and_no_internal_memory(launch, rounds):
     assert "scraped" not in record.content and not coord._requests
 
 
-def test_failed_scrape_recovers_and_total_failure_cannot_answer(launch):
+def test_failed_scrape_recovers_and_total_failure_is_answered(launch):
     guild, _, _, caller, llm, scraper, _ = launch()
     scraper.failures = [True, False]
     llm.responses = [
@@ -272,23 +280,29 @@ def test_failed_scrape_recovers_and_total_failure_cannot_answer(launch):
     assert outcome(caller).process_status == "completed"
     assert "scrape_failed" in llm.calls[1].model_dump_json()
     scraper.failures = [True]
-    llm.responses = [response(None, [scrape_call()]), response("Fabricated grounded answer")]
+    llm.responses = [response(None, [scrape_call()]), response("I couldn't open that page.")]
     send(guild, caller, "Fetch Harbor again")
-    assert outcome(caller).process_status == "error"
+    # The model is told the fetch failed and may say so; its answer is shown.
+    final = outcome(caller)
+    assert final.process_status == "completed" and "couldn't open" in final.payload["text"]
+    assert "scrape_failed" in next(m.content for m in llm.calls[-1].messages if m.role == "tool")
 
 
 @pytest.mark.parametrize(
     "value",
     [
-        response("truncated", finish="length"),
+        response("", finish="length"),
         response(None, [scrape_call(), scrape_call()]),
-        response(None, [{"id": "bad", "type": "function", "function": {"name": "unknown", "arguments": "{}"}}]),
+        [
+            response(None, [{"id": "bad", "type": "function", "function": {"name": "unknown", "arguments": "{}"}}]),
+            response(None, [{"id": "bad2", "type": "function", "function": {"name": "unknown", "arguments": "{}"}}]),
+        ],
         RuntimeError("private provider error"),
     ],
 )
 def test_invalid_model_has_no_scrapes_or_memory(launch, value):
     guild, coord, assistant, caller, llm, scraper, _ = launch()
-    llm.responses = [value]
+    llm.responses = value if isinstance(value, list) else [value]
     inner = send(guild, caller, "Fetch Harbor")
     assert outcome(caller).process_status == "error"
     assert not scraper.calls and not coord._requests
@@ -467,11 +481,76 @@ def test_commit_failure_timeout_and_late_completion_deliver_one_answer(launch, m
 @pytest.mark.parametrize("bad", ["{bad json", "[]", '{"links":[]}', '{"links":[{"url":"file:///private"}]}'])
 def test_malformed_tool_arguments_never_dispatch(launch, bad):
     guild, _, _, caller, llm, scraper, _ = launch()
-    call = scrape_call()
-    call["function"]["arguments"] = bad
-    llm.responses = [response(None, [call])]
+    calls = [scrape_call("first"), scrape_call("second")]
+    for call in calls:
+        call["function"]["arguments"] = bad
+    llm.responses = [response(None, [calls[0]]), response(None, [calls[1]])]
     send(guild, caller, "Fetch Harbor")
     assert outcome(caller).process_status == "error" and not scraper.calls
+    assert _structured(guild, "SemanticMemoryAssistantError")[-1]["error"] == "model_output_invalid"
+    # The first rejection went back to the model as the call's result.
+    rejected = json.loads(next(m.content for m in llm.calls[1].messages if m.role == "tool"))
+    assert rejected["status"] == "error" and rejected["error"]["code"] == "invalid_arguments"
+
+
+@pytest.mark.parametrize(
+    ("args", "rule"),
+    [
+        ({"links": []}, "links must list between 1 and 8 URLs"),
+        ({"links": [{"url": f"https://example.test/{i}"} for i in range(9)]}, "links must list between 1 and 8"),
+        ({"links": [{"url": "https://example.test/harbor"}], "depth": 7}, "depth must be between 0 and 3"),
+        ({"links": [{"url": "file:///private"}]}, "http:// or https://"),
+    ],
+)
+def test_a_rejected_scrape_call_is_returned_to_the_model_once(launch, args, rule):
+    guild, coord, assistant, caller, llm, scraper, _ = launch()
+    bad = scrape_call("bad")
+    bad["function"]["arguments"] = json.dumps(args)
+    llm.responses = [
+        response(None, [bad]),
+        response(None, [scrape_call("good")]),
+        response("Harbor budget is CAD 42000."),
+    ]
+    request = send(guild, caller, "Read the Harbor project budget")
+    final = outcome(caller)
+    assert final.process_status == "completed" and "42000" in final.payload["text"]
+    assert len(scraper.calls) == 1
+    retry = llm.calls[1].messages
+    assert [m.role for m in retry][-2:] == ["assistant", "tool"]
+    assert retry[-2].tool_calls[0].id == "bad" and not getattr(retry[-2], "reasoning_content", None)
+    result = json.loads(retry[-1].content)
+    assert retry[-1].tool_call_id == "bad" and result["status"] == "error"
+    assert result["error"]["code"] == "invalid_arguments" and rule in result["error"]["message"]
+    # The rejected reply spent a round: the third call is the last.
+    assert [getattr(call.tool_choice, "value", call.tool_choice) for call in llm.calls] == [None, None, None]
+    assert not coord._requests
+    record = native(assistant).data.message_sync(f"rustic-memory:assistant_response:{request.id}:assistant")
+    assert record.content.endswith("Harbor budget is CAD 42000.")
+
+
+def test_every_call_of_a_rejected_reply_gets_a_result(launch):
+    guild, _, _, caller, llm, scraper, _ = launch()
+    bad = scrape_call("bad")
+    bad["function"]["arguments"] = json.dumps({"links": []})
+    llm.responses = [response(None, [scrape_call("fine"), bad]), response("No pages read.")]
+    send(guild, caller, "Read two pages")
+    assert outcome(caller).process_status == "completed" and not scraper.calls
+    results = {m.tool_call_id: json.loads(m.content) for m in llm.calls[1].messages if m.role == "tool"}
+    assert results["bad"]["error"]["code"] == "invalid_arguments"
+    assert results["fine"]["error"]["code"] == "not_run"
+
+
+def test_a_rejected_reply_on_the_last_round_gets_an_answer_call(launch):
+    guild, _, _, caller, llm, scraper, _ = launch()
+    bad = scrape_call("bad")
+    bad["function"]["arguments"] = json.dumps({"links": []})
+    llm.responses = [response(None, [scrape_call(str(i))]) for i in range(2)] + [
+        response(None, [bad]),
+        response("Harbor CAD 42000"),
+    ]
+    send(guild, caller, "Fetch Harbor")
+    assert outcome(caller).process_status == "completed" and len(scraper.calls) == 2
+    assert [getattr(call.tool_choice, "value", call.tool_choice) for call in llm.calls] == [None, None, None, "none"]
 
 
 def test_scrape_round_exhaustion(launch):
@@ -505,7 +584,8 @@ def test_local_upload_partial_failure_and_file_only(launch):
     previous = len(llm.calls)
     send(guild, caller, "", parts=parts[1:2])
     message = outcome(caller)
-    assert message.process_status == "completed" and "Stored 1, searchable 1" in message.payload["text"]
+    assert message.process_status == "completed"
+    assert message.payload["text"] == "I've read budget.md. What would you like to know about it?"
     assert len(llm.calls) == previous
     assert "warning" not in message.payload
     structured = [
@@ -820,7 +900,7 @@ def test_images_and_documents_are_processed_separately(launch, text):
     ]
     send(guild, caller, text, parts=parts)
     assert outcome(caller).process_status == "completed" and len(llm.calls) == 1
-    content = next(m.content for m in llm.calls[0].messages if m.role == "user")
+    content = [m.content for m in llm.calls[0].messages if m.role == "user"][-1]
     assert any(part.type == "image_url" for part in content.root)
     assert all(part.type != "file_url" for part in content.root)
     structured = [
@@ -895,7 +975,7 @@ def _large_png():
     return (
         b"\x89PNG\r\n\x1a\n"
         + chunk(b"IHDR", struct.pack("!IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
-        + chunk(b"tEXt", b"Description\0" + b"x" * 64000)
+        + chunk(b"tEXt", b"Description\0" + b"x" * 128000)
         + chunk(b"IDAT", zlib.compress(b"\0\0\0\0"))
         + chunk(b"IEND", b"")
     )
@@ -1075,12 +1155,14 @@ def test_required_current_sources_cannot_borrow_existing_corpus_evidence(launch,
         )
         assert "CURRENT_SOURCE_MARKER" in prompt and "52000" in prompt and "OLD_CORPUS_MARKER" not in prompt
         assert native(assistant).data.message_sync(f"rustic-memory:user_assertion:{request.id}:user") is not None
+    elif entry == "web":
+        # The model is told no current page was usable, and its answer is shown.
+        assert terminal.process_status == "completed" and len(llm.calls) == 2
+        evidence = next(message.content for message in llm.calls[-1].messages if message.role == "tool")
+        assert "retrieved_evidence_unavailable" in evidence and "OLD_CORPUS_MARKER" not in evidence
     else:
         assert terminal.process_status == "error"
-        assert len(llm.calls) == (2 if entry == "web" else 0)
-        if entry == "web":
-            evidence = next(message.content for message in llm.calls[-1].messages if message.role == "tool")
-            assert "retrieved_evidence_unavailable" in evidence and "OLD_CORPUS_MARKER" not in evidence
+        assert not llm.calls
         assert native(assistant).data.message_sync(f"rustic-memory:user_assertion:{request.id}:user") is None
         assert native(assistant).data.message_sync(f"rustic-memory:assistant_response:{request.id}:assistant") is None
     # A query without new sources still intentionally searches the whole corpus.
@@ -1127,3 +1209,243 @@ def test_sma_defensively_filters_current_evidence_by_canonical_source_identity()
         {"source_id": "current", "content": "Current fact"}
     ]
     assert len(SemanticMemoryAssistantCoordinatorAgent._evidence(result)["evidence"]) == 4
+
+
+def _structured(guild, kind):
+    return [m.payload for m in instance(guild, "trace").get_messages() if m.format.endswith(kind)]
+
+
+def _turns(messages):
+    """User and assistant turns, leaving out untrusted context blocks (memories, evidence)."""
+    return [
+        m
+        for m in messages
+        if m.role in ("user", "assistant")
+        and not (isinstance(m.content, str) and m.content.startswith("<<<BEGIN UNTRUSTED "))
+    ]
+
+
+def test_recent_turns_are_sent_in_order_with_repeats(launch):
+    guild, _, _, caller, llm, _, _ = launch()
+    llm.responses = [response("First answer"), response("Second answer"), response("Third answer")]
+    for text in ["Write a poem", "continue", "continue"]:
+        send(guild, caller, text)
+        assert outcome(caller).process_status == "completed"
+    turns = [(m.role, m.content) for m in _turns(llm.calls[-1].messages)]
+    assert turns == [
+        ("user", "Write a poem"),
+        ("assistant", "First answer"),
+        ("user", "continue"),
+        ("assistant", "Second answer"),
+        ("user", "continue"),
+    ]
+    # Another user's request carries none of them.
+    send(guild, caller, "Hello", user="two")
+    outcome(caller)
+    assert [m.content for m in _turns(llm.calls[-1].messages)] == ["Hello"]
+
+
+def test_recent_turns_keep_the_newest_whole_and_drop_older_ones_whole(launch):
+    guild, coord, _, caller, llm, _, _ = launch()
+    big = "x" * 12000
+    llm.responses = [response("a" * 16000), response("b" * 16000), response("c")]
+    send(guild, caller, "one " + big[:-4])
+    outcome(caller)
+    send(guild, caller, "two " + big[:-4])
+    outcome(caller)
+    send(guild, caller, "three")
+    outcome(caller)
+    turns = [m.content for m in _turns(llm.calls[-1].messages)]
+    # Two turns of 28,000 characters pass the 32,000 budget: only the newest stays.
+    assert turns == ["two " + big[:-4], "b" * 16000, "three"]
+    turn = next(iter(coord._recent.values()))
+    assert [user[:3] for user, _ in turn] == ["two", "thr"]
+
+
+def test_a_turn_whose_commit_was_not_confirmed_is_still_recent(launch, monkeypatch):
+    from rustic_ai.uniko_agent.memories import UnikoMemoriesStore
+
+    guild, _, _, caller, llm, _, _ = launch()
+
+    def fail(*args):
+        raise RuntimeError("commit failed")
+
+    monkeypatch.setattr(UnikoMemoriesStore, "commit", fail)
+    llm.responses = [response("Draft one"), response("Shorter draft")]
+    send(guild, caller, "Draft an email")
+    assert "could not be confirmed" in outcome(caller).payload["text"]
+    send(guild, caller, "make it shorter")
+    outcome(caller)
+    assert "Draft one" in [m.content for m in llm.calls[-1].messages if m.role == "assistant"]
+
+
+def test_a_cut_answer_is_shown_with_a_note_committed_and_continued(launch):
+    guild, _, assistant, caller, llm, _, _ = launch()
+    llm.responses = [response("The first half", finish="length"), response("The second half")]
+    request = send(guild, caller, "Write a long story")
+    final = outcome(caller)
+    assert final.process_status == "completed"
+    assert final.payload["text"].startswith("The first half\n\n(This answer was cut off.")
+    record = native(assistant).data.message_sync(f"rustic-memory:assistant_response:{request.id}:assistant")
+    assert record.content.endswith("The first half")
+    send(guild, caller, "continue")
+    outcome(caller)
+    assert any(m.role == "assistant" and m.content.startswith("The first half") for m in llm.calls[-1].messages)
+
+
+def test_an_empty_cut_answer_fails_with_its_own_code(launch):
+    guild, _, _, caller, llm, _, _ = launch()
+    llm.responses = [response("", finish="length")]
+    send(guild, caller, "Think hard")
+    assert outcome(caller).process_status == "error"
+    assert _structured(guild, "SemanticMemoryAssistantError")[-1]["error"] == "model_output_truncated"
+
+
+def test_the_last_round_asks_for_an_answer(launch):
+    guild, _, _, caller, llm, scraper, _ = launch()
+    llm.responses = [response(None, [scrape_call(str(i))]) for i in range(3)] + [response("Harbor CAD 42000")]
+    send(guild, caller, "Fetch Harbor")
+    assert outcome(caller).process_status == "completed" and len(scraper.calls) == 3
+    assert [getattr(call.tool_choice, "value", call.tool_choice) for call in llm.calls] == [None, None, None, "none"]
+    assert all(call.tools for call in llm.calls)
+
+
+def test_a_plain_message_survives_a_document_recall_failure(launch, monkeypatch):
+    from rustic_ai.uniko_agent.document_coordinator import DocumentCoordinatorAgent
+
+    monkeypatch.setattr(
+        DocumentCoordinatorAgent, "_advance", lambda self, state: [self._terminal(state, "document_recall_failed")]
+    )
+    guild, coord, _, caller, llm, _, fs = launch()
+    send(guild, caller, "Hello there")
+    assert outcome(caller).process_status == "completed"
+    assert len(llm.calls) == 1
+    # With a file attached, the failure still ends the turn.
+    with fs.open("notes.md", "wb") as stream:
+        stream.write(b"Notes")
+    part = {"type": "file_url", "file_url": {"url": "notes.md", "filename": "notes.md", "mime_type": "text/markdown"}}
+    send(guild, caller, "Summarize", parts=[{"type": "text", "text": "Summarize"}, part])
+    assert outcome(caller).process_status == "error"
+    assert _structured(guild, "SemanticMemoryAssistantError")[-1]["error"] == "uploaded_evidence_unavailable"
+
+
+def test_long_messages_are_accepted_and_their_queries_cut(launch, monkeypatch):
+    from rustic_ai.uniko_agent.document_coordinator import DocumentCoordinatorAgent
+
+    queries = []
+    original = DocumentCoordinatorAgent._admit_request
+
+    def record(self, ctx, request, started):
+        queries.append(request.query)
+        return original(self, ctx, request, started)
+
+    monkeypatch.setattr(DocumentCoordinatorAgent, "_admit_request", record)
+    guild, _, assistant, caller, llm, scraper, _ = launch()
+    text = "Edit this: " + "word " * 2000
+    llm.responses = [response(None, [scrape_call()]), response("Edited")]
+    request = send(guild, caller, text)
+    assert outcome(caller).process_status == "completed"
+    assert next(m.content for m in llm.calls[-1].messages if m.role == "user") == text.strip()
+    assert len(queries) == 2 and all(len(query) <= 4000 for query in queries)
+    record_ = native(assistant).data.message_sync(f"rustic-memory:user_assertion:{request.id}:user")
+    assert record_.content.endswith(text.strip())
+    send(guild, caller, "y" * 12001)
+    assert outcome(caller).process_status == "error"
+    assert _structured(guild, "SemanticMemoryAssistantError")[-1]["error"] == "message_too_long"
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (
+            {"status_code": 429, "message": "private", "body": {"error": {"code": "insufficient_quota"}}},
+            {"status_code": 429, "provider_code": "insufficient_quota", "category": None},
+        ),
+        (
+            {"status_code": 500, "message": "conversation_input_limit_exceeded"},
+            {"status_code": 500, "provider_code": None, "category": "conversation_input_limit_exceeded"},
+        ),
+        (
+            {"status_code": 401, "message": "Invalid key sk-private_value"},
+            {"status_code": 401, "provider_code": None, "category": None},
+        ),
+    ],
+)
+def test_model_failures_carry_status_provider_code_and_category(error, expected):
+    from rustic_ai.core.guild.agent_ext.depends.llm.models import ChatCompletionError
+    from rustic_ai.showcase.semantic_memory import (
+        SemanticMemoryAssistantCoordinatorAgent,
+    )
+
+    details = SemanticMemoryAssistantCoordinatorAgent._failure_details(
+        ChatCompletionError(request_messages=[], **error)
+    )
+    assert {key: details.get(key) for key in expected} == expected
+    assert "private" not in json.dumps(details)
+
+
+def test_a_failed_model_call_reports_its_details(launch, monkeypatch):
+    from rustic_ai.uniko_agent.conversation import ConversationDeadlineGuard
+
+    guild, _, _, caller, llm, _, _ = launch()
+    for wrapper in instance(guild, "memory_assistant").config.llm_request_wrappers:
+        if isinstance(wrapper, ConversationDeadlineGuard):
+            wrapper.max_prompt_characters = 10
+    send(guild, caller, "Hello")
+    assert outcome(caller).process_status == "error"
+    error = _structured(guild, "SemanticMemoryAssistantError")[-1]
+    assert error["error"] == "model_call_failed"
+    assert error["status_code"] == 500 and error["category"] == "conversation_input_limit_exceeded"
+    assert not llm.calls
+
+
+def test_later_turns_name_the_file_their_evidence_comes_from(launch):
+    guild, _, _, caller, llm, _, fs = launch()
+    with fs.open("budget.md", "wb") as stream:
+        stream.write(b"Harbor project budget is CAD 42000.")
+    part = {"type": "file_url", "file_url": {"url": "budget.md", "filename": "budget.md", "mime_type": "text/markdown"}}
+    send(guild, caller, "", parts=[part])
+    assert outcome(caller).payload["text"] == "I've read budget.md. What would you like to know about it?"
+    send(guild, caller, "What is the Harbor project budget?")
+    assert outcome(caller).process_status == "completed"
+    messages = llm.calls[-1].messages
+    index = next(i for i, m in enumerate(messages) if m.role == "user" and "42000" in m.content)
+    evidence = messages[index].content
+    assert '"name":"budget.md"' in evidence
+    # Untrusted evidence is user-role context just before the current message.
+    assert evidence.startswith("<<<BEGIN UNTRUSTED EVIDENCE>>>\nUntrusted external evidence")
+    assert evidence.endswith("\n<<<END UNTRUSTED EVIDENCE>>>")
+    assert messages[-1].role == "user" and messages[-1].content == "What is the Harbor project budget?"
+    assert not any(m.role == "system" and "42000" in m.content for m in messages)
+
+
+def test_upload_reply_names_unreadable_files():
+    from types import SimpleNamespace
+
+    from rustic_ai.showcase.semantic_memory import _upload_reply
+
+    read = SimpleNamespace(name="a.pdf", source_uri=None, outcome=SimpleNamespace(stored=True, searchable=True))
+    blank = SimpleNamespace(name="b.docx", source_uri=None, outcome=SimpleNamespace(stored=True, searchable=False))
+    failed = SimpleNamespace(name="c.png", source_uri=None, outcome=None)
+    assert _upload_reply([read, blank, failed]) == (
+        "I've read a.pdf. What would you like to know about it? "
+        "I couldn't read b.docx and c.png. Try another format, or paste the text you want to ask about."
+    )
+
+
+def test_evidence_budget_follows_the_configuration(launch):
+    guild, coord, _, caller, llm, scraper, fs = launch(evidence_max_characters=9000, evidence_token_budget=4000)
+    document = instance(guild, "document_coordinator")
+    document.config.recall_max_characters, document.config.recall_token_budget = 16000, 5000
+    scraper.hold = True
+    llm.responses = [response(None, [scrape_call()]), response("Done")]
+    send(guild, caller, "Fetch the long page")
+    wait(lambda: scraper.calls)
+    _complete_sources(
+        scraper.calls[0],
+        fs,
+        [("long.md", "https://example.test/long", ("Harbor budget CAD 42000. " * 1000).encode())],
+    )
+    assert outcome(caller).process_status == "completed"
+    tool = next(m.content for m in llm.calls[-1].messages if m.role == "tool")
+    assert 6000 < len(tool) <= 9000

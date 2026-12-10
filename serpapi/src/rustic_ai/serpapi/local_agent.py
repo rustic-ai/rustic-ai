@@ -14,6 +14,9 @@ Modes (the `headless` property):
 - `headless=False`: a real Chrome window kept minimized. Engines trust it more, and when one shows a CAPTCHA the window
   is brought forward so the user can solve it (`captcha_wait_s`). Falls back to headless when there is no display.
 
+When the window waits for the user to solve a CAPTCHA or consent page, the agent sends a `SearchUpdate` (`id`, `engine`,
+`reason`, `wait_s`) as the wait starts.
+
 When a search cannot be completed, the agent sends a `SearchError` on the error transport (`send_error`). Its
 `response` holds `provider` ("local_browser"), `code` (the `SearchFailureReason`), `engine`, `reason` (the same value
 as `code`) and a human-readable `error`; retrying on another engine is left to the guild.
@@ -22,7 +25,7 @@ Run `python -m rustic_ai.serpapi.local_setup` once to accept consent pages / sol
 """
 
 from rustic_ai.core.guild import Agent, agent
-from rustic_ai.serpapi.agent import SearchError, SERPQuery, SERPResults
+from rustic_ai.serpapi.agent import SearchError, SearchUpdate, SERPQuery, SERPResults
 from rustic_ai.serpapi.local_browser import LocalBrowser
 from rustic_ai.serpapi.local_search import (
     LocalBrowserSearch,
@@ -31,6 +34,7 @@ from rustic_ai.serpapi.local_search import (
     SearchFailureReason,
     create_local_browser,
 )
+from rustic_ai.serpapi.search import SearchRun
 
 __all__ = ["LocalSERPAgent", "LocalSERPConfig", "LocalSearchFailure", "SearchFailureReason"]
 
@@ -51,8 +55,11 @@ class LocalSERPAgent(Agent[LocalSERPConfig]):
     def search(self, ctx: agent.ProcessContext[SERPQuery]) -> None:
         query = ctx.payload
         self.logger.debug(f"Received local search query: {query.query} for engine: {query.engine}")
+        run = SearchRun(lambda on_blocked: self._search.search(query, on_blocked=on_blocked))
+        for engine, reason, wait_s in run.waits():
+            ctx.send(SearchUpdate(id=query.id, engine=engine, reason=reason, wait_s=wait_s))
         try:
-            results: SERPResults = self._search.search(query)
+            results: SERPResults = run.result()
         except LocalSearchFailure as failure:
             error: SearchError = LocalBrowserSearch.error_message(query, failure)
             self.logger.warning(f"Local search on {query.engine} failed ({failure.reason.value}): {failure}")

@@ -7,6 +7,7 @@ from rustic_ai.core.guild.agent_ext.depends import DependencyResolver
 from rustic_ai.core.guild.agent_ext.depends.embeddings import Embeddings
 from rustic_ai.core.guild.agent_ext.depends.text_splitter import (
     CHARS_PER_TOKEN,
+    SPECIAL_TOKENS,
     TextSplitter,
 )
 from rustic_ai.core.guild.dsl import DependencySpec
@@ -122,11 +123,11 @@ def test_splitters_fit_chunks_to_the_embeddings_beside_them(monkeypatch, resolve
     conf = {"chunk_size": 4000, "chunk_overlap": 200}
 
     unfitted = _splitter(resolver_class, conf).split(text)
-    fitted = _splitter(resolver_class, conf, _embeddings_spec(128)).split(text)
-    kept = _splitter(resolver_class, conf, _embeddings_spec(128), fit_to_embeddings=False).split(text)
+    fitted = _splitter(resolver_class, conf, _embeddings_spec(512)).split(text)
+    kept = _splitter(resolver_class, conf, _embeddings_spec(512), fit_to_embeddings=False).split(text)
 
-    assert max(len(chunk) for chunk in unfitted) > 128 * CHARS_PER_TOKEN
-    assert max(len(chunk) for chunk in fitted) <= 128 * CHARS_PER_TOKEN
+    assert max(len(chunk) for chunk in unfitted) > (512 - SPECIAL_TOKENS) * CHARS_PER_TOKEN
+    assert max(len(chunk) for chunk in fitted) <= (512 - SPECIAL_TOKENS) * CHARS_PER_TOKEN
     assert [len(chunk) for chunk in kept] == [len(chunk) for chunk in unfitted]
 
 
@@ -146,7 +147,7 @@ def test_splitter_keeps_its_size_when_embeddings_cannot_be_built(monkeypatch):
 
     chunks = _splitter(RecursiveSplitterResolver, conf, _embeddings_spec(128)).split(PROSE)
 
-    assert max(len(chunk) for chunk in chunks) > 128 * CHARS_PER_TOKEN
+    assert max(len(chunk) for chunk in chunks) > (128 - SPECIAL_TOKENS) * CHARS_PER_TOKEN
 
 
 def test_splitter_reads_embeddings_under_its_key(monkeypatch):
@@ -156,4 +157,4 @@ def test_splitter_reads_embeddings_under_its_key(monkeypatch):
 
     chunks = resolver.resolve("org", "guild", "agent").split(PROSE)
 
-    assert max(len(chunk) for chunk in chunks) <= 128 * CHARS_PER_TOKEN
+    assert max(len(chunk) for chunk in chunks) <= (128 - SPECIAL_TOKENS) * CHARS_PER_TOKEN

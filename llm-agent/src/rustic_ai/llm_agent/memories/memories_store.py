@@ -8,6 +8,7 @@ from rustic_ai.core.guild.agent_ext.depends.llm.llm import LLM
 from rustic_ai.core.guild.agent_ext.depends.llm.models import (
     ChatCompletionRequest,
     LLMMessage,
+    SystemMessage,
 )
 from rustic_ai.llm_agent.plugins.llm_call_wrapper import LLMCallWrapper
 
@@ -63,7 +64,12 @@ class MemoriesStore(LLMCallWrapper):
         llm: LLM,
     ) -> ChatCompletionRequest:
         old_messages = self.recall(agent, ctx, request.messages)
-        combined_messages = old_messages + request.messages
+        # Recalled turns go after the leading system messages: some chat
+        # templates read the system prompt only when it comes first.
+        lead = 0
+        while lead < len(request.messages) and isinstance(request.messages[lead], SystemMessage):
+            lead += 1
+        combined_messages = request.messages[:lead] + old_messages + request.messages[lead:]
 
         self.remember_many(agent, ctx, request.messages)
 

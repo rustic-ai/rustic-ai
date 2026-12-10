@@ -423,7 +423,8 @@ def test_critique_refinement_is_bounded_and_only_one_result(launch, verdicts, ex
     assert len(llms["stylist_agent"].calls) == images
     assert not coord._requests and not caller.get_messages()
     critique = llms["critic_agent"].calls[0]
-    assert critique.response_format["json_schema"]["schema"] == PaperBananaCritique.model_json_schema()
+    # A bare schema, as ChatCompletionRequest documents; the LLM layer wraps it into a json_schema format.
+    assert critique.response_format == PaperBananaCritique.model_json_schema()
     assert critique.messages[-1].content.root[-1].image_url.url.startswith("data:image/png;base64,")
 
 

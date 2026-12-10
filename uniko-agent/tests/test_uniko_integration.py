@@ -173,6 +173,49 @@ Rust ensures memory safety through:
         assert outcome.chunk_count > 0
 
     @pytest.mark.asyncio
+    async def test_a_page_read_again_replaces_its_earlier_version(self, memory_test_harness):
+        """A changed page ingested again under the same source_id, as a new scrape with a new
+        record id, is recalled alone: the earlier version no longer comes back beside it."""
+        import fsspec
+
+        agent = memory_test_harness.agent
+        folder = f"/test/test_organization_id/{agent.guild_id}/GUILD_GLOBAL"
+        fs = fsspec.filesystem("memory")
+        fs.makedirs(folder, exist_ok=True)
+        url = "https://example.com/harbor-budget"
+        pages = {
+            "scrape-1": "# Harbor budget\n\nThe harbor renovation budget for 2026 is 42000 dollars.",
+            "scrape-2": "# Harbor budget\n\nThe harbor renovation budget for 2026 is 58000 dollars.",
+        }
+        for scrape, text in pages.items():
+            with fs.open(f"{folder}/{scrape}.md", "w") as page:
+                page.write(text)
+            memory_test_harness.send_message(
+                IngestDocumentRequest(
+                    record_id=f"web:{scrape}",
+                    session_id="corpus:evidence",
+                    source_id=url,
+                    media_link=MediaLink(
+                        url=f"{scrape}.md", name=f"{scrape}.md", mimetype="text/markdown", on_filesystem=True
+                    ),
+                )
+            )
+            assert memory_test_harness.get_sent_messages()[-1].payload.success is True
+
+        memory_test_harness.send_message(
+            RecallRequest(
+                query="What is the harbor renovation budget?",
+                scope=MemoryScope(sessions=["corpus:evidence"]),
+                allowed_record_kinds=[MemoryRecordKind.EXTERNAL_EVIDENCE],
+            )
+        )
+        recalled = memory_test_harness.get_sent_messages()[-1].payload
+        assert isinstance(recalled, RecallResponse)
+        texts = [item.content for item in recalled.items if item.source_id == url]
+        assert any("58000" in text for text in texts)
+        assert not any("42000" in text for text in texts)
+
+    @pytest.mark.asyncio
     async def test_batch_submit_turns(self, memory_test_harness):
         """Test batch submission of multiple turns."""
         turns = [

@@ -4,11 +4,17 @@ A persistent-profile browser session for `LocalSERPAgent` and the `local_setup` 
 `LocalBrowser` owns everything browser-specific: launching Chrome (or bundled Chromium) on a persistent profile,
 hiding the headless marker, minimizing / showing the window, navigating, and resolving redirect links. It knows
 nothing about search engines or messages.
+
+Searches on several engines at once run in separate tabs of the one browser: `LocalBrowser.tab(name)` gives a
+`BrowserTab` with the same navigation methods, bound to a tab of its own.
 """
 
+import asyncio
 from dataclasses import dataclass
 import logging
 import os
+import shutil
+import threading
 from typing import Any, Dict, List, NamedTuple, Optional, Sequence
 from urllib.parse import urljoin, urlparse
 
@@ -31,19 +37,70 @@ def _matches(error: PlaywrightError, markers: Sequence[str]) -> bool:
     return any(marker in str(error) for marker in markers)
 
 
+_module_logger = logging.getLogger(__name__)
+_migration_lock = threading.Lock()
+
+
 def default_profile_root() -> str:
+    return os.path.join(os.path.expanduser("~"), ".rustic_ai", "rustic_assistant", "search")
+
+
+def legacy_profile_root() -> str:
+    """Where the default profile lived before it moved to `default_profile_root()`."""
     return os.path.join(os.path.expanduser("~"), ".rustic_ai", "local_serp", "profile")
 
 
-def resolve_profile_dir(user_data_dir: Optional[str], channel: Optional[str], suffix: Optional[str] = None) -> str:
+def migrate_legacy_profile(logger: "logging.Logger | logging.LoggerAdapter | None" = None) -> None:
+    """
+    Move the profile from `legacy_profile_root()` to `default_profile_root()` when only the old one exists, keeping
+    its consent cookies and the trust search engines have given it. An existing new folder is never overwritten; when
+    the move fails, the browser starts on the new, empty folder.
+    """
+    log = logger or _module_logger
+    old, new = legacy_profile_root(), default_profile_root()
+    with _migration_lock:
+        if not os.path.isdir(old):
+            return
+        if os.path.lexists(new):
+            log.info(f"Not moving the old search browser profile {old}: {new} already exists")
+            return
+        staging = f"{new}.moving-{os.getpid()}"
+        try:
+            os.makedirs(os.path.dirname(new), exist_ok=True)
+            # Move to a staging name first, so a move that fails half-way never leaves a partial profile at `new`.
+            shutil.move(old, staging)
+            os.rename(staging, new)
+        except OSError as e:
+            log.warning(f"Could not move the search browser profile from {old} to {new} ({e}); starting a new profile")
+            if os.path.isdir(staging):
+                if os.path.isdir(old):
+                    shutil.rmtree(staging, ignore_errors=True)  # the copy failed; the old profile is intact
+                else:
+                    try:
+                        shutil.move(staging, old)  # put the profile back, so a later start can try again
+                    except OSError:
+                        log.warning(f"The old search browser profile was left at {staging}")
+            return
+        log.info(f"Moved the search browser profile from {old} to {new}")
+
+
+def resolve_profile_dir(
+    user_data_dir: Optional[str],
+    channel: Optional[str],
+    suffix: Optional[str] = None,
+    logger: "logging.Logger | logging.LoggerAdapter | None" = None,
+) -> str:
     """
     Create and return the persistent profile directory for a browser channel.
 
-    Each channel gets its own directory because Chromium refuses a profile written by a newer Chrome.
+    Each channel gets its own directory because Chromium refuses a profile written by a newer Chrome. With no
+    `user_data_dir`, the default root is used, after moving a profile left at the old default location there.
     """
     name = channel or "chromium"
     if suffix:
         name = f"{name}-{suffix}"
+    if not user_data_dir:
+        migrate_legacy_profile(logger)
     path = os.path.join(user_data_dir or default_profile_root(), name)
     os.makedirs(path, exist_ok=True)
     return path
@@ -74,7 +131,12 @@ class BrowserOptions:
 
 
 class LocalBrowser:
-    """One persistent-profile browser with a single long-lived tab; launched lazily, relaunched after it closes."""
+    """
+    One persistent-profile browser with a long-lived main tab; launched lazily, relaunched after it closes.
+
+    Methods that act on a page take `tab`: None for the main tab, or a name for an extra tab opened on first use and
+    kept until the browser closes. `tab(name)` binds a name once, for callers that work in one tab.
+    """
 
     def __init__(self, options: BrowserOptions, logger: "logging.Logger | logging.LoggerAdapter"):
         self._options = options
@@ -82,6 +144,9 @@ class LocalBrowser:
         self._playwright: Optional[Playwright] = None
         self._context: Optional[BrowserContext] = None
         self._page: Optional[Page] = None
+        self._tabs: Dict[str, Page] = {}
+        # Tabs searched at once all ask for the browser; only one of them may launch it.
+        self._launch_lock: Optional[asyncio.Lock] = None
         self._headless = options.headless
         self._channel = options.channel
         self._profile_suffix: Optional[str] = None
@@ -100,26 +165,30 @@ class LocalBrowser:
 
     # ------------------------------------------------------------------ navigation
 
-    async def goto(self, url: str, consent_selectors: Sequence[str] = ()) -> PageContent:
+    def tab(self, name: str) -> "BrowserTab":
+        """This browser's tab called `name`, opened on first use."""
+        return BrowserTab(self, name)
+
+    async def goto(self, url: str, consent_selectors: Sequence[str] = (), tab: Optional[str] = None) -> PageContent:
         """Navigate to `url`, dismiss a consent banner if one of `consent_selectors` is shown, and read the page."""
-        page = await self.page()
+        page = await self.page(tab)
         await page.goto(url, wait_until="domcontentloaded")
         await self._dismiss_consent(page, consent_selectors)
-        return await self.read()
+        return await self.read(tab)
 
-    async def click_next(self, selector: str) -> Optional[PageContent]:
+    async def click_next(self, selector: str, tab: Optional[str] = None) -> Optional[PageContent]:
         """Click a "next page" control and read the page it leads to; None when the control is absent."""
-        page = await self.page()
+        page = await self.page(tab)
         button = page.locator(selector).first
         if not await button.count():
             return None
         async with page.expect_navigation(wait_until="domcontentloaded"):
             await button.click()
-        return await self.read()
+        return await self.read(tab)
 
-    async def read(self) -> PageContent:
+    async def read(self, tab: Optional[str] = None) -> PageContent:
         """Read the current page once it has loaded (or once the load times out)."""
-        page = await self.page()
+        page = await self.page(tab)
         try:
             await page.wait_for_load_state("load", timeout=self._options.navigation_timeout_s * 1000)
         except PlaywrightTimeoutError:
@@ -133,9 +202,9 @@ class LocalBrowser:
             html = await page.content()
         return PageContent(html, page.url)
 
-    async def snapshot(self) -> Optional[PageContent]:
+    async def snapshot(self, tab: Optional[str] = None) -> Optional[PageContent]:
         """The current page without waiting; None while it is mid-navigation."""
-        page = await self.page()
+        page = await self.page(tab)
         try:
             return PageContent(await page.content(), page.url)
         except PlaywrightError:
@@ -163,15 +232,16 @@ class LocalBrowser:
 
     # ------------------------------------------------------------------ window
 
-    async def show_window(self) -> None:
-        await self._set_window_state(minimized=False)
+    async def show_window(self, tab: Optional[str] = None) -> None:
+        """Restore the window and bring `tab` to the front."""
+        await self._set_window_state(minimized=False, tab=tab)
 
-    async def hide_window(self) -> None:
-        await self._set_window_state(minimized=True)
+    async def hide_window(self, tab: Optional[str] = None) -> None:
+        await self._set_window_state(minimized=True, tab=tab)
 
-    async def _set_window_state(self, minimized: bool) -> None:
+    async def _set_window_state(self, minimized: bool, tab: Optional[str] = None) -> None:
         """Minimize or restore the window over CDP; works on X11, Wayland, macOS and Windows. Best effort."""
-        page = await self.page()
+        page = await self.page(tab)
         try:
             cdp = await page.context.new_cdp_session(page)
             try:
@@ -189,9 +259,20 @@ class LocalBrowser:
 
     # ------------------------------------------------------------------ lifecycle
 
-    async def page(self) -> Page:
-        """The single long-lived tab (closing the last tab of a headed browser would quit it)."""
+    async def page(self, tab: Optional[str] = None) -> Page:
+        """
+        The main tab, or the extra tab called `tab`. The main tab is never closed: closing the last tab of a headed
+        browser would quit it.
+        """
         context = await self._ensure_context()
+        if tab is not None:
+            page = self._tabs.get(tab)
+            if page is None or page.is_closed():
+                await self.page()  # the main tab first, so a fresh headed window is minimized before tabs open
+                page = await context.new_page()
+                page.set_default_timeout(self._options.navigation_timeout_s * 1000)
+                self._tabs[tab] = page
+            return page
         if self._page is None or self._page.is_closed():
             self._page = context.pages[0] if context.pages else await context.new_page()
             self._page.set_default_timeout(self._options.navigation_timeout_s * 1000)
@@ -213,16 +294,23 @@ class LocalBrowser:
             self._logger.debug(f"Error while closing the browser: {e}")
 
     async def _ensure_context(self) -> BrowserContext:
-        if self._context is None:
-            self._context = await self._launch()
-            self._context.on("close", lambda _: self._forget_context())
-            mode = "headless" if self._headless else "headed"
-            self._logger.info(f"Local search browser started ({self._channel or 'chromium'}, {mode})")
-        return self._context
+        if self._context is not None:
+            return self._context
+        if self._launch_lock is None:
+            self._launch_lock = asyncio.Lock()
+        async with self._launch_lock:
+            if self._context is None:
+                context = await self._launch()
+                context.on("close", lambda _: self._forget_context())
+                self._context = context
+                mode = "headless" if self._headless else "headed"
+                self._logger.info(f"Local search browser started ({self._channel or 'chromium'}, {mode})")
+            return self._context
 
     def _forget_context(self) -> None:
         self._context = None
         self._page = None
+        self._tabs = {}
 
     async def _launch(self) -> BrowserContext:
         if self._playwright is None:
@@ -242,7 +330,9 @@ class LocalBrowser:
         """Launch, adapting once to each recoverable problem: missing Chrome, missing display, locked profile."""
         assert self._playwright is not None
         while True:
-            self._profile_dir = resolve_profile_dir(self._options.user_data_dir, self._channel, self._profile_suffix)
+            self._profile_dir = resolve_profile_dir(
+                self._options.user_data_dir, self._channel, self._profile_suffix, self._logger
+            )
             try:
                 return await self._playwright.chromium.launch_persistent_context(
                     self._profile_dir, **self._launch_kwargs()
@@ -292,3 +382,36 @@ class LocalBrowser:
                     return
             except PlaywrightError:
                 continue
+
+
+class BrowserTab:
+    """One named tab of a `LocalBrowser`, with the browser's navigation and window methods bound to it."""
+
+    def __init__(self, browser: LocalBrowser, name: str):
+        self.browser = browser
+        self.name = name
+
+    @property
+    def headless(self) -> bool:
+        return self.browser.headless
+
+    async def goto(self, url: str, consent_selectors: Sequence[str] = ()) -> PageContent:
+        return await self.browser.goto(url, consent_selectors, tab=self.name)
+
+    async def click_next(self, selector: str) -> Optional[PageContent]:
+        return await self.browser.click_next(selector, tab=self.name)
+
+    async def read(self) -> PageContent:
+        return await self.browser.read(tab=self.name)
+
+    async def snapshot(self) -> Optional[PageContent]:
+        return await self.browser.snapshot(tab=self.name)
+
+    async def resolve_redirect(self, url: str) -> Optional[str]:
+        return await self.browser.resolve_redirect(url)
+
+    async def show_window(self) -> None:
+        await self.browser.show_window(tab=self.name)
+
+    async def hide_window(self) -> None:
+        await self.browser.hide_window(tab=self.name)

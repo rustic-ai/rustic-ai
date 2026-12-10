@@ -74,46 +74,84 @@ async def test_concurrent_crawls_have_independent_caps_and_output_files(tmp_path
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["startup", "context", "close", "cancel"])
+@pytest.mark.parametrize("failure", ["startup", "liveness", "close", "cancel"])
 async def test_failed_browser_request_balances_counter_and_allows_cleanup(failure):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, Mock
 
     from rustic_ai.playwright.agent import BrowserLifecycle
 
-    context = SimpleNamespace(close=AsyncMock())
-    browser = SimpleNamespace(new_context=AsyncMock(return_value=context), close=AsyncMock())
+    context = SimpleNamespace(close=AsyncMock(), cookies=AsyncMock(return_value=[]))
     state = SimpleNamespace(
         _active_ops=0,
         _browser_lock=asyncio.Lock(),
-        _browser=browser,
+        _context=context,
         _playwright=None,
         _initialized=True,
         config=SimpleNamespace(parallel_pages=1, browser_lifecycle=BrowserLifecycle.PER_REQUEST),
         logger=Mock(),
-        _ensure_browser=AsyncMock(return_value=browser),
+        _ensure_context=AsyncMock(return_value=context),
         _scrape_url_with_depth=AsyncMock(),
     )
 
     async def cleanup(only_idle=False):
         await PlaywrightScraperAgent._cleanup(state, only_idle)
 
+    def relaunch(*args, **kwargs):
+        state._context = context
+        return context
+
     state._cleanup = cleanup
+    state._close_owned = lambda: PlaywrightScraperAgent._close_owned(state)
     error = RuntimeError("Transient browser failure")
     if failure == "startup":
-        state._ensure_browser.side_effect = [error, browser]
-    elif failure == "context":
-        browser.new_context.side_effect = [error, context]
+        state._ensure_context.side_effect = [error, relaunch()]
+    elif failure == "liveness":
+        context.cookies.side_effect = [error, []]
     elif failure == "close":
         context.close.side_effect = [error, None]
     else:
-        state._ensure_browser.side_effect = [asyncio.CancelledError(), browser]
+        state._ensure_context.side_effect = [asyncio.CancelledError(), relaunch()]
     request = WebScrapingRequest(links=[MediaLink(url="https://example.test/")], max_pages=1)
-    with pytest.raises(asyncio.CancelledError if failure == "cancel" else RuntimeError):
+    if failure == "close":
+        # A failing close is swallowed: the scrape succeeds and the browser is forgotten.
         await PlaywrightScraperAgent._do_scrape(state, request, None)
-    assert state._active_ops == 0
+    else:
+        with pytest.raises(asyncio.CancelledError if failure == "cancel" else RuntimeError):
+            await PlaywrightScraperAgent._do_scrape(state, request, None)
+    assert state._active_ops == 0 and state._context is None and not state._initialized
+    state._context = context
     await PlaywrightScraperAgent._do_scrape(state, request, None)
-    assert state._active_ops == 0 and browser.close.await_count == 2
+    assert state._active_ops == 0 and context.close.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_a_closed_browser_is_relaunched_once():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    from rustic_ai.playwright.agent import BrowserLifecycle
+
+    dead = SimpleNamespace(
+        cookies=AsyncMock(side_effect=RuntimeError("Target page, context or browser has been closed"))
+    )
+    alive = SimpleNamespace(cookies=AsyncMock(return_value=[]))
+    seen = []
+
+    async def scrape(url, depth, context, *args):
+        seen.append(context)
+
+    state = SimpleNamespace(
+        _active_ops=0,
+        config=SimpleNamespace(parallel_pages=1, browser_lifecycle=BrowserLifecycle.PERSISTENT),
+        logger=Mock(),
+        _ensure_context=AsyncMock(side_effect=[dead, alive]),
+        _scrape_url_with_depth=scrape,
+    )
+    request = WebScrapingRequest(links=[MediaLink(url="https://example.test/")], max_pages=1)
+    assert await PlaywrightScraperAgent._do_scrape(state, request, None) == ([], [])
+    assert seen == [alive] and state._active_ops == 0
+    assert state._ensure_context.await_args_list[1].kwargs == {"force": True}
 
 
 @pytest.mark.asyncio
@@ -127,7 +165,7 @@ async def test_crawl_filters_visited_and_unsupported_links_before_page_cap():
 
     async def page(url, *args):
         fetched.append(url)
-        return MediaLink(url=url), [root, root + "download.pdf", child, child] if url == root else [], None
+        return MediaLink(url=url), [root, root + "download.zip", child, child] if url == root else [], None
 
     state._scrape_page = page
     state._scrape_url_with_depth = MethodType(PlaywrightScraperAgent._scrape_url_with_depth, state)
@@ -195,8 +233,7 @@ async def test_idle_cleanup_does_not_hold_successful_result():
 
     from rustic_ai.playwright.agent import BrowserLifecycle
 
-    context = SimpleNamespace(close=AsyncMock())
-    browser = SimpleNamespace(new_context=AsyncMock(return_value=context))
+    context = SimpleNamespace(close=AsyncMock(), cookies=AsyncMock(return_value=[]))
     state = SimpleNamespace(
         _active_ops=0,
         _idle_cleanup_task=None,
@@ -204,7 +241,7 @@ async def test_idle_cleanup_does_not_hold_successful_result():
             parallel_pages=1, browser_lifecycle=BrowserLifecycle.IDLE_TIMEOUT, browser_idle_timeout_s=0.2
         ),
         logger=Mock(),
-        _ensure_browser=AsyncMock(return_value=browser),
+        _ensure_context=AsyncMock(return_value=context),
         _scrape_url_with_depth=AsyncMock(),
         _cleanup=AsyncMock(),
     )
@@ -276,13 +313,12 @@ async def test_idle_expiry_during_new_request_and_renewal_shutdown_leave_no_clea
     timers: list[tuple[asyncio.Task, asyncio.Event]] = []
     timer_ready: asyncio.Queue[asyncio.Event] = asyncio.Queue()
     request_started, finish_request = asyncio.Event(), asyncio.Event()
-    context = SimpleNamespace(close=AsyncMock())
-    browser = SimpleNamespace(new_context=AsyncMock(return_value=context), close=AsyncMock())
+    browser = SimpleNamespace(close=AsyncMock(), cookies=AsyncMock(return_value=[]))
     driver = SimpleNamespace(stop=AsyncMock())
     state = SimpleNamespace(
         _active_ops=0,
         _browser_lock=asyncio.Lock(),
-        _browser=browser,
+        _context=browser,
         _playwright=driver,
         _initialized=True,
         _idle_cleanup_task=None,
@@ -290,7 +326,7 @@ async def test_idle_expiry_during_new_request_and_renewal_shutdown_leave_no_clea
             parallel_pages=1, browser_lifecycle=BrowserLifecycle.IDLE_TIMEOUT, browser_idle_timeout_s=999
         ),
         logger=Mock(),
-        _ensure_browser=AsyncMock(return_value=browser),
+        _ensure_context=AsyncMock(return_value=browser),
     )
 
     async def timer_sleep(duration):
@@ -309,6 +345,7 @@ async def test_idle_expiry_during_new_request_and_renewal_shutdown_leave_no_clea
 
     state._scrape_url_with_depth = scrape
     state._cleanup = MethodType(PlaywrightScraperAgent._cleanup, state)
+    state._close_owned = MethodType(PlaywrightScraperAgent._close_owned, state)
     state._cleanup_after_idle = MethodType(PlaywrightScraperAgent._cleanup_after_idle, state)
     monkeypatch.setattr(asyncio, "sleep", timer_sleep)
 
@@ -357,3 +394,82 @@ async def test_idle_expiry_during_new_request_and_renewal_shutdown_leave_no_clea
         if pending is not None:
             pending.cancel()
             await asyncio.gather(pending, return_exceptions=True)
+
+
+PDF_BYTES = b"%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\ntrailer << /Root 1 0 R >>\n%%EOF\n"
+
+
+@pytest.mark.asyncio
+async def test_a_pdf_is_saved_by_its_content_type_whatever_its_url(tmp_path):
+    """A link that serves a PDF, at a URL with no .pdf in it, is saved as the PDF and listed as an
+    application/pdf MediaLink; HTML pages are scraped as before, and an oversized PDF is an error."""
+
+    class Server(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path.startswith("/paper"):
+                body, kind = PDF_BYTES, "application/pdf"
+            elif self.path == "/big.pdf":
+                body, kind = PDF_BYTES * 100, "application/pdf"
+            else:
+                body, kind = b"<title>Article</title><p>Harbor 42000</p>", "text/html"
+            self.send_response(200)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Server)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    agent, _ = wrap_agent_for_testing(
+        AgentBuilder(PlaywrightScraperAgent)
+        .set_id("browser")
+        .set_name("Browser")
+        .set_description("Local crawler")
+        .set_properties({"browser_lifecycle": "per_request", "max_document_bytes": 1000})
+        .build_spec(),
+        {
+            "filesystem": DependencySpec(
+                class_name="rustic_ai.core.guild.agent_ext.depends.filesystem.FileSystemResolver",
+                properties={"path_base": str(tmp_path), "protocol": "file", "storage_options": {"auto_mkdir": True}},
+            )
+        },
+    )
+    fs = agent._dependency_resolvers["filesystem"].get_or_resolve(agent.get_organization(), agent.guild_id, None)
+    base = f"http://127.0.0.1:{server.server_port}"
+    try:
+        request = WebScrapingRequest(
+            id="batch-1",
+            links=[
+                MediaLink(url=f"{base}/paper?id=7"),
+                MediaLink(url=f"{base}/article"),
+                MediaLink(url=f"{base}/big.pdf"),
+            ],
+            output_format="text/markdown",
+        )
+        docs, errors = await asyncio.to_thread(agent._run_in_playwright_loop, agent._do_scrape(request, fs))
+        by_type = {doc.mimetype: doc for doc in docs}
+        assert set(by_type) == {"application/pdf", "text/markdown"}
+        pdf = by_type["application/pdf"]
+        assert pdf.name.endswith(".pdf") and pdf.on_filesystem
+        assert pdf.metadata["request_id"] == "batch-1"
+        assert pdf.metadata["source_uri"] == f"{base}/paper?id=7"
+        assert fs.cat_file(pdf.url.removeprefix("file:///")) == PDF_BYTES
+        assert [error.error_type for error in errors] == ["DOCUMENT_TOO_LARGE"]
+    finally:
+        agent.on_shutdown()
+        server.shutdown()
+        server.server_close()
+        thread.join(5)
+
+
+def test_document_mimetype_reads_the_content_type():
+    from rustic_ai.playwright.agent import document_mimetype
+
+    assert document_mimetype("application/pdf") == "application/pdf"
+    assert document_mimetype("Application/PDF; charset=binary") == "application/pdf"
+    assert document_mimetype("text/html; charset=utf-8") is None
+    assert document_mimetype(None) is None

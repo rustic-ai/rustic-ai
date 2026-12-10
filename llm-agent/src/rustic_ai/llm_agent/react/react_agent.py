@@ -17,8 +17,10 @@ from pydantic import (
     model_validator,
 )
 
-from rustic_ai.core.guild.agent_ext.depends.llm.credentials import report_rejected_credentials
 from rustic_ai.core.guild.agent import Agent, ProcessContext, processor
+from rustic_ai.core.guild.agent_ext.depends.llm.credentials import (
+    report_rejected_credentials,
+)
 from rustic_ai.core.guild.agent_ext.depends.llm.llm import LLM
 from rustic_ai.core.guild.agent_ext.depends.llm.models import (
     AssistantMessage,
@@ -45,7 +47,11 @@ from rustic_ai.llm_agent.completion_controllers import (
     CompletionControllerError,
 )
 from rustic_ai.llm_agent.llm_agent_conf import Models
-from rustic_ai.llm_agent.llm_agent_helper import LLMAgentHelper
+from rustic_ai.llm_agent.llm_agent_helper import (
+    LLMAgentHelper,
+    completion_controller_error,
+    response_code_for_status,
+)
 from rustic_ai.llm_agent.llm_plugin_mixin import LLMPluginMixin, build_plugins
 from rustic_ai.llm_agent.plugins.llm_call_wrapper import LLMCallWrapper
 from rustic_ai.llm_agent.plugins.request_preprocessor import RequestPreprocessor
@@ -385,9 +391,8 @@ class ReActAgent(Agent[ReActAgentConfigT], Generic[ReActAgentConfigT]):
         except CompletionControllerError as e:
             logger.warning("Completion controller rejected ReAct provider output: %s", e)
             ctx.send_error(
-                ChatCompletionError(
-                    status_code=ResponseCodes.RESPONSE_PROCESSING_ERROR,
-                    message="The model response could not be completed reliably.",
+                completion_controller_error(
+                    e,
                     model=str(self.config.model) if self.config.model else self.name,
                     request_messages=list(request.messages),
                 )
@@ -409,7 +414,7 @@ class ReActAgent(Agent[ReActAgentConfigT], Generic[ReActAgentConfigT]):
             logger.error("Provider error in ReAct loop: %s", e, exc_info=True)
             report_rejected_credentials(ctx, e.status_code, e.message, dependency_key="llm")
             error = ChatCompletionError(
-                status_code=ResponseCodes(e.status_code),
+                status_code=response_code_for_status(e.status_code),
                 message=e.message,
                 response=e.response.text if e.response else None,
                 model=str(self.config.model) if self.config.model else self.name,
@@ -485,8 +490,10 @@ class ReActAgent(Agent[ReActAgentConfigT], Generic[ReActAgentConfigT]):
         skill_specs = self.config.toolset.get_skill_specs() if self.config.tool_disclosure == "skills" else []
         self._validate_skill_specs(self.config.toolset, skill_specs)
         skill_mode = bool(skill_specs)
-        initial_messages: List[DiscriminatedLLMMessage] = list(incoming_system_messages)
-        initial_messages.append(SystemMessage(content=self._get_system_prompt()))
+        # The agent's own prompt comes first, then the incoming system messages;
+        # preprocessors add theirs after these, and all are merged into one below.
+        initial_messages: List[DiscriminatedLLMMessage] = [SystemMessage(content=self._get_system_prompt())]
+        initial_messages.extend(incoming_system_messages)
         initial_messages.append(UserMessage(content=user_query))
         initial_tools = (
             [self._skill_selector_spec(skill_specs).chat_tool]
@@ -499,7 +506,7 @@ class ReActAgent(Agent[ReActAgentConfigT], Generic[ReActAgentConfigT]):
             temperature=incoming_request.temperature or self.config.temperature,
             max_tokens=incoming_request.max_tokens or self.config.max_tokens,
         )
-        prepared_request = self._preprocess_if_needed(ctx, llm, initial_request)
+        prepared_request = LLMAgentHelper.merge_system_messages(self._preprocess_if_needed(ctx, llm, initial_request))
         state = _ReActLoopState(
             messages=list(prepared_request.messages),
             tools=prepared_request.tools,
@@ -531,6 +538,9 @@ class ReActAgent(Agent[ReActAgentConfigT], Generic[ReActAgentConfigT]):
             }
             iteration_request = self._build_react_iteration_request(state)
             iteration_request = self._preprocess_iteration_if_needed(ctx, llm, iteration_request, iteration)
+            # One leading system message on every call. No dedupe: the loop
+            # repeats tool calls and their results on purpose.
+            iteration_request = LLMAgentHelper.merge_system_messages(iteration_request)
             response = self._call_llm_direct(llm, iteration_request)
             if self.config.completion_controller and (
                 len(response.choices) != 1 or not response.choices[0].message.tool_calls
@@ -1278,7 +1288,7 @@ class ReActAgent(Agent[ReActAgentConfigT], Generic[ReActAgentConfigT]):
         request: ChatCompletionRequest,
     ) -> ChatCompletionResponse:
         """
-        Call the LLM with a pre-built request.
+        Call the LLM with a pre-built request, its system messages merged into one.
 
         Args:
             llm: The LLM to use.
@@ -1287,7 +1297,7 @@ class ReActAgent(Agent[ReActAgentConfigT], Generic[ReActAgentConfigT]):
         Returns:
             ChatCompletionResponse on success.
         """
-        return llm.completion(request, self.config.model)
+        return llm.completion(LLMAgentHelper.merge_system_messages(request), self.config.model)
 
     @staticmethod
     def _structured_tool_error(code: str, message: str) -> str:

@@ -9,6 +9,8 @@ from rustic_ai.serpapi.local_browser import (
     BrowserOptions,
     LocalBrowser,
     ProfileInUseError,
+    default_profile_root,
+    legacy_profile_root,
     resolve_profile_dir,
 )
 
@@ -98,3 +100,126 @@ def test_profile_dirs(tmp_path):
     assert resolve_profile_dir(str(tmp_path), None) == str(tmp_path / "chromium")
     assert resolve_profile_dir(str(tmp_path), "chrome", "agent1") == str(tmp_path / "chrome-agent1")
     assert (tmp_path / "chrome-agent1").is_dir()
+
+
+class TestDefaultProfile:
+    @pytest.fixture(autouse=True)
+    def home(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HOME", str(tmp_path))
+        return tmp_path
+
+    @staticmethod
+    def make_legacy_profile(home, marker="old"):
+        profile = home / ".rustic_ai" / "local_serp" / "profile" / "chrome"
+        profile.mkdir(parents=True)
+        (profile / "Cookies").write_text(marker)
+        return profile
+
+    def test_default_folder(self, home):
+        assert default_profile_root() == str(home / ".rustic_ai" / "rustic_assistant" / "search")
+        assert legacy_profile_root() == str(home / ".rustic_ai" / "local_serp" / "profile")
+        assert resolve_profile_dir(None, "chrome") == str(
+            home / ".rustic_ai" / "rustic_assistant" / "search" / "chrome"
+        )
+
+    def test_old_profile_moved_once(self, home, caplog):
+        self.make_legacy_profile(home)
+        with caplog.at_level(logging.INFO):
+            path = resolve_profile_dir(None, "chrome")
+
+        assert (home / ".rustic_ai" / "rustic_assistant" / "search" / "chrome" / "Cookies").read_text() == "old"
+        assert path == str(home / ".rustic_ai" / "rustic_assistant" / "search" / "chrome")
+        assert not (home / ".rustic_ai" / "local_serp" / "profile").exists()
+        assert "Moved the search browser profile" in caplog.text
+
+        # A later old folder (say, an older version run again) is never moved over the new one.
+        self.make_legacy_profile(home, marker="older")
+        resolve_profile_dir(None, "chrome")
+        assert (home / ".rustic_ai" / "rustic_assistant" / "search" / "chrome" / "Cookies").read_text() == "old"
+        assert (home / ".rustic_ai" / "local_serp" / "profile" / "chrome" / "Cookies").read_text() == "older"
+
+    def test_existing_new_folder_is_not_overwritten(self, home, caplog):
+        self.make_legacy_profile(home)
+        new = home / ".rustic_ai" / "rustic_assistant" / "search" / "chrome"
+        new.mkdir(parents=True)
+        (new / "Cookies").write_text("new")
+        with caplog.at_level(logging.INFO):
+            resolve_profile_dir(None, "chrome")
+
+        assert (new / "Cookies").read_text() == "new"
+        assert (home / ".rustic_ai" / "local_serp" / "profile" / "chrome" / "Cookies").read_text() == "old"
+        assert "already exists" in caplog.text
+
+    def test_failed_move_uses_a_new_empty_folder(self, home, caplog):
+        self.make_legacy_profile(home)
+        with patch("rustic_ai.serpapi.local_browser.shutil.move", side_effect=OSError("denied")):
+            with caplog.at_level(logging.WARNING):
+                path = resolve_profile_dir(None, "chrome")
+
+        assert path == str(home / ".rustic_ai" / "rustic_assistant" / "search" / "chrome")
+        assert list((home / ".rustic_ai" / "rustic_assistant" / "search" / "chrome").iterdir()) == []
+        assert (home / ".rustic_ai" / "local_serp" / "profile" / "chrome" / "Cookies").read_text() == "old"
+        assert "Could not move" in caplog.text
+
+    def test_failed_rename_puts_the_old_profile_back(self, home):
+        self.make_legacy_profile(home)
+        with patch("rustic_ai.serpapi.local_browser.os.rename", side_effect=OSError("denied")):
+            resolve_profile_dir(None, "chrome")
+
+        assert (home / ".rustic_ai" / "local_serp" / "profile" / "chrome" / "Cookies").read_text() == "old"
+        assert not any(p.name.startswith("search.moving") for p in (home / ".rustic_ai" / "rustic_assistant").iterdir())
+
+    def test_no_move_when_user_data_dir_is_set(self, home, tmp_path_factory):
+        self.make_legacy_profile(home)
+        root = tmp_path_factory.mktemp("custom")
+        assert resolve_profile_dir(str(root), "chrome") == str(root / "chrome")
+
+        assert (home / ".rustic_ai" / "local_serp" / "profile" / "chrome" / "Cookies").read_text() == "old"
+        assert not (home / ".rustic_ai" / "rustic_assistant").exists()
+
+    def test_browser_launch_moves_the_old_profile(self, home):
+        self.make_legacy_profile(home)
+        calls = launch(LocalBrowser(BrowserOptions(), LOGGER))
+
+        assert calls[0].args[0] == str(home / ".rustic_ai" / "rustic_assistant" / "search" / "chrome")
+        assert (home / ".rustic_ai" / "rustic_assistant" / "search" / "chrome" / "Cookies").read_text() == "old"
+
+
+class TestTabs:
+    def test_tabs_asking_at_once_launch_one_browser(self):
+        browser = LocalBrowser(BrowserOptions(), LOGGER)
+        launches = []
+
+        async def launch():
+            launches.append(1)
+            await asyncio.sleep(0.01)  # other callers arrive while the browser is starting
+            return MagicMock()
+
+        async def ask_three_times():
+            with patch.object(browser, "_launch", launch):
+                return await asyncio.gather(*(browser._ensure_context() for _ in range(3)))
+
+        contexts = asyncio.run(ask_three_times())
+        assert len(launches) == 1
+        assert contexts[0] is contexts[1] is contexts[2]
+
+    def test_each_named_tab_has_its_own_page_and_the_main_tab_is_kept(self):
+        browser = LocalBrowser(BrowserOptions(), LOGGER)
+        main = MagicMock(is_closed=MagicMock(return_value=False))
+        opened = []
+
+        async def new_page():
+            page = MagicMock(is_closed=MagicMock(return_value=False))
+            opened.append(page)
+            return page
+
+        context = MagicMock(pages=[main], new_page=new_page)
+
+        async def pages():
+            with patch.object(browser, "_ensure_context", AsyncMock(return_value=context)):
+                return [await browser.page("google"), await browser.page("bing"), await browser.page("google")]
+
+        google, bing, google_again = asyncio.run(pages())
+        assert google is google_again and google is not bing
+        assert opened == [google, bing]
+        assert browser._page is main

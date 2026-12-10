@@ -94,8 +94,12 @@ async def acquire_document_source(
     ), len(data)
 
 
+class MessageTooLong(ValueError):
+    """The message text is longer than the caller accepts."""
+
+
 def normalize_showcase_input(
-    payload: JsonDict, format: str, *, allow_images: bool = False
+    payload: JsonDict, format: str, *, allow_images: bool = False, max_text_characters: int = 4000
 ) -> tuple[str | None, list[dict]]:
     images = []
     if format.endswith("FilesWithTextFormat"):
@@ -115,8 +119,10 @@ def normalize_showcase_input(
             text, attachments = content, []
         elif isinstance(content, list) and len(content) <= 64:
             texts = [part["text"] for part in content if isinstance(part, dict) and part.get("type") == "text"]
-            if any(not isinstance(value, str) for value in texts) or sum(map(len, texts)) > 4000:
+            if any(not isinstance(value, str) for value in texts):
                 raise ValueError("Invalid instruction")
+            if sum(map(len, texts)) > max_text_characters:
+                raise MessageTooLong("Message too long")
             text = "\n".join(texts)
             attachments = [
                 part for part in content if isinstance(part, dict) and part.get("type") in {"file_url", "file"}
@@ -130,9 +136,10 @@ def normalize_showcase_input(
                 raise ValueError("Unsupported input part")
         else:
             raise ValueError("Invalid user content")
+    if isinstance(text, str) and len(text) > max_text_characters:
+        raise MessageTooLong("Message too long")
     if (
         not isinstance(text, str)
-        or len(text) > 4000
         or not isinstance(attachments, list)
         or len(attachments) > 32
         or any(not isinstance(part, dict) for part in attachments)

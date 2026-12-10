@@ -32,16 +32,19 @@ EMBEDDINGS_KEY = "embeddings"
 """The key a vector store injects its embeddings under, and so the key a
 splitter reads the embeddings model's input limit from by default."""
 
-CHARS_PER_TOKEN = 3
+CHARS_PER_TOKEN = 1
 """Characters a chunk may hold per token the embeddings model takes, for a
-splitter that counts characters. English prose and code run four to five
-characters a token, so three leaves room. Text in scripts such as Chinese or
-Japanese runs nearer one character a token: a splitter for it should count
-tokens instead."""
+splitter that counts characters. English prose runs four to five characters
+a token, but text the model's tokenizer breaks up finely runs near one: web
+pages full of links, identifiers, numbers, and scripts such as Chinese or
+Japanese. Tokenizers rarely make more than one token of a character, so one
+keeps any text within the limit. It only matters for models with small
+limits: a 512-token model gets chunks of 504 characters, while an 8191-token
+one keeps a 1000-character chunk size. A splitter that counts tokens with the
+model's own tokenizer can be exact instead."""
 
 SPECIAL_TOKENS = 8
-"""Tokens left for the markers an embeddings model adds to each input, for a
-splitter that counts tokens."""
+"""Tokens left for the markers an embeddings model adds to each input."""
 
 logger = logging.getLogger(__name__)
 
@@ -77,10 +80,9 @@ def fit_chunk_size(
     """
     if not max_input_tokens or max_input_tokens < 1:
         return ChunkSize(chunk_size, chunk_overlap)
-    if counts_tokens:
-        limit = max(1, max_input_tokens - SPECIAL_TOKENS)
-    else:
-        limit = max_input_tokens * CHARS_PER_TOKEN
+    limit = max(1, max_input_tokens - SPECIAL_TOKENS)
+    if not counts_tokens:
+        limit *= CHARS_PER_TOKEN
     if chunk_size <= limit:
         return ChunkSize(chunk_size, chunk_overlap)
     overlap = chunk_overlap * limit // chunk_size
