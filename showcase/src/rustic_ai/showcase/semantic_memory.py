@@ -292,7 +292,11 @@ class SemanticMemoryAssistantCoordinatorAgent(Agent[SemanticMemoryAssistantConfi
             if action.error:
                 ctx.send_error(action.payload)
             else:
-                ctx.send(action.payload, forwarding=True)
+                # Each stage carries the user's identity on to the agents it calls.
+                # The answer does not: the chat shows a forwarded message under
+                # its on_behalf_of, which would name the user as the answer's sender.
+                # A route that needs the identity (sma.outcomes) marks it forwarded.
+                ctx.send(action.payload, forwarding=action.stage != "terminal")
 
     def _reply(self, ctx: ProcessContext, stage: str, sender: str) -> _Turn | None:
         context = ctx.get_context()

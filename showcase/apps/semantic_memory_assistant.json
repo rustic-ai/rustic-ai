@@ -425,7 +425,6 @@
           "destination": {
             "topics": "user_message_broadcast"
           },
-          "mark_forwarded": true,
           "route_times": -1,
           "process_status": "completed",
           "transformer": {
@@ -453,7 +452,6 @@
           "destination": {
             "topics": "user_message_broadcast"
           },
-          "mark_forwarded": true,
           "route_times": -1,
           "process_status": "error",
           "transformer": {

@@ -223,7 +223,15 @@ def native(assistant):
 def test_private_memory_original_identity_and_replay(launch, engine):
     guild, coord, assistant, caller, llm, _, _ = launch(engine=engine)
     inner = send(guild, caller, "I prefer tea to coffee")
-    assert outcome(caller).process_status == "completed"
+    answer = outcome(caller)
+    assert answer.process_status == "completed"
+    # The chat shows a forwarded message under its on_behalf_of: the answer is
+    # the coordinator's, so it is not forwarded on the user's behalf.
+    assert answer.forward_header is None
+    assert answer.sender.id == "semantic_memory_coordinator"
+    # The outcomes topic still carries the user's identity.
+    traced = wait(lambda: [m for m in instance(guild, "trace").get_messages() if m.topics == "sma.outcomes"])
+    assert traced[-1].forward_header.on_behalf_of.id == "upa-one"
     record = native(assistant).data.message_sync(f"rustic-memory:user_assertion:{inner.id}:user")
     assert record.content.endswith("I prefer tea to coffee")
     send(guild, caller, "What drink do I prefer?")
