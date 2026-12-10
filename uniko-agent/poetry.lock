@@ -730,6 +730,24 @@ files = [
 ]
 
 [[package]]
+name = "firecrawl-anydoc"
+version = "0.2.5"
+description = "Convert documents (doc, docx, odt, rtf, epub, pdf, presentations, spreadsheets, csv) to GitHub-Flavored Markdown"
+optional = false
+python-versions = ">=3.10"
+groups = ["main"]
+files = [
+    {file = "firecrawl_anydoc-0.2.5-cp310-abi3-macosx_10_12_x86_64.whl", hash = "sha256:736d0191e3a9aee4994876781e10993976364ea45776a4c66188423e34ac3e59"},
+    {file = "firecrawl_anydoc-0.2.5-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:ae64ddc76da8a715949fd0bac229a5b72b5ffcf4ff171f1ee2e79b6dfeb98b55"},
+    {file = "firecrawl_anydoc-0.2.5-cp310-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:2c08f107d45887f6c0fb011261219c6084f874cd8abbb51b4994e5e0f275a4f2"},
+    {file = "firecrawl_anydoc-0.2.5-cp310-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:30e1c466f81851e0807c6e87b1e0e17d5e53ec8f4c4c6f166ef2e619f601bfe7"},
+    {file = "firecrawl_anydoc-0.2.5-cp310-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:2abf1ed7fcf0e6172a02c48b9d10c95e9c305a866b06dae722748763b071d70e"},
+    {file = "firecrawl_anydoc-0.2.5-cp310-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:97550c91815530f481b5867465b1a86387711ae0c85fc822d77e9f5879f2421f"},
+    {file = "firecrawl_anydoc-0.2.5-cp310-abi3-win_amd64.whl", hash = "sha256:1b4db5b51ffc7e9d115841c421107ba51039379b12e69c1b66572cb6213aced1"},
+    {file = "firecrawl_anydoc-0.2.5.tar.gz", hash = "sha256:7d8ea818c8c781b08fb47695ca5a7956fc666b28b1b0352d2e3d669991afde5a"},
+]
+
+[[package]]
 name = "flake8"
 version = "7.5.0"
 description = "the modular source code checker: pep8 pyflakes and co"
@@ -3140,7 +3158,7 @@ url = "../core"
 
 [[package]]
 name = "rusticai-llm-agent"
-version = "1.5.1"
+version = "1.6.0"
 description = "A complete set of LLM agents"
 optional = false
 python-versions = ">=3.13,<3.14"
@@ -3881,4 +3899,4 @@ propcache = ">=0.2.1"
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.13,<3.14"
-content-hash = "485448af33e50d57f4cee1e319086fa219b63605bad7a334ceb15d8c63a3589f"
+content-hash = "0c0250a13c6da640d3fba60d0815b9a0f0dd251ce2a8b1a275073767655942d0"

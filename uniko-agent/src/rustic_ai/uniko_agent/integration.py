@@ -5,10 +5,13 @@ import base64
 import binascii
 from contextlib import asynccontextmanager
 from functools import lru_cache
+import hashlib
 import mimetypes
+import os
 import threading
 from typing import Any
 
+import anydoc
 import tiktoken
 from uniko import IngestSource, Scope, Turn, Viewer
 
@@ -33,6 +36,62 @@ MIME_ALIASES = {
 
 def mime_type(value: str | None, path: str | None = None) -> str:
     return MIME_ALIASES.get(value or "", value) or mimetypes.guess_type(path or "")[0] or "text/plain"
+
+
+# Formats anydoc turns into Markdown here. PDFs stay with uniko's reader, which keeps page
+# addresses and reports scanned pages; CSV stays with its structured chunker.
+CONVERTED_FORMATS = {"doc", "docx", "odt", "ppt", "pptx", "rtf", "epub", "xlsx", "ods", "odp"}
+
+
+class UnreadableDocument(ValueError):
+    """A file that is neither text nor a format uniko or anydoc can read."""
+
+
+def _read_natively(mime: str) -> bool:
+    """Whether uniko has a reader of its own for this type (`modality_for_mime` in uniko-pipes)."""
+    kind, _, subtype = mime.partition("/")
+    return (
+        kind in {"text", "image", "audio", "video"}
+        or mime in {"application/pdf", "application/json", "application/x-ndjson", "application/xhtml+xml"}
+        or mime in {"application/javascript", "application/typescript"}
+        or subtype.endswith("+json")
+    )
+
+
+def _is_text(data: bytes) -> bool:
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
+async def _document_source(data: bytes, mime: str, hint: str | None) -> IngestSource:
+    """The source uniko ingests for these bytes: Markdown converted locally by anydoc for documents
+    uniko can't read (Word, PowerPoint, Excel, OpenDocument, RTF, EPUB), the bytes otherwise.
+
+    anydoc's hosted OCR is never used: no document leaves the host."""
+    detected = anydoc.format_from_bytes(data)
+    if detected == "pdf":
+        return IngestSource.from_bytes(data).with_mime("application/pdf")
+    if detected not in CONVERTED_FORMATS and not _read_natively(mime):
+        extension = os.path.splitext((hint or "").split("?", 1)[0])[1]
+        named = anydoc.format_from_extension(extension) if extension else None
+        detected = named if named in CONVERTED_FORMATS else None
+    if detected in CONVERTED_FORMATS:
+        name = os.path.basename(hint or "") or "the file"
+        try:
+            markdown = await asyncio.to_thread(anydoc.to_markdown_bytes, data, detected)
+        except anydoc.EncryptedError as exc:
+            raise UnreadableDocument(f"{name} is password-protected") from exc
+        except anydoc.ConvertError as exc:
+            raise UnreadableDocument(f"{name} could not be read as {detected}") from exc
+        if not markdown.strip():
+            raise UnreadableDocument(f"{name} has no text")
+        return IngestSource.from_text(markdown).with_mime("text/markdown")
+    if _read_natively(mime) or _is_text(data):
+        return IngestSource.from_bytes(data).with_mime(mime if _read_natively(mime) else "text/plain")
+    raise UnreadableDocument(f"{os.path.basename(hint or '') or 'The file'} is not a format that can be read")
 
 
 @lru_cache(maxsize=1)
@@ -146,8 +205,12 @@ async def build_source(
         if spec.media_link
         else None
     )
+    if spec.source_id and not spec.revision_id:
+        # A source re-read under the same source_id (a page scraped again) is a new revision: uniko
+        # then recalls only the newest, instead of the old and new versions side by side.
+        spec = spec.model_copy(update={"revision_id": hashlib.sha256(data).hexdigest()})
     mime = spec.mime_type or (spec.media_link.mimetype if spec.media_link else None)
-    builder = IngestSource.from_bytes(data).with_mime(mime_type(mime, hint))
+    builder = await _document_source(data, mime_type(mime, hint), hint)
     if hint:
         builder = builder.with_path(hint)
     if spec.id:

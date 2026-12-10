@@ -244,6 +244,25 @@ Attachments use the same source model. MIME types and path hints reach native
 extractors. Limits apply before writes, including bounded sync/async filesystem
 reads. Host paths and remote URLs are rejected as ingestion sources.
 
+### Document formats
+
+uniko reads PDFs, text, Markdown, HTML, CSV, JSON and code itself, and images,
+audio and video through extractors the host registers. Word (.doc, .docx),
+PowerPoint, Excel, OpenDocument, RTF and EPUB files are converted to Markdown
+locally with [anydoc](https://github.com/firecrawl/anydoc) before ingest. The
+format is read from the bytes, with the file's extension as a fallback, so
+uploads labelled `application/octet-stream` convert too. anydoc's hosted OCR is
+never used: no document leaves the host.
+
+A file that is none of these, and isn't valid UTF-8 text, is refused with
+`UnreadableDocument` naming the file, as is a password-protected or malformed
+document. Before, such bytes were stored as lossy-decoded text. Scanned PDFs
+still go to uniko, which needs OCR enabled to read them.
+
+When a source has a `source_id` and no `revision_id`, the SHA-256 of its bytes
+becomes the revision, so a page read again under the same `source_id` replaces
+the earlier version in recall instead of appearing beside it.
+
 New writes carry native category, logical `source_id` and store-unique
 `revision_id`. Visibility is supported on turns; Uniko 0.6.0 does not expose
 visibility on document inputs, so explicit document visibility is rejected.

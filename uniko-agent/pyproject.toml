@@ -17,6 +17,7 @@ dependencies = [
     "tiktoken>=0.14.0,<1.0.0",
     "jsonschema>=4.26.0,<5.0.0",
     "PyYAML>=6.0.4,<7.0.0",
+    "firecrawl-anydoc (>=0.2.5,<0.3.0)",
 ]
 urls = { Homepage = "https://www.rustic.ai/", Repository = "https://github.com/dragonscale-ai/rustic-ai", "Rustic AI Core" = "https://pypi.org/project/rusticai-core/" }
 
