@@ -10,9 +10,14 @@ from pydantic import (
     SerializationInfo,
     computed_field,
     field_serializer,
+    field_validator,
 )
 
-from rustic_ai.core.agents.system.launch import AgentLaunchFailure
+from rustic_ai.core.agents.system.launch import (
+    AgentLaunchFailure,
+    AgentLaunchPhase,
+    PreparingStage,
+)
 from rustic_ai.core.guild import agent
 from rustic_ai.core.guild.dsl import GuildTopics
 from rustic_ai.core.utils.basic_class_utils import get_qualified_class_name
@@ -47,6 +52,30 @@ class Heartbeat(BaseModel):
     launch_id: Optional[str] = None
     # Set by the guild manager when the agent's launch failed or is being retried.
     failure: Optional[AgentLaunchFailure] = None
+    # Set by the guild manager while the agent is launching: the launch's phase, when it began (the
+    # manager's clock), and for ``preparing`` what it is doing. An agent's own heartbeat has none.
+    launch_phase: Optional[AgentLaunchPhase] = None
+    phase_since: Optional[UtcDatetime] = None
+    preparing_stage: Optional[PreparingStage] = None
+
+    @field_validator("launch_phase", mode="before")
+    @classmethod
+    def _read_phase(cls, value: object) -> object:
+        # A phase a later runtime adds is unknown here: the heartbeat still reads.
+        if isinstance(value, str) and value not in AgentLaunchPhase._value2member_map_:
+            return None
+        return value
+
+    @field_validator("preparing_stage", mode="before")
+    @classmethod
+    def _read_stage(cls, value: object) -> object:
+        if isinstance(value, str) and value not in PreparingStage._value2member_map_:
+            return None
+        return value
+
+    @field_serializer("phase_since")
+    def serialize_phase_since(self, v: Optional[datetime], info: SerializationInfo) -> Optional[str]:
+        return v.isoformat() if v is not None else None
 
     @field_serializer("checktime")
     def serialize_checktime(self, v: datetime, info: SerializationInfo) -> str:
@@ -62,6 +91,13 @@ class AgentsHealthReport(BaseModel):
     # Agents that belong to one user (their proxies). Each user's client checks its own; one user's
     # proxy doesn't decide the guild's health for everyone.
     user_agents: List[str] = Field(default_factory=list)
+    # When the manager built the report, by its own clock: every time in the report is measured
+    # against it, never against the reader's clock.
+    generated_at: Optional[UtcDatetime] = None
+
+    @field_serializer("generated_at")
+    def serialize_generated_at(self, v: Optional[datetime], info: SerializationInfo) -> Optional[str]:
+        return v.isoformat() if v is not None else None
 
     @computed_field  # type: ignore[misc]
     @property

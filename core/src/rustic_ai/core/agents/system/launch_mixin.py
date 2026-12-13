@@ -21,6 +21,7 @@ from rustic_ai.core.agents.system.launch import (
     AgentLaunchResult,
     CredentialNeed,
     LaunchDeadlineCheck,
+    LaunchFailureCause,
     LaunchFailureReason,
     RetryAgentLaunchRequest,
     RetryAgentLaunchResponse,
@@ -47,7 +48,7 @@ from rustic_ai.core.guild.agent_ext.mixins.health import (
 )
 from rustic_ai.core.guild.builders import AgentBuilder, GuildBuilder
 from rustic_ai.core.guild.dsl import AgentSpec, GuildSpec, GuildTopics
-from rustic_ai.core.guild.execution.agent_wrapper import classify_launch_failure
+from rustic_ai.core.guild.execution.agent_wrapper import classify_launch_error
 from rustic_ai.core.guild.metastore.models import AgentStatus, GuildStatus
 from rustic_ai.core.messaging.core.message import Message
 from rustic_ai.core.state.models import (
@@ -278,7 +279,7 @@ class GuildLaunchMixin:
                     return False
                 self.guild.launch_agent(agent_spec, launch_id=launch_id)
         except Exception as error:
-            reason = classify_launch_failure(error)
+            reason, cause = classify_launch_error(error)
             logging.error(f"Agent {agent_spec.id} failed to launch ({reason.value}): {error}")
             # The wrapper usually reported this already; the tracker applies it once.
             self._apply_failure(
@@ -287,6 +288,7 @@ class GuildLaunchMixin:
                 launch_id,
                 reason,
                 f"{agent_spec.name} could not start: {type(error).__name__}: {error}",
+                cause=cause,
             )
             return False
         live = self.guild.execution_engine.current_launch_id(self.guild_id, agent_spec.id)
@@ -304,6 +306,7 @@ class GuildLaunchMixin:
         reason: LaunchFailureReason,
         message: str,
         missing_credentials: Iterable[CredentialNeed] = (),
+        cause: Optional[LaunchFailureCause] = None,
     ) -> None:
         self._apply_launch_event(
             ctx,
@@ -313,6 +316,7 @@ class GuildLaunchMixin:
                 launch_id=launch_id,
                 phase=AgentLaunchPhase.FAILED,
                 reason=reason,
+                cause=cause,
                 terminal=True,
                 message=message[:500],
                 missing_credentials=list(missing_credentials),
@@ -440,6 +444,7 @@ class GuildLaunchMixin:
         return AgentsHealthReport(
             agents={k: Heartbeat.model_validate(v) for k, v in state.items()},
             user_agents=self._user_agent_ids(state.keys()),
+            generated_at=utc_now(),
         )
 
     def _record(self, ctx: Optional[ProcessContext], agent_id: str, heartbeat: Heartbeat) -> None:

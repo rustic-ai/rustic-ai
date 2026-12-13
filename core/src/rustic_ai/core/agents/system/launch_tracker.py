@@ -15,6 +15,7 @@ from rustic_ai.core.agents.system.launch import (
     AgentLaunchPhase,
     CredentialNeed,
     LaunchFailureReason,
+    PreparingStage,
     new_launch_id,
 )
 from rustic_ai.core.guild.agent_ext.mixins.health import Heartbeat, HeartbeatStatus
@@ -36,6 +37,21 @@ class LaunchRecord:
     phase: AgentLaunchPhase = AgentLaunchPhase.REQUESTED
     failure: Optional[AgentLaunchFailure] = None
     seen: Set[Tuple[str, Optional[str], Optional[int], bool]] = field(default_factory=set)
+    # When the phase (or, while preparing, the stage) began, by the manager's clock.
+    phase_since: Optional[datetime] = None
+    preparing_stage: Optional[PreparingStage] = None
+
+    def __post_init__(self) -> None:
+        if self.phase_since is None:
+            self.phase_since = self.started_at
+
+    def enter(self, phase: AgentLaunchPhase, now: datetime, stage: Optional[PreparingStage] = None) -> None:
+        """Move to ``phase``; its start time moves only when the phase or the stage changes."""
+        stage = stage if phase == AgentLaunchPhase.PREPARING else None
+        if phase != self.phase or stage != self.preparing_stage:
+            self.phase_since = now
+        self.phase = phase
+        self.preparing_stage = stage
 
     @property
     def failed_terminally(self) -> bool:
@@ -158,7 +174,7 @@ class LaunchTracker:
         progress = event.phase in (AgentLaunchPhase.STARTED, AgentLaunchPhase.READY)
         if progress and record.failed_terminally and self._from_silence(record):
             # The launch reports progress itself: the failure was a guess. Applied below as usual.
-            self._clear_failure(record)
+            self._clear_failure(record, now)
 
         # The same fact reported by two sources is applied once. A later attempt, or the same reason
         # turning terminal, is a new fact.
@@ -171,7 +187,7 @@ class LaunchTracker:
             # Nothing but a new launch revives a terminal failure.
             return None
 
-        record.phase = event.phase
+        record.enter(event.phase, now, event.preparing_stage)
 
         if event.phase in (AgentLaunchPhase.PREPARING, AgentLaunchPhase.STARTED, AgentLaunchPhase.REQUESTED):
             record.deadline_at = now + self.deadline
@@ -184,10 +200,10 @@ class LaunchTracker:
             return self._heartbeat(event.agent_id, HeartbeatStatus.STARTING, record, now)
 
         # A failure of some kind.
-        failure = AgentLaunchFailure.from_event(event)
+        failure = AgentLaunchFailure.from_event(event, received_at=now)
         record.failure = failure
         if event.phase == AgentLaunchPhase.RETRYING and not event.terminal:
-            base = event.next_retry_at or now
+            base = failure.next_retry_at or now
             record.deadline_at = max(base, now) + self.deadline
             return self._heartbeat(event.agent_id, HeartbeatStatus.STARTING, record, now)
         if not failure.terminal:
@@ -211,7 +227,7 @@ class LaunchTracker:
     def _withdraw(self, agent_id: str, record: LaunchRecord, now: datetime) -> Optional[Heartbeat]:
         if not self._from_silence(record):
             return None
-        self._clear_failure(record)
+        self._clear_failure(record, now)
         return self._heartbeat(agent_id, HeartbeatStatus.STARTING, record, now)
 
     @staticmethod
@@ -219,10 +235,10 @@ class LaunchTracker:
         return record.failure is not None and record.failure.reason in SILENCE_REASONS
 
     @staticmethod
-    def _clear_failure(record: LaunchRecord) -> None:
+    def _clear_failure(record: LaunchRecord, now: datetime) -> None:
         record.failure = None
         record.deadline_at = None
-        record.phase = AgentLaunchPhase.READY
+        record.enter(AgentLaunchPhase.READY, now)
         # A second sleep's failure and recovery on the same attempt are new facts.
         record.seen.clear()
 
@@ -249,6 +265,7 @@ class LaunchTracker:
             started_at=previous.started_at if previous is not None else now,
             deadline_at=None,
             phase=AgentLaunchPhase.READY,
+            phase_since=now,
         )
         self._records[event.agent_id] = record
         return self._heartbeat(event.agent_id, HeartbeatStatus.STARTING, record, now)
@@ -279,6 +296,7 @@ class LaunchTracker:
         record.deadline_at = None
         record.failure = None
         record.phase = AgentLaunchPhase.READY
+        record.preparing_stage = None
         return True
 
     def fail_running(
@@ -300,7 +318,7 @@ class LaunchTracker:
         if record.failed_terminally:
             return None
         record.deadline_at = None
-        record.phase = AgentLaunchPhase.CRASHED
+        record.enter(AgentLaunchPhase.CRASHED, now)
         record.failure = AgentLaunchFailure(
             launch_id=record.launch_id,
             reason=reason,
@@ -327,7 +345,7 @@ class LaunchTracker:
         if now < record.deadline_at:
             return None
         record.deadline_at = None
-        record.phase = AgentLaunchPhase.FAILED
+        record.enter(AgentLaunchPhase.FAILED, now)
         record.failure = AgentLaunchFailure(
             launch_id=launch_id,
             reason=LaunchFailureReason.LAUNCH_DEADLINE_EXCEEDED,
@@ -389,4 +407,7 @@ class LaunchTracker:
             checkmeta={},
             launch_id=record.launch_id or None,
             failure=record.failure,
+            launch_phase=record.phase,
+            phase_since=record.phase_since,
+            preparing_stage=record.preparing_stage,
         )

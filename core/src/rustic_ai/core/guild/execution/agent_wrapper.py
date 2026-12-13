@@ -1,17 +1,20 @@
 from abc import ABC, abstractmethod
 import asyncio
+import errno
 import logging
+import socket
 import threading
-from typing import Any, Dict, Optional, Type
+from typing import Any, Dict, Optional, Tuple, Type
 
 from pydantic import ValidationError
 
 from rustic_ai.core.agents.system.launch import (
-    TERMINAL_REASONS,
     AgentLaunchEvent,
     AgentLaunchPhase,
+    LaunchFailureCause,
     LaunchFailureError,
     LaunchFailureReason,
+    failure_is_terminal,
     new_launch_id,
 )
 from rustic_ai.core.guild.agent import Agent, AgentSpec
@@ -34,6 +37,60 @@ from rustic_ai.core.utils.basic_class_utils import get_qualified_class_name
 from rustic_ai.core.utils.class_utils import get_agent_class
 from rustic_ai.core.utils.gemstone_id import GemstoneGenerator
 from rustic_ai.core.utils.priority import Priority
+
+# Errors a network outage raises, which a retry can clear.
+_NETWORK_ERRNOS = frozenset(
+    code
+    for code in (
+        getattr(errno, name, None)
+        for name in (
+            "ECONNREFUSED",
+            "ECONNRESET",
+            "ECONNABORTED",
+            "EHOSTUNREACH",
+            "ENETUNREACH",
+            "ENETDOWN",
+            "EHOSTDOWN",
+            "ETIMEDOUT",
+            "EPIPE",
+        )
+    )
+    if code is not None
+)
+
+
+def _is_timeout(error: BaseException) -> bool:
+    return isinstance(error, (TimeoutError, socket.timeout, asyncio.TimeoutError)) or (
+        isinstance(error, OSError) and error.errno == errno.ETIMEDOUT
+    )
+
+
+def _is_network(error: BaseException) -> bool:
+    if isinstance(error, (ConnectionError, socket.gaierror, socket.herror)):
+        return True
+    return isinstance(error, OSError) and error.errno in _NETWORK_ERRNOS
+
+
+def classify_launch_error(error: BaseException) -> Tuple[LaunchFailureReason, Optional[LaunchFailureCause]]:
+    """The reason and the cause of an exception raised while constructing an agent.
+
+    A failure in the agent's constructor is ``agent_error``, which no retry clears, unless the
+    exception, or one it was raised from, is a network error or a timeout. Reasons that are final
+    already (an import failure, an invalid spec) need no cause.
+    """
+    reason = classify_launch_failure(error)
+    if reason != LaunchFailureReason.AGENT_INIT_FAILED:
+        return reason, None
+    seen: set = set()
+    current: Optional[BaseException] = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if _is_timeout(current):
+            return reason, LaunchFailureCause.TIMEOUT
+        if _is_network(current):
+            return reason, LaunchFailureCause.NETWORK
+        current = current.__cause__ or current.__context__
+    return reason, LaunchFailureCause.AGENT_ERROR
 
 
 def classify_launch_failure(error: BaseException) -> LaunchFailureReason:
@@ -110,6 +167,7 @@ class AgentWrapper(ABC):
         self.launch_id = launch_id or new_launch_id()
         # Set when initialization fails: the failure's reason, and whether its launch event was sent.
         self.launch_failure_reason: Optional[LaunchFailureReason] = None
+        self.launch_failure_cause: Optional[LaunchFailureCause] = None
         self.launch_failure_reported = False
 
     def __getstate__(self):
@@ -142,12 +200,17 @@ class AgentWrapper(ABC):
             agent._notify_ready()
         return agent
 
-    def _is_terminal(self, phase: AgentLaunchPhase, reason: Optional[LaunchFailureReason]) -> bool:
+    def _is_terminal(
+        self,
+        phase: AgentLaunchPhase,
+        reason: Optional[LaunchFailureReason],
+        cause: Optional[LaunchFailureCause] = None,
+    ) -> bool:
         if phase not in (AgentLaunchPhase.FAILED, AgentLaunchPhase.CRASHED):
             return False
         if not self.launch_retried_by_runtime:
             return True
-        return reason in TERMINAL_REASONS
+        return failure_is_terminal(reason, cause)
 
     def _publish_launch_event(
         self,
@@ -155,6 +218,7 @@ class AgentWrapper(ABC):
         reason: Optional[LaunchFailureReason] = None,
         message: str = "",
         detail: Optional[Dict[str, Any]] = None,
+        cause: Optional[LaunchFailureCause] = None,
     ) -> bool:
         """Publish a typed launch event for this launch. Returns False if it could not be sent."""
         messaging = getattr(self, "messaging", None)
@@ -166,7 +230,8 @@ class AgentWrapper(ABC):
             launch_id=self.launch_id,
             phase=phase,
             reason=reason,
-            terminal=self._is_terminal(phase, reason),
+            cause=cause,
+            terminal=self._is_terminal(phase, reason, cause),
             message=message,
             detail=detail or {},
             source="rustic_ai.core",
@@ -189,8 +254,9 @@ class AgentWrapper(ABC):
             return False
 
     def _report_launch_failure(self, error: BaseException) -> None:
-        reason = classify_launch_failure(error)
+        reason, cause = classify_launch_error(error)
         self.launch_failure_reason = reason
+        self.launch_failure_cause = cause
         self.logger.error("Agent %s failed to launch (%s): %s", self.agent_spec.id, reason.value, error, exc_info=error)
         if getattr(self, "messaging", None) is None:
             # Messaging itself failed; nothing can be sent. The manager's deadline covers this.
@@ -198,6 +264,7 @@ class AgentWrapper(ABC):
         self.launch_failure_reported = self._publish_launch_event(
             AgentLaunchPhase.FAILED,
             reason=reason,
+            cause=cause,
             message=f"{self.agent_spec.name} could not start: {type(error).__name__}: {error}"[:500],
             detail={"exception_type": type(error).__name__},
         )

@@ -10,13 +10,13 @@ This module depends on pydantic and core's utilities only, so the health models 
 import it.
 """
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import Enum
 import secrets
 import time
 from typing import Dict, FrozenSet, List, Literal, Optional
 
-from pydantic import BaseModel, Field, JsonValue, field_serializer
+from pydantic import BaseModel, Field, JsonValue, field_serializer, field_validator
 
 from rustic_ai.core.utils.utc_time import UtcDatetime, utc_now
 
@@ -90,6 +90,73 @@ SILENCE_REASONS: FrozenSet[LaunchFailureReason] = frozenset(
 )
 
 
+class LaunchFailureCause(str, Enum):
+    """What went wrong, beside the reason, which says which stage failed. Forge mirrors it.
+
+    The verdict of a failure with a cause is decided from the cause (``FINAL_CAUSES``). A cause this
+    core doesn't know is read as ``unknown``.
+    """
+
+    DEPENDENCY_UNRESOLVABLE = "dependency_unresolvable"
+    DISK_FULL = "disk_full"
+    PERMISSION_DENIED = "permission_denied"
+    PROGRAM_NOT_RUNNABLE = "program_not_runnable"
+    AGENT_ERROR = "agent_error"
+    IMAGE_NOT_FOUND = "image_not_found"
+    REGISTRY_REFUSED = "registry_refused"
+    INVALID_CONTAINER_CONFIG = "invalid_container_config"
+    FORGE_MISCONFIGURED = "forge_misconfigured"
+    NETWORK = "network"
+    TIMEOUT = "timeout"
+    SERVICE_ERROR = "service_error"
+    RESOURCES_EXHAUSTED = "resources_exhausted"
+    RUNTIME_UNREACHABLE = "runtime_unreachable"
+    UNKNOWN = "unknown"
+
+
+# Causes no retry clears. ``unknown`` is not final, but a repeated unknown failure is ended by the
+# platform.
+FINAL_CAUSES: FrozenSet[LaunchFailureCause] = frozenset(
+    {
+        LaunchFailureCause.DEPENDENCY_UNRESOLVABLE,
+        LaunchFailureCause.DISK_FULL,
+        LaunchFailureCause.PERMISSION_DENIED,
+        LaunchFailureCause.PROGRAM_NOT_RUNNABLE,
+        LaunchFailureCause.AGENT_ERROR,
+        LaunchFailureCause.IMAGE_NOT_FOUND,
+        LaunchFailureCause.REGISTRY_REFUSED,
+        LaunchFailureCause.INVALID_CONTAINER_CONFIG,
+        LaunchFailureCause.FORGE_MISCONFIGURED,
+    }
+)
+
+
+def failure_is_terminal(reason: Optional[LaunchFailureReason], cause: Optional[LaunchFailureCause]) -> bool:
+    """The verdict of a failure: from its cause when it has one other than ``unknown``, else its reason."""
+    if cause is not None and cause != LaunchFailureCause.UNKNOWN:
+        return cause in FINAL_CAUSES
+    return reason in TERMINAL_REASONS
+
+
+class PreparingStage(str, Enum):
+    """What a ``preparing`` launch is doing."""
+
+    PACKAGES = "packages"
+    IMAGE = "image"
+
+
+def _known_cause(value: object) -> object:
+    if isinstance(value, str) and value not in LaunchFailureCause._value2member_map_:
+        return LaunchFailureCause.UNKNOWN
+    return value
+
+
+def _known_stage(value: object) -> object:
+    if isinstance(value, str) and value not in PreparingStage._value2member_map_:
+        return None
+    return value
+
+
 class LaunchFailureError(RuntimeError):
     """Raised while constructing an agent when the failure reason is known exactly."""
 
@@ -137,16 +204,38 @@ class AgentLaunchEvent(_Dated):
     launch_id: str
     phase: AgentLaunchPhase
     reason: Optional[LaunchFailureReason] = None
+    cause: Optional[LaunchFailureCause] = None
+    """What went wrong, for a failure the runtime classified."""
     terminal: bool = False
     message: str = ""
     attempt: Optional[int] = None
     max_attempts: Optional[int] = None
     next_retry_at: Optional[UtcDatetime] = None
+    retry_in_s: Optional[float] = None
+    """For a retry, how long until it, so a receiver can time it by its own clock."""
+    preparing_stage: Optional[PreparingStage] = None
+    """For ``preparing``, what the launch is doing."""
     missing_credentials: List[CredentialNeed] = Field(default_factory=list)
     """For a credential failure, the credentials that are missing, rejected or expired."""
     detail: Dict[str, JsonValue] = Field(default_factory=dict)
+    """``scope: node_restart`` marks a retry by the node restarting a crashed process, whose
+    attempts are not the launch's."""
     at: UtcDatetime = Field(default_factory=utc_now)
     source: str = "rustic_ai"
+
+    @field_validator("cause", mode="before")
+    @classmethod
+    def _read_cause(cls, value: object) -> object:
+        return _known_cause(value)
+
+    @field_validator("preparing_stage", mode="before")
+    @classmethod
+    def _read_stage(cls, value: object) -> object:
+        return _known_stage(value)
+
+    @property
+    def is_node_restart(self) -> bool:
+        return self.detail.get("scope") == "node_restart"
 
     @property
     def is_failure(self) -> bool:
@@ -158,6 +247,7 @@ class AgentLaunchFailure(_Dated):
 
     launch_id: str
     reason: LaunchFailureReason
+    cause: Optional[LaunchFailureCause] = None
     terminal: bool
     lifecycle: Literal["launch_failed", "crashed"] = "launch_failed"
     message: str = ""
@@ -168,17 +258,30 @@ class AgentLaunchFailure(_Dated):
     at: UtcDatetime = Field(default_factory=utc_now)
     source: str = "rustic_ai"
 
+    @field_validator("cause", mode="before")
     @classmethod
-    def from_event(cls, event: AgentLaunchEvent) -> "AgentLaunchFailure":
+    def _read_cause(cls, value: object) -> object:
+        return _known_cause(value)
+
+    @classmethod
+    def from_event(cls, event: AgentLaunchEvent, received_at: Optional[datetime] = None) -> "AgentLaunchFailure":
+        """The failure an event reports. With ``received_at``, a retry's time is rebased onto the
+        receiver's clock from ``retry_in_s``. A node's restart of a crashed process keeps no attempt
+        numbers: they count the node's restarts, not the launch's attempts."""
+        next_retry_at = event.next_retry_at
+        if received_at is not None and event.retry_in_s is not None:
+            next_retry_at = received_at + timedelta(seconds=max(event.retry_in_s, 0.0))
+        restart = event.is_node_restart
         return cls(
             launch_id=event.launch_id,
             reason=event.reason or LaunchFailureReason.INTERNAL_ERROR,
+            cause=event.cause,
             terminal=event.terminal,
             lifecycle="crashed" if event.phase == AgentLaunchPhase.CRASHED else "launch_failed",
             message=event.message,
-            attempt=event.attempt,
-            max_attempts=event.max_attempts,
-            next_retry_at=event.next_retry_at,
+            attempt=None if restart else event.attempt,
+            max_attempts=None if restart else event.max_attempts,
+            next_retry_at=next_retry_at,
             missing_credentials=list(event.missing_credentials),
             at=event.at,
             source=event.source,

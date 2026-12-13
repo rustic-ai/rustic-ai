@@ -27,6 +27,7 @@ from rustic_ai.core.agents.system.launch import (
     AgentLaunchPhase,
     AgentLaunchResult,
     CredentialNeed,
+    LaunchFailureCause,
     LaunchFailureReason,
     PlatformSenders,
     RetryAgentLaunchRequest,
@@ -609,6 +610,7 @@ class TestWrapperLaunchEvents:
         (event,) = self._events(probe, "boom")
         assert event.phase == AgentLaunchPhase.FAILED
         assert event.reason == LaunchFailureReason.AGENT_INIT_FAILED
+        assert event.cause == LaunchFailureCause.AGENT_ERROR
         assert event.terminal and event.launch_id == launch_id and "boom" in event.message
         assert _wait_for(lambda: not guild.execution_engine.is_agent_running(guild.id, "boom"))
         guild.execution_engine.stop_agent(guild.id, "boom")  # idempotent after a failed launch
