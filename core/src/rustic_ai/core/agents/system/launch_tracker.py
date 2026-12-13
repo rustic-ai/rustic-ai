@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 from rustic_ai.core.agents.system.launch import (
+    SILENCE_REASONS,
     AgentLaunchEvent,
     AgentLaunchFailure,
     AgentLaunchPhase,
@@ -80,9 +81,32 @@ class LaunchTracker:
         """Stop tracking ``agent_id``. Late events of the forgotten launch stay dropped."""
         record = self._records.pop(agent_id, None)
         if record and record.launch_id:
-            forgotten = self._forgotten.setdefault(agent_id, [])
-            forgotten.append(record.launch_id)
-            del forgotten[:-_FORGOTTEN_PER_AGENT]
+            self._remember_forgotten(agent_id, record.launch_id)
+
+    def follow_live_launch(self, agent_id: str, requested: str, live: str) -> bool:
+        """The platform answered the launch ``requested`` with the agent's live launch ``live``: it
+        refused a second copy. The record follows the live launch and keeps its deadline, which
+        holds until that launch is reported running. False if the record no longer holds
+        ``requested``."""
+        record = self._records.get(agent_id)
+        if record is None or record.launch_id != requested:
+            return False
+        if live != requested:
+            self._remember_forgotten(agent_id, requested)
+            self._unforget(agent_id, live)
+            record.launch_id = live
+            record.seen.clear()
+        return True
+
+    def _remember_forgotten(self, agent_id: str, launch_id: str) -> None:
+        forgotten = self._forgotten.setdefault(agent_id, [])
+        forgotten.append(launch_id)
+        del forgotten[:-_FORGOTTEN_PER_AGENT]
+
+    def _unforget(self, agent_id: str, launch_id: str) -> None:
+        forgotten = self._forgotten.get(agent_id)
+        if forgotten and launch_id in forgotten:
+            forgotten.remove(launch_id)
 
     def was_forgotten(self, agent_id: str, launch_id: str) -> bool:
         return launch_id in self._forgotten.get(agent_id, ())
@@ -110,8 +134,13 @@ class LaunchTracker:
         """Apply a launch event. Returns the agent's new heartbeat, or None if the event changes nothing.
 
         Events for another launch than the agent's current one are stale and dropped. An event
-        repeated by two sources (a node and the scheduler, say) is applied once.
+        repeated by two sources (a node and the scheduler, say) is applied once. Some events act
+        across those rules: ``adopted`` makes its launch the agent's current one, unless that would
+        undo something newer; ``recovered``, and a ``started`` or ``ready`` of the same launch,
+        withdraw a failure reached from silence.
         """
+        if event.phase == AgentLaunchPhase.ADOPTED:
+            return self._adopt(event, now)
         record = self._records.get(event.agent_id)
         if record is None:
             if self.was_forgotten(event.agent_id, event.launch_id):
@@ -123,6 +152,13 @@ class LaunchTracker:
             self._records[event.agent_id] = record
         elif record.launch_id and event.launch_id != record.launch_id:
             return None
+
+        if event.phase == AgentLaunchPhase.RECOVERED:
+            return self._withdraw(event.agent_id, record, now)
+        progress = event.phase in (AgentLaunchPhase.STARTED, AgentLaunchPhase.READY)
+        if progress and record.failed_terminally and self._from_silence(record):
+            # The launch reports progress itself: the failure was a guess. Applied below as usual.
+            self._clear_failure(record)
 
         # The same fact reported by two sources is applied once. A later attempt, or the same reason
         # turning terminal, is a new fact.
@@ -162,11 +198,67 @@ class LaunchTracker:
         record.deadline_at = None
         return self._heartbeat(event.agent_id, HeartbeatStatus.ERROR, record, now)
 
+    def withdraw(self, agent_id: str, now: datetime) -> Optional[Heartbeat]:
+        """Withdraw the agent's failure if it was reached from silence: the agent is seen running.
+
+        None when there is nothing to withdraw: no failure, or one that was observed.
+        """
+        record = self._records.get(agent_id)
+        if record is None:
+            return None
+        return self._withdraw(agent_id, record, now)
+
+    def _withdraw(self, agent_id: str, record: LaunchRecord, now: datetime) -> Optional[Heartbeat]:
+        if not self._from_silence(record):
+            return None
+        self._clear_failure(record)
+        return self._heartbeat(agent_id, HeartbeatStatus.STARTING, record, now)
+
+    @staticmethod
+    def _from_silence(record: LaunchRecord) -> bool:
+        return record.failure is not None and record.failure.reason in SILENCE_REASONS
+
+    @staticmethod
+    def _clear_failure(record: LaunchRecord) -> None:
+        record.failure = None
+        record.deadline_at = None
+        record.phase = AgentLaunchPhase.READY
+        # A second sleep's failure and recovery on the same attempt are new facts.
+        record.seen.clear()
+
+    def _adopt(self, event: AgentLaunchEvent, now: datetime) -> Optional[Heartbeat]:
+        """The agent runs under the event's launch: it becomes the current one, with no failure or
+        deadline, so its heartbeats are accepted and the deadline doesn't stop it.
+
+        None when that could undo something newer: the record already holds the launch (a
+        duplicate can't revive a launch that has since failed), or the event names the launch it
+        replaces and the record holds another one (a late event can't take over from a launch a
+        retry started since)."""
+        previous = self._records.get(event.agent_id)
+        held = previous.launch_id if previous is not None else ""
+        if held == event.launch_id:
+            return None
+        replaced = event.detail.get("replaced_launch_id")
+        if replaced and held and held != replaced:
+            return None
+        if held:
+            self._remember_forgotten(event.agent_id, held)
+        self._unforget(event.agent_id, event.launch_id)
+        record = LaunchRecord(
+            launch_id=event.launch_id,
+            started_at=previous.started_at if previous is not None else now,
+            deadline_at=None,
+            phase=AgentLaunchPhase.READY,
+        )
+        self._records[event.agent_id] = record
+        return self._heartbeat(event.agent_id, HeartbeatStatus.STARTING, record, now)
+
     def accept_heartbeat(self, agent_id: str, heartbeat: Heartbeat) -> bool:
         """Whether an agent's own heartbeat should update its health.
 
-        Rejected: a heartbeat from another launch, and one from a launch that already failed
-        terminally (a process alive for a moment can't undo the failure). Accepted otherwise; a
+        Rejected: a heartbeat from another launch, and one from a launch whose terminal failure was
+        observed (a process alive for a moment can't undo the failure). A failure reached from
+        silence was a guess: the launch's own heartbeat withdraws it. Accepted otherwise; a
         heartbeat without a launch id comes from an older runtime and is taken as today. An accepted
         heartbeat means the agent is up: its deadline and any transient failure are cleared.
         """
@@ -177,8 +269,13 @@ class LaunchTracker:
             # Alive, but unable to work until its credentials are fixed and it is restarted.
             return False
         if heartbeat.launch_id is not None and record.launch_id:
-            if heartbeat.launch_id != record.launch_id or record.failed_terminally:
+            if heartbeat.launch_id != record.launch_id:
                 return False
+            if record.failed_terminally and not self._from_silence(record):
+                return False
+        if self._from_silence(record):
+            # A withdrawal: a later failure and recovery on the same attempt are new facts.
+            record.seen.clear()
         record.deadline_at = None
         record.failure = None
         record.phase = AgentLaunchPhase.READY

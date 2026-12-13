@@ -6,13 +6,14 @@ retries, proxy relaunches, refusing users' proxies, health reports) is here, so 
 can't drift apart.
 """
 
-from datetime import datetime, timedelta
+from datetime import timedelta
 import logging
 import threading
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional
 
 from rustic_ai.core.agents.commons.message_formats import ErrorMessage
 from rustic_ai.core.agents.system.launch import (
+    SILENCE_REASONS,
     AgentCredentialEvent,
     AgentLaunchEvent,
     AgentLaunchFailure,
@@ -57,6 +58,7 @@ from rustic_ai.core.state.models import (
 )
 from rustic_ai.core.utils.basic_class_utils import get_qualified_class_name
 from rustic_ai.core.utils.priority import Priority
+from rustic_ai.core.utils.utc_time import utc_now
 
 
 class _Keep:
@@ -114,7 +116,7 @@ class GuildLaunchMixin:
     def _initial_health(self, guild_spec: GuildSpec, stored_failures: Dict[str, Any]) -> Dict[str, dict]:
         """Every agent's health before launch. A terminal failure recorded earlier survives a
         restart: the agent isn't relaunched until someone retries it."""
-        now = datetime.now()
+        now = utc_now()
         health: Dict[str, dict] = {}
         for agent_spec in guild_spec.agents:
             if agent_spec.id == self.id:
@@ -226,7 +228,7 @@ class GuildLaunchMixin:
             candidate.shutdown()
             return False
 
-        now = datetime.now()
+        now = utc_now()
         for agent_spec in guild_spec.agents:
             if agent_spec.id == self.id:
                 continue
@@ -255,7 +257,7 @@ class GuildLaunchMixin:
         if self.guild is None:
             raise RuntimeError("Guild is not initialized")
         if self.guild.is_agent_running(agent_spec.id):
-            self.launch_tracker.adopt_running(agent_spec.id, datetime.now())
+            self.launch_tracker.adopt_running(agent_spec.id, utc_now())
             return True
         return self._start_launch(ctx, agent_spec)
 
@@ -263,7 +265,7 @@ class GuildLaunchMixin:
         """Launch one agent under a new launch id. False if the launch raised (the failure is recorded)."""
         if self.guild is None:
             raise RuntimeError("Guild is not initialized")
-        now = datetime.now()
+        now = utc_now()
         launch_id = self.launch_tracker.begin(agent_spec.id, now)
         self._set_health(
             agent_spec.id,
@@ -287,6 +289,10 @@ class GuildLaunchMixin:
                 f"{agent_spec.name} could not start: {type(error).__name__}: {error}",
             )
             return False
+        live = self.guild.execution_engine.current_launch_id(self.guild_id, agent_spec.id)
+        if live and self.launch_tracker.follow_live_launch(agent_spec.id, launch_id, live):
+            # The platform refused a second copy and answered with the launch that runs.
+            launch_id = live
         self._schedule_deadline(agent_spec.id, launch_id)
         return True
 
@@ -324,7 +330,7 @@ class GuildLaunchMixin:
     ) -> None:
         """Record a launch that fails before it starts (its credentials are missing, say)."""
         self._cancel_deadline(agent_spec.id)
-        launch_id = self.launch_tracker.begin(agent_spec.id, datetime.now())
+        launch_id = self.launch_tracker.begin(agent_spec.id, utc_now())
         self._apply_failure(ctx, agent_spec, launch_id, reason, message, missing_credentials)
 
     def _stop_agent_quietly(self, agent_id: str) -> None:
@@ -341,7 +347,7 @@ class GuildLaunchMixin:
         deadline = self.launch_tracker.deadline_of(agent_id)
         if deadline is None:
             return
-        delay = max(0.0, (deadline - datetime.now()).total_seconds()) + 0.05
+        delay = max(0.0, (deadline - utc_now()).total_seconds()) + 0.05
 
         def fire():
             with self._guild_lifecycle_lock:
@@ -375,7 +381,7 @@ class GuildLaunchMixin:
     @processor(LaunchDeadlineCheck, predicate=_self_inbox_only, handle_essential=True)
     def on_launch_deadline(self, ctx: ProcessContext[LaunchDeadlineCheck]) -> None:
         check = ctx.payload
-        heartbeat = self.launch_tracker.expire(check.agent_id, check.launch_id, datetime.now())
+        heartbeat = self.launch_tracker.expire(check.agent_id, check.launch_id, utc_now())
         if heartbeat is None:
             if self.launch_tracker.current_launch(check.agent_id) == check.launch_id:
                 # Progress pushed the deadline out.
@@ -472,15 +478,49 @@ class GuildLaunchMixin:
             topics=[GuildTopics.GUILD_STATUS_TOPIC],
         )
 
+    def _follow_engine_launch(self, agent_id: str, launch_id: Optional[str]) -> bool:
+        """Follow ``launch_id`` when the execution engine names it as the agent's live launch and
+        the record still holds the launch it replaced: a spawn sent after run_agent returned (resent
+        once the store came back) was answered with the launch that runs. True if followed."""
+        if self.guild is None or not launch_id:
+            return False
+        current = self.launch_tracker.current_launch(agent_id)
+        if not current or current == launch_id:
+            return False
+        if self.guild.execution_engine.current_launch_id(self.guild_id, agent_id) != launch_id:
+            return False
+        return self.launch_tracker.follow_live_launch(agent_id, current, launch_id)
+
     def _apply_launch_event(self, ctx: Optional[ProcessContext], event: AgentLaunchEvent) -> None:
-        heartbeat = self.launch_tracker.apply(event, datetime.now())
+        self._follow_engine_launch(event.agent_id, event.launch_id)
+        failed_terminally = self.launch_tracker.has_failed_terminally(event.agent_id)
+        heartbeat = self.launch_tracker.apply(event, utc_now())
         if heartbeat is None:
+            return
+        if event.phase in (AgentLaunchPhase.RECOVERED, AgentLaunchPhase.ADOPTED):
+            self._settle_withdrawn(ctx, event.agent_id, heartbeat)
+            if event.phase == AgentLaunchPhase.ADOPTED and self.guild is not None:
+                replaced = event.detail.get("replaced_launch_id")
+                self.guild.execution_engine.adopt_launch(
+                    self.guild_id, event.agent_id, event.launch_id, replaced if isinstance(replaced, str) else None
+                )
             return
         if heartbeat.checkstatus == HeartbeatStatus.ERROR:
             self._cancel_deadline(event.agent_id)
         self._record(ctx, event.agent_id, heartbeat)
         if heartbeat.failure is not None and heartbeat.failure.terminal:
             self._on_launch_outcome(event.agent_id, heartbeat.failure)
+        elif failed_terminally:
+            # A started or ready of the same launch withdrew a failure from silence. The deadline
+            # bounds a launch that is starting again; its first heartbeat answers a pending request.
+            self._schedule_deadline(event.agent_id, event.launch_id)
+
+    def _settle_withdrawn(self, ctx: Optional[ProcessContext], agent_id: str, heartbeat: Heartbeat) -> None:
+        """A failure was withdrawn, or the agent adopted: it runs. Its deadline goes, and a pending
+        launch request, answered failed, is now answered ready."""
+        self._cancel_deadline(agent_id)
+        self._record(ctx, agent_id, heartbeat)
+        self._on_launch_outcome(agent_id, None)
 
     # -- protocol messages ----------------------------------------------------------------------
 
@@ -504,6 +544,7 @@ class GuildLaunchMixin:
         """An agent's own heartbeat."""
         heartbeat: Heartbeat = ctx.payload
         agent_id = ctx.message.sender.id
+        self._follow_engine_launch(agent_id, heartbeat.launch_id)
         if not self.launch_tracker.accept_heartbeat(agent_id, heartbeat):
             logging.info(
                 f"Ignoring a heartbeat from {agent_id} of launch {heartbeat.launch_id}: "
@@ -537,7 +578,7 @@ class GuildLaunchMixin:
         # The provider's own text can echo the request, so only its status code is kept.
         message = f"{what[0].upper()}{what[1:]} {verb}" + (f" (HTTP {event.status_code})" if event.status_code else "")
         heartbeat = self.launch_tracker.fail_running(
-            event.agent_id, LaunchFailureReason(event.reason), message, datetime.now()
+            event.agent_id, LaunchFailureReason(event.reason), message, utc_now()
         )
         if heartbeat is None:
             return
@@ -591,9 +632,22 @@ class GuildLaunchMixin:
             if spec is None:
                 refused[agent_id] = "unknown agent"
                 continue
-            if self.guild.is_agent_running(agent_id) and self.launch_tracker.failure(agent_id) is None:
+            failure = self.launch_tracker.failure(agent_id)
+            if failure is None and self.guild.is_agent_running(agent_id):
                 refused[agent_id] = "already running"
                 continue
+            if (
+                failure is not None
+                and failure.reason in SILENCE_REASONS
+                and self.guild.execution_engine.is_launch_running(self.guild_id, agent_id, failure.launch_id)
+            ):
+                # A failure reached from silence, and the failed launch itself is running: the
+                # failure is withdrawn, and nothing is stopped or started.
+                heartbeat = self.launch_tracker.withdraw(agent_id, utc_now())
+                if heartbeat is not None:
+                    self._settle_withdrawn(ctx, agent_id, heartbeat)
+                    retried.append(agent_id)
+                    continue
             self._stop_agent_quietly(agent_id)
             self._start_launch(ctx, spec)
             retried.append(agent_id)

@@ -17,10 +17,11 @@ from rustic_ai.core.guild import agent
 from rustic_ai.core.guild.dsl import GuildTopics
 from rustic_ai.core.utils.basic_class_utils import get_qualified_class_name
 from rustic_ai.core.utils.priority import Priority
+from rustic_ai.core.utils.utc_time import UtcDatetime, to_utc, utc_now
 
 
 class HealthCheckRequest(BaseModel):
-    checktime: datetime = Field(default_factory=datetime.now)
+    checktime: UtcDatetime = Field(default_factory=utc_now)
 
     @field_serializer("checktime")
     def serialize_checktime(self, v: datetime, info: SerializationInfo) -> str:
@@ -38,9 +39,9 @@ class HeartbeatStatus(str, Enum):
 
 
 class Heartbeat(BaseModel):
-    checktime: datetime
+    checktime: UtcDatetime
     checkstatus: HeartbeatStatus
-    responsetime: datetime = Field(default_factory=datetime.now)
+    responsetime: UtcDatetime = Field(default_factory=utc_now)
     checkmeta: Dict[str, JsonValue] = {}
     # The launch this heartbeat belongs to. A heartbeat from another launch of the same agent is stale.
     launch_id: Optional[str] = None
@@ -114,6 +115,7 @@ class HealthMixin:
         )
 
     def healthcheck(self, checktime: datetime) -> Heartbeat:
+        checktime = to_utc(checktime)  # a caller may still pass a naive time
 
         checkmeta: dict = {}
         if isinstance(self, agent.Agent):
@@ -122,7 +124,7 @@ class HealthMixin:
             checkmeta = {}
             if isinstance(self, agent.Agent):
                 qos_latency = self.agent_spec.qos.latency
-                time_now = datetime.now()
+                time_now = utc_now()
                 msg_latency = (time_now - checktime).total_seconds() * 1000  # Convert to milliseconds
                 if qos_latency and msg_latency > qos_latency:
                     status = HeartbeatStatus.BACKLOGGED
@@ -155,7 +157,7 @@ class HealthMixin:
 
         logging.info(f"Sending first heartbeat for {self.get_agent_tag()}")
 
-        hr = self.healthcheck(datetime.now())
+        hr = self.healthcheck(utc_now())
         ctx._direct_send(
             priority=Priority.HIGH,
             topics=[HealthConstants.HEARTBEAT_TOPIC],

@@ -1,4 +1,3 @@
-from datetime import datetime
 import json
 import logging
 import re
@@ -37,6 +36,7 @@ from rustic_ai.core.messaging.core.message import (
 )
 from rustic_ai.core.ui_protocol.types import FilesWithTextFormat, TextFormat
 from rustic_ai.core.utils.basic_class_utils import get_qualified_class_name
+from rustic_ai.core.utils.utc_time import utc_now
 
 
 class Participant(BaseModel):
@@ -347,7 +347,7 @@ class UserProxyAgent(Agent[UserProxyAgentProps], GuildRefreshMixin):
 
         logging.info(f"Sending first heartbeat for {self.get_agent_tag()}")
 
-        hr = self.healthcheck(datetime.now())
+        hr = self.healthcheck(utc_now())
         ctx._direct_send(
             priority=Priority.HIGH,
             topics=[HealthConstants.HEARTBEAT_TOPIC],

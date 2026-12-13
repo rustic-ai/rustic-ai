@@ -6,7 +6,8 @@ member that records launch status; it keeps an ``AgentLaunchFailure`` on the age
 row. Users never reach these messages: the platform's API sends ``RetryAgentLaunchRequest`` on
 their behalf.
 
-This module depends on pydantic only, so the health models and every runtime can import it.
+This module depends on pydantic and core's utilities only, so the health models and every runtime can
+import it.
 """
 
 from datetime import datetime
@@ -16,6 +17,8 @@ import time
 from typing import Dict, FrozenSet, List, Literal, Optional
 
 from pydantic import BaseModel, Field, JsonValue, field_serializer
+
+from rustic_ai.core.utils.utc_time import UtcDatetime, utc_now
 
 _CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 
@@ -54,6 +57,7 @@ class LaunchFailureReason(str, Enum):
     INTERNAL_ERROR = "internal_error"
     CREDENTIAL_REJECTED = "credential_rejected"
     CREDENTIAL_EXPIRED = "credential_expired"
+    NODE_LOST = "node_lost"
 
 
 # Failures that can't clear without someone acting. Everything else is retried by the runtime
@@ -75,6 +79,17 @@ TERMINAL_REASONS: FrozenSet[LaunchFailureReason] = frozenset(
 )
 
 
+# Failures reached from silence rather than observed: a guess the platform withdraws when it sees the
+# launch running (a ``recovered`` event). Every other reason is an observation and stands.
+SILENCE_REASONS: FrozenSet[LaunchFailureReason] = frozenset(
+    {
+        LaunchFailureReason.DISPATCH_TIMEOUT,
+        LaunchFailureReason.LAUNCH_TIMEOUT,
+        LaunchFailureReason.NODE_LOST,
+    }
+)
+
+
 class LaunchFailureError(RuntimeError):
     """Raised while constructing an agent when the failure reason is known exactly."""
 
@@ -91,6 +106,10 @@ class AgentLaunchPhase(str, Enum):
     RETRYING = "retrying"
     FAILED = "failed"
     CRASHED = "crashed"
+    RECOVERED = "recovered"
+    """The platform saw a launch it had failed from silence running: the failure is withdrawn."""
+    ADOPTED = "adopted"
+    """The agent runs under this launch id; ``detail.replaced_launch_id`` names the one it replaces."""
 
 
 class CredentialNeed(BaseModel):
@@ -122,11 +141,11 @@ class AgentLaunchEvent(_Dated):
     message: str = ""
     attempt: Optional[int] = None
     max_attempts: Optional[int] = None
-    next_retry_at: Optional[datetime] = None
+    next_retry_at: Optional[UtcDatetime] = None
     missing_credentials: List[CredentialNeed] = Field(default_factory=list)
     """For a credential failure, the credentials that are missing, rejected or expired."""
     detail: Dict[str, JsonValue] = Field(default_factory=dict)
-    at: datetime = Field(default_factory=datetime.now)
+    at: UtcDatetime = Field(default_factory=utc_now)
     source: str = "rustic_ai"
 
     @property
@@ -144,9 +163,9 @@ class AgentLaunchFailure(_Dated):
     message: str = ""
     attempt: Optional[int] = None
     max_attempts: Optional[int] = None
-    next_retry_at: Optional[datetime] = None
+    next_retry_at: Optional[UtcDatetime] = None
     missing_credentials: List[CredentialNeed] = Field(default_factory=list)
-    at: datetime = Field(default_factory=datetime.now)
+    at: UtcDatetime = Field(default_factory=utc_now)
     source: str = "rustic_ai"
 
     @classmethod

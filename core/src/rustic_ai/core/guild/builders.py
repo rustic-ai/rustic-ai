@@ -62,6 +62,7 @@ from rustic_ai.core.state.manager.state_manager import (
 from rustic_ai.core.utils import class_utils
 from rustic_ai.core.utils.basic_class_utils import get_qualified_class_name
 from rustic_ai.core.utils.jexpr import JxScript
+from rustic_ai.core.utils.utc_time import utc_now
 from rustic_ai.core.utils.yaml_utils import load_yaml
 
 _MUSTACHE_VARIABLE = re.compile(r"{{\s*([A-Za-z0-9_.-]+)\s*}}")
@@ -929,8 +930,6 @@ class GuildHelper:
     ) -> None:
         """The manager can't record its own launch failure; bootstrap records it on the guild and
         on the manager's row."""
-        from datetime import datetime
-
         from sqlmodel import Session
 
         from rustic_ai.core.agents.system.launch import AgentLaunchFailure
@@ -949,7 +948,7 @@ class GuildHelper:
                     reason=reason,
                     terminal=True,
                     message=f"The guild manager could not start: {type(error).__name__}: {error}"[:500],
-                    at=datetime.now(),
+                    at=utc_now(),
                     source="rustic_ai.core",
                 ).model_dump(mode="json")
                 guild_model.status = GuildStatus.ERROR
