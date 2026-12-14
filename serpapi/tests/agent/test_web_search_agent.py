@@ -9,32 +9,39 @@ import pytest
 from serpapi.exceptions import HTTPConnectionError, HTTPError, SerpApiError
 from serpapi.exceptions import TimeoutError as SerpApiTimeoutError
 from serpapi.models import SerpResults as ProviderSerpResults
-from test_local_serp_agent import FakeBrowser
+from test_local_serp_agent import FakeBrowser, fixture
 
 from rustic_ai.core.agents.testutils.probe_agent import ProbeAgent
 from rustic_ai.core.guild.agent_ext.depends.dependency_resolver import (
     DependencyResolver,
     DependencySpec,
 )
+from rustic_ai.core.guild.agent_ext.mixins.health import AgentActivity
 from rustic_ai.core.guild.builders import AgentBuilder, GuildBuilder
 from rustic_ai.core.guild.dsl import GuildSpec
 from rustic_ai.core.messaging.core.message import AgentTag, Message
 from rustic_ai.core.utils.basic_class_utils import get_qualified_class_name
 from rustic_ai.core.utils.priority import Priority
 from rustic_ai.serpapi.agent import SearchError, SearchUpdate, SERPQuery, SERPResults
+from rustic_ai.serpapi.local_browser import PageContent
 from rustic_ai.serpapi.search import (
+    Blocked,
     LocalBrowserSearchResolver,
     SearchProvider,
     SearchProviderError,
     SearchRun,
     SerpApiSearchProvider,
     SerpApiSearchResolver,
+    Unblocked,
     WebSearchAgent,
+    search_with,
 )
 
-from rustic_ai.testing.helpers import wrap_agent_for_testing
+from rustic_ai.testing.helpers import get_recorded_activity, wrap_agent_for_testing
 
 API_KEY = "secret-test-key"
+CAPTCHA_REASON = "Google wants to check you're not a robot. Solve it in the Chrome window to continue."
+CONSENT_REASON = "Google wants you to accept its cookie choices in the Chrome window to continue."
 
 
 def make_agent(search: DependencySpec):
@@ -516,3 +523,260 @@ class TestAnyProvider:
             assert answered == {"overriding_agent": "agent-level", "inheriting_agent": "guild-level"}
         finally:
             guild.shutdown()
+
+
+def activity(agent):
+    """The agent's recorded activity as `(kind, reason)` pairs."""
+    events = [AgentActivity.model_validate(m.payload) for m in get_recorded_activity(agent)]
+    return [(event.kind.value if event.kind else None, event.reason) for event in events]
+
+
+WORKING, IDLE = ("working", None), ("idle", None)
+
+
+class UnblockingProvider(SearchProvider):
+    """Reports a wait and its end, then returns only once the agent has shown it is Working again."""
+
+    resumed = threading.Event()
+
+    def search(self, query, on_blocked=None, on_unblocked=None):
+        on_blocked("Google", "captcha", 30.0)
+        on_unblocked("Google", "solved")
+        UnblockingProvider.resumed.wait(5)
+        return SERPResults(engine=query.engine, query=query.query, count=0, id=query.id, results=[])
+
+
+class UnblockingResolver(DependencyResolver[SearchProvider]):
+    def resolve(self, org_id, guild_id, agent_id):
+        return UnblockingProvider()
+
+
+class TestWaitingForUser:
+    @pytest.fixture
+    def browser(self):
+        fake = FakeBrowser()
+        fake.pages["www.google.com"] = "google_captcha.html"
+        with patch("rustic_ai.serpapi.local_search.create_local_browser", return_value=fake):
+            yield fake
+
+    def test_solved_captcha_waits_then_works_again(self, generator, browser):
+        browser.solved_page = "google_page1.html"
+        browser.headless = False
+        agent, results = make_agent(local_spec(headless=False, captcha_wait_s=5))
+        send_query(generator, agent, engine="google", num=3)
+
+        assert activity(agent) == [WORKING, ("waiting_for_user", CAPTCHA_REASON), WORKING, IDLE]
+        assert [m.format for m in results] == [
+            get_qualified_class_name(SearchUpdate),
+            get_qualified_class_name(SERPResults),
+        ]
+
+    def test_timed_out_captcha_waits_then_fails_with_waited(self, generator, browser):
+        browser.headless = False
+        agent, results = make_agent(local_spec(headless=False, captcha_wait_s=0.05))
+        send_query(generator, agent, engine="google")
+
+        assert activity(agent) == [WORKING, ("waiting_for_user", CAPTCHA_REASON), WORKING, IDLE]
+        assert results[1].is_error_message
+        response = SearchError.model_validate(results[1].payload).response
+        assert (response["code"], response["waited"], response["headless"]) == ("captcha", True, False)
+
+    def test_consent_page_waits_with_its_own_reason(self, generator, browser):
+        async def consent_wall(url, consent_selectors=()):
+            browser._current = PageContent(fixture("google_empty.html"), "https://consent.google.com/ml?continue=x")
+            return browser._current
+
+        browser.goto = consent_wall  # type: ignore[method-assign]
+        browser.headless = False
+        agent, results = make_agent(local_spec(headless=False, captcha_wait_s=0.05))
+        send_query(generator, agent, engine="google")
+
+        assert activity(agent) == [WORKING, ("waiting_for_user", CONSENT_REASON), WORKING, IDLE]
+        response = SearchError.model_validate(results[1].payload).response
+        assert (response["code"], response["waited"], response["headless"]) == ("consent", True, False)
+
+    def test_window_without_a_wait_reports_no_wait(self, generator, browser):
+        browser.solved_page = "google_page1.html"
+        browser.headless = False
+        agent, results = make_agent(local_spec(headless=False, captcha_wait_s=0))
+        send_query(generator, agent, engine="google")
+
+        assert activity(agent) == [WORKING, IDLE]
+        assert len(results) == 1 and results[0].is_error_message
+        response = SearchError.model_validate(results[0].payload).response
+        assert (response["code"], response["waited"], response["headless"]) == ("captcha", False, False)
+
+    def test_headless_block_reports_no_wait(self, generator, browser):
+        browser.solved_page = "google_page1.html"
+        agent, results = make_agent(local_spec(headless=True, captcha_wait_s=5))
+        send_query(generator, agent, engine="google")
+
+        assert activity(agent) == [WORKING, IDLE]
+        assert len(results) == 1 and results[0].is_error_message
+        response = SearchError.model_validate(results[0].payload).response
+        assert (response["code"], response["waited"], response["headless"]) == ("captcha", False, True)
+
+    def test_a_browser_that_fell_back_to_headless_reports_headless(self, generator, browser):
+        browser.headless = True  # asked for a window, but there was no display
+        agent, results = make_agent(local_spec(headless=False, captcha_wait_s=5))
+        send_query(generator, agent, engine="google")
+
+        assert activity(agent) == [WORKING, IDLE]
+        response = SearchError.model_validate(results[0].payload).response
+        assert (response["waited"], response["headless"]) == (False, True)
+
+    def test_every_local_failure_says_whether_it_waited(self, generator, browser):
+        agent, results = make_agent(local_spec(headless=True))
+        send_query(generator, agent, engine="altavista")
+
+        response = SearchError.model_validate(results[0].payload).response
+        assert (response["code"], response["waited"], response["headless"]) == ("unsupported_engine", False, True)
+
+    def test_provider_reports_the_end_of_each_wait(self, browser):
+        browser.headless = False
+        provider = LocalBrowserSearchResolver(
+            min_delay_s=0, max_delay_s=0, headless=False, captcha_wait_s=0.05, engines=None
+        ).get_or_resolve("org", "guild", "agent_a")
+        calls = []
+        with pytest.raises(SearchProviderError):
+            provider.search(
+                SERPQuery(engine="google", query="x", id="q1"),
+                on_blocked=lambda *args: calls.append(("blocked", *args)),
+                on_unblocked=lambda *args: calls.append(("unblocked", *args, list(browser.window))),
+            )
+        # Told after the window was minimized again.
+        assert calls == [
+            ("blocked", "Google", "captcha", 0.05),
+            ("unblocked", "Google", "timed_out", ["shown", "minimized"]),
+        ]
+
+        browser.solved_page = "google_page1.html"
+        calls.clear()
+        provider.search(
+            SERPQuery(engine="google", query="x", id="q2", num=3),
+            on_blocked=lambda *args: calls.append(("blocked", *args)),
+            on_unblocked=lambda *args: calls.append(("unblocked", *args)),
+        )
+        assert calls == [("blocked", "Google", "captcha", 0.05), ("unblocked", "Google", "solved")]
+
+    def test_a_failing_on_unblocked_does_not_fail_the_search(self, browser):
+        browser.solved_page = "google_page1.html"
+        browser.headless = False
+        provider = LocalBrowserSearchResolver(
+            min_delay_s=0, max_delay_s=0, headless=False, captcha_wait_s=5, engines=None
+        ).get_or_resolve("org", "guild", "agent_a")
+
+        def on_unblocked(engine, outcome):
+            raise RuntimeError("boom")
+
+        results = provider.search(SERPQuery(engine="google", query="x", id="q1", num=3), on_unblocked=on_unblocked)
+        assert results.count == 3
+
+    def test_done_waiting_is_sent_when_the_wait_ends_not_when_the_search_returns(self, generator):
+        UnblockingProvider.resumed.clear()
+        agent, results = make_agent(
+            DependencySpec(class_name=get_qualified_class_name(UnblockingResolver), properties={})
+        )
+        working_again_during_search = []
+
+        def watch():
+            deadline = time.time() + 5
+            while len(get_recorded_activity(agent)) < 3 and time.time() < deadline:
+                time.sleep(0.01)
+            working_again_during_search.append(len(get_recorded_activity(agent)) >= 3)
+            UnblockingProvider.resumed.set()
+
+        watcher = threading.Thread(target=watch)
+        watcher.start()
+        agent._on_message(
+            Message(
+                topics="default_topic",
+                sender=AgentTag(id="tester", name="tester"),
+                format=get_qualified_class_name(SERPQuery),
+                payload={"engine": "google", "query": "x", "id": "q1"},
+                id_obj=generator.get_id(Priority.NORMAL),
+            )
+        )
+        watcher.join()
+
+        assert activity(agent) == [WORKING, ("waiting_for_user", CAPTCHA_REASON), WORKING, IDLE]
+        # The agent was Working again while the provider still ran, not only once the search returned.
+        assert working_again_during_search == [True]
+
+    def test_a_provider_without_on_unblocked_waits_until_the_search_returns(self, generator):
+        # `CallbackProvider` predates `on_unblocked`: it takes only `on_blocked`, and its wait ends with the search.
+        agent, results = make_agent(
+            DependencySpec(class_name=get_qualified_class_name(CallbackResolver), properties={})
+        )
+        send_query(generator, agent, engine="bing")
+
+        assert activity(agent) == [
+            WORKING,
+            ("waiting_for_user", "Bing wants you to accept its cookie choices in the Chrome window to continue."),
+            WORKING,
+            IDLE,
+        ]
+        assert results[-1].format == get_qualified_class_name(SERPResults)
+
+    def test_a_provider_without_any_callback_still_works(self, generator):
+        agent, results = make_agent(canned("plain"))
+        send_query(generator, agent)
+
+        assert activity(agent) == [WORKING, IDLE]
+        assert SERPResults.model_validate(results[0].payload).query == "plain"
+
+    def test_search_with_passes_only_the_callbacks_a_provider_takes(self):
+        seen = {}
+
+        class OnlyOnBlocked(SearchProvider):
+            def search(self, query, on_blocked=None):
+                seen["on_blocked"] = on_blocked
+                return SERPResults(engine=query.engine, query=query.query, count=0, id=query.id, results=[])
+
+        class Both(SearchProvider):
+            def search(self, query, **callbacks):
+                seen.update(callbacks)
+                return SERPResults(engine=query.engine, query=query.query, count=0, id=query.id, results=[])
+
+        def on_blocked(engine, reason, wait_s):
+            pass
+
+        def on_unblocked(engine, outcome):
+            pass
+
+        query = SERPQuery(engine="google", query="x", id="q1")
+        search_with(OnlyOnBlocked(), query, on_blocked, on_unblocked)
+        assert seen == {"on_blocked": on_blocked}
+        seen.clear()
+        search_with(Both(), query, on_blocked, on_unblocked)
+        assert seen == {"on_blocked": on_blocked, "on_unblocked": on_unblocked}
+
+    def test_search_run_hands_over_the_ends_of_waits(self):
+        def search(on_blocked, on_unblocked):
+            on_blocked("Google", "captcha", 1.0)
+            on_unblocked("Google", "timed_out")
+            raise SearchProviderError({"code": "captcha"})
+
+        run = SearchRun(search)
+        assert list(run.events()) == [Blocked("Google", "captcha", 1.0), Unblocked("Google", "timed_out")]
+        with pytest.raises(SearchProviderError):
+            run.result()
+
+    def test_a_wait_without_time_is_not_shown(self, generator):
+        class ZeroWait(SearchProvider):
+            def search(self, query, on_blocked=None):
+                on_blocked("Bing", "captcha", 0.0)
+                return SERPResults(engine=query.engine, query=query.query, count=0, id=query.id, results=[])
+
+        class ZeroWaitResolver(DependencyResolver[SearchProvider]):
+            def resolve(self, org_id, guild_id, agent_id):
+                return ZeroWait()
+
+        with patch.object(CallbackResolver, "resolve", ZeroWaitResolver.resolve):
+            agent, results = make_agent(
+                DependencySpec(class_name=get_qualified_class_name(CallbackResolver), properties={})
+            )
+            send_query(generator, agent, engine="bing")
+
+        assert activity(agent) == [WORKING, IDLE]
+        assert results[0].format == get_qualified_class_name(SearchUpdate)

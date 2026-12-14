@@ -40,9 +40,14 @@ The messages are the same as [`SERPAgent`](serp_agent.md) and [`LocalSERPAgent`]
 | `code` | Why the search failed. SerpAPI: `search_timeout`, `search_unavailable`, `search_provider_error`, `search_rejected`, `invalid_provider_response`, `unsupported_engine`. Local browser: `captcha`, `consent`, `timeout`, `unsupported_engine`, `browser_error` (see [LocalSERPAgent errors](local_serp_agent.md#errors)). |
 | `error` | A human-readable message. SerpAPI errors never include the client's own message, which can contain the API key. |
 
-The local browser provider also sets `engine` and `reason` (the same value as `code`).
+The local browser provider also sets `engine`, `reason` (the same value as `code`), `waited` (whether the search waited for the user to clear a CAPTCHA or consent page) and `headless` (whether the browser ran headless). Together they tell the cases apart (see [LocalSERPAgent errors](local_serp_agent.md#errors)).
 
 - **Progress:** `SearchUpdate(id, engine, reason, wait_s)`, when the local browser's window waits for the user to solve a CAPTCHA (`reason: "captcha"`) or consent page (`"consent"`) shown by `engine` (its display name, such as `Google`), for up to `wait_s` seconds. It is sent as the wait starts, before the `SERPResults` or `SearchError`. SerpAPI never sends one.
+- **Waiting for the user:** while that window waits, the agent reports itself as waiting for the user (`ctx.waiting_for_user`), so Rustic Studio shows "Waiting for you" with a reason naming the engine:
+  - a CAPTCHA: "Google wants to check you're not a robot. Solve it in the Chrome window to continue."
+  - a consent page: "Google wants you to accept its cookie choices in the Chrome window to continue."
+
+  The agent is Working again (`ctx.done_waiting`) when the user clears the page, when the wait times out, or when the search returns. This needs `rusticai-core` 1.5.7 or later, which the package requires.
 
 If the `search` dependency itself cannot be created, the agent does not start: for example, `SerpApiSearchResolver` checks that its key is set.
 
@@ -66,7 +71,7 @@ from rustic_ai.serpapi.search import SearchProvider, SearchProviderError
 
 
 class MySearch(SearchProvider):
-    def search(self, query: SERPQuery, on_blocked=None) -> SERPResults:
+    def search(self, query: SERPQuery, on_blocked=None, on_unblocked=None) -> SERPResults:
         ...  # on failure: raise SearchProviderError({"status": "Error", "provider": "my_search", "code": "...", "error": "..."})
 
 
@@ -75,4 +80,7 @@ class MySearchResolver(DependencyResolver[SearchProvider]):
         return MySearch()
 ```
 
-A provider that waits for the user calls `on_blocked(engine, reason, wait_s)` once per wait, just before it, from any thread; the agent sends it on as a `SearchUpdate`. A provider whose `search` takes only the query still works and never sends one.
+A provider that waits for the user calls `on_blocked(engine, reason, wait_s)` once per wait, just before it, and `on_unblocked(engine, outcome)` once the wait is over, with `outcome` `"solved"` or `"timed_out"`. It may call them from any thread. The agent sends `on_blocked` on as a `SearchUpdate` and shows the wait from `on_blocked` to `on_unblocked`. Both callbacks are optional:
+
+- A provider whose `search` takes `on_blocked` but not `on_unblocked` is called without it, and its wait ends when the search returns.
+- A provider whose `search` takes only the query still works and never sends a `SearchUpdate`.
