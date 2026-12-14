@@ -43,6 +43,7 @@ class TestVerdicts:
         [
             (Reason.DEPENDENCY_INSTALL_FAILED, Cause.DEPENDENCY_UNRESOLVABLE, True),
             (Reason.DEPENDENCY_INSTALL_FAILED, Cause.PACKAGE_MISMATCH, True),
+            (Reason.SPAWN_REJECTED, Cause.CONSENT_REQUIRED, True),
             (Reason.DEPENDENCY_INSTALL_FAILED, Cause.NETWORK, False),
             (Reason.DEPENDENCY_INSTALL_FAILED, Cause.SERVICE_ERROR, False),
             (Reason.INTERNAL_ERROR, Cause.DISK_FULL, True),
@@ -174,6 +175,14 @@ class TestClassifyingAgentStartup:
         assert classify_launch_error(ImportError("nope")) == (Reason.AGENT_IMPORT_FAILED, None)
         assert classify_launch_error(LaunchFailureError(Reason.CREDENTIAL_MISSING, "key")) == (
             Reason.CREDENTIAL_MISSING,
+            None,
+        )
+
+    def test_a_launch_failure_error_carries_its_cause(self):
+        error = LaunchFailureError(Reason.SPAWN_REJECTED, "an effect is not agreed", cause=Cause.CONSENT_REQUIRED)
+        assert classify_launch_error(error) == (Reason.SPAWN_REJECTED, Cause.CONSENT_REQUIRED)
+        assert classify_launch_error(LaunchFailureError(Reason.SPAWN_REJECTED, "refused")) == (
+            Reason.SPAWN_REJECTED,
             None,
         )
 

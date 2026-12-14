@@ -76,8 +76,11 @@ def classify_launch_error(error: BaseException) -> Tuple[LaunchFailureReason, Op
 
     A failure in the agent's constructor is ``agent_error``, which no retry clears, unless the
     exception, or one it was raised from, is a network error or a timeout. Reasons that are final
-    already (an import failure, an invalid spec) need no cause.
+    already (an import failure, an invalid spec) need no cause. A ``LaunchFailureError`` with a cause
+    carries its own.
     """
+    if isinstance(error, LaunchFailureError) and error.cause is not None:
+        return error.reason, error.cause
     reason = classify_launch_failure(error)
     if reason != LaunchFailureReason.AGENT_INIT_FAILED:
         return reason, None

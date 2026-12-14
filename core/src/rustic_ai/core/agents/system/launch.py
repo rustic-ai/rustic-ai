@@ -99,6 +99,7 @@ class LaunchFailureCause(str, Enum):
 
     DEPENDENCY_UNRESOLVABLE = "dependency_unresolvable"
     PACKAGE_MISMATCH = "package_mismatch"
+    CONSENT_REQUIRED = "consent_required"
     DISK_FULL = "disk_full"
     PERMISSION_DENIED = "permission_denied"
     PROGRAM_NOT_RUNNABLE = "program_not_runnable"
@@ -121,6 +122,7 @@ FINAL_CAUSES: FrozenSet[LaunchFailureCause] = frozenset(
     {
         LaunchFailureCause.DEPENDENCY_UNRESOLVABLE,
         LaunchFailureCause.PACKAGE_MISMATCH,
+        LaunchFailureCause.CONSENT_REQUIRED,
         LaunchFailureCause.DISK_FULL,
         LaunchFailureCause.PERMISSION_DENIED,
         LaunchFailureCause.PROGRAM_NOT_RUNNABLE,
@@ -160,11 +162,12 @@ def _known_stage(value: object) -> object:
 
 
 class LaunchFailureError(RuntimeError):
-    """Raised while constructing an agent when the failure reason is known exactly."""
+    """Raised while constructing an agent when the failure reason is known exactly, with its cause when known."""
 
-    def __init__(self, reason: LaunchFailureReason, message: str):
+    def __init__(self, reason: LaunchFailureReason, message: str, cause: Optional[LaunchFailureCause] = None):
         super().__init__(message)
         self.reason = reason
+        self.cause = cause
 
 
 class AgentLaunchPhase(str, Enum):

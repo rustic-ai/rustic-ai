@@ -9357,7 +9357,7 @@ url = "pandas-analyst"
 
 [[package]]
 name = "rusticai-playwright"
-version = "1.6.0"
+version = "1.6.1"
 description = "Rustic AI module for scraping using playwright"
 optional = false
 python-versions = ">=3.13,<3.14"
@@ -9448,7 +9448,7 @@ url = "research-manager"
 
 [[package]]
 name = "rusticai-serpapi"
-version = "1.6.0"
+version = "1.6.1"
 description = "Rustic AI module supporting Search through SerpApi"
 optional = false
 python-versions = ">=3.13,<3.14"
