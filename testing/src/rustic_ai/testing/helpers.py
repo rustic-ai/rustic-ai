@@ -21,19 +21,38 @@ from rustic_ai.core.utils.gemstone_id import GemstoneID
 T = TypeVar("T", bound=Agent)
 
 
+RECORDED_ACTIVITY_ATTR = "_recorded_activity"
+
+
+def get_recorded_activity(agent: Agent) -> List[Message]:
+    """The activity messages a wrapped agent sent, in order: Working, Waiting for you, Idle.
+
+    Activity is recorded apart from the messages ``wrap_agent_for_testing`` returns, which it never
+    joins. Read each payload with ``AgentActivity.model_validate``.
+    """
+    return getattr(agent, RECORDED_ACTIVITY_ATTR, [])
+
+
 def wrap_agent_for_testing(
     agent_spec: AgentSpec, dependency_map: Dict[str, DependencySpec] = {}, organization_id: str = "test_organization_id"
 ) -> Tuple[Agent, List[Message]]:
     """
     Wrap agent for testing.
+
+    Returns the agent and the list its sent messages are collected in. The activity it reports
+    (``ctx._send_activity``) is recorded in a list of its own: see ``get_recorded_activity``.
     """
 
     results: List[Message] = []
+    activity: List[Message] = []
 
     class MockProcessContext(ProcessContext):
 
         def __init__(self, agent: T, message: Message, method_name: str, payload_type: type):
             super().__init__(agent, message, method_name, payload_type)
+
+        def _publish_activity(self, message: Message) -> None:
+            activity.append(message)
 
         def send(
             self: ProcessContext,
@@ -129,6 +148,8 @@ def wrap_agent_for_testing(
         1,
         organization_id=organization_id,
     )
+
+    setattr(agent, RECORDED_ACTIVITY_ATTR, activity)
 
     agent._make_process_context = MagicMock()  # type: ignore
     agent._make_process_context.side_effect = lambda message, mname, payload_type, sf, ef, omf: MockProcessContext(

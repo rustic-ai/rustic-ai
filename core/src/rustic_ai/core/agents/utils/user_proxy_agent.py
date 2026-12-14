@@ -79,6 +79,9 @@ class UserProxyAgent(Agent[UserProxyAgentProps], GuildRefreshMixin):
 
     BROADCAST_TOPIC = "user_message_broadcast"
 
+    # A user's proxy relays; what the user's agents do is reported by them, not by it.
+    reports_activity = False
+
     def __init__(self):
         self.user_id = self.config.user_id
         self.user_topic = UserProxyAgent.get_user_inbox_topic(self.user_id)

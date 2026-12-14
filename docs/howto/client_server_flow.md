@@ -256,12 +256,51 @@ Provides real-time guild and agent health status.
         }
       }
     },
+    "user_agents": [],
+    "generated_at": "2025-01-15T10:00:00.010000+00:00",
+    "activity": {
+      "agent_id_1": {"kind": "working", "since": "2025-01-15T09:59:58.120000+00:00", "reason": null}
+    },
     "guild_health": "ok"
   },
   "sender": {"id": "guild_manager_id", "name": "GuildManagerAgent"},
   "timestamp": 1642234567890
 }
 ```
+
+- `generated_at` is the manager's clock when it built the report. Every time in the report is measured against it, never against the reader's clock.
+- `activity` is what each running agent is doing, the same map `AgentActivityUpdate` carries (below). A current core always sends it, as `{}` when no agent has reported activity. A report without the key (an older core, or one the platform made itself) says nothing about activity: keep the map you have.
+- The manager publishes a report when an agent's status, launch or failure changes, not on every heartbeat: a heartbeat that changes only its times or `checkmeta` publishes nothing. When a client sends a `HealthCheckRequest` on `guild_status_topic` (the system socket does on connect), the manager answers with one full report, so a newly opened client has the current state.
+- The manager also sends its own `HealthCheckRequest` every 60 seconds while the guild runs, so agent liveness is checked with no client connected.
+- The user proxy relays each report to the user's system notifications topic as well, so a client on both topics gets it twice, the relayed copy later. Keep the map from whichever report or update has the latest `generated_at`.
+
+#### AgentActivityUpdate
+What each running agent is doing: Working, Idle, or Waiting for the user. The guild manager publishes it on `guild_activity_topic`, a topic no agent subscribes to, at most once every 500 ms and only when the map changed. It holds the full map, not a change.
+
+```json
+{
+  "format": "rustic_ai.core.guild.agent_ext.mixins.health.AgentActivityUpdate",
+  "payload": {
+    "activity": {
+      "agent_id_1": {"kind": "working", "since": "2025-01-15T10:00:00.123000+00:00", "reason": null},
+      "agent_id_2": {
+        "kind": "waiting_for_user",
+        "since": "2025-01-15T10:00:05.000000+00:00",
+        "reason": "Google wants to check you're not a robot. Solve it in the Chrome window to continue."
+      },
+      "agent_id_3": {"kind": "idle", "since": "2025-01-15T09:59:40.000000+00:00", "reason": null}
+    },
+    "generated_at": "2025-01-15T10:00:06.000000+00:00"
+  },
+  "sender": {"id": "guild_manager_id", "name": "GuildManagerAgent"}
+}
+```
+
+- Keys are agent ids. An agent that has reported activity is in the map, Idle included; one never heard from (on an older core, say) is absent, which is not the same as Idle.
+- `kind` is `idle`, `working` or `waiting_for_user`. Read a kind you don't know as absent.
+- `since` is when the current kind started, by the manager's clock; measure elapsed time against `generated_at`, not the reader's clock. `reason` is set only for `waiting_for_user`.
+- The same map is in every `AgentsHealthReport`; the two arrive on different topics, in no set order, so keep the one with the latest `generated_at`.
+- Forge's system socket subscribes to `guild_activity_topic` and delivers the update with format `agentActivity`. This API server's system socket subscribes to `guild_status_topic` only, so here the map arrives in the health report.
 
 #### ParticipantList
 List of all agents/participants in the guild.
@@ -388,6 +427,7 @@ userWS.send(JSON.stringify({
 |--------|---------|-----------|
 | `rustic_ai.core.guild.agent_ext.mixins.health.AgentsHealthReport` | Guild health status | Server → Client |
 | `rustic_ai.core.guild.agent_ext.mixins.health.Heartbeat` | Individual agent heartbeat | Server → Client |
+| `rustic_ai.core.guild.agent_ext.mixins.health.AgentActivityUpdate` | What each agent is doing (`guild_activity_topic`) | Server → Client |
 | `Participants` | Agent/participant list | Server → Client |
 | `participantsRequest` | Request participant list | Client → Server |
 | `stopGuildRequest` | Stop guild operation | Client → Server |

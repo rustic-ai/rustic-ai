@@ -8,7 +8,7 @@ protocol member: users can't reach it through their proxy.
 from datetime import datetime, timedelta
 import json
 import time
-from typing import Callable, List, Optional
+from typing import Callable, Dict, List, Optional
 import uuid
 
 from pydantic import BaseModel
@@ -887,7 +887,7 @@ class TestGuildManagerLaunches:
             manager = _manager(guild)
             monkeypatch.setattr(manager.guild, "launch_agent", lambda spec, launch_id=None: None)
             engine = manager.guild.execution_engine
-            named = {}
+            named: Dict[str, str] = {}
             engine.current_launch_id = lambda guild_id, agent_id: named.get(agent_id)
             spec = _spec(EchoAgent, "late")
             manager.guild.register_agent(spec)

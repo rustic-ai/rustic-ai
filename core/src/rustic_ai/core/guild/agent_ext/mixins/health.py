@@ -8,9 +8,11 @@ from pydantic import (
     Field,
     JsonValue,
     SerializationInfo,
+    SerializerFunctionWrapHandler,
     computed_field,
     field_serializer,
     field_validator,
+    model_serializer,
 )
 
 from rustic_ai.core.agents.system.launch import (
@@ -86,6 +88,71 @@ class Heartbeat(BaseModel):
         return v.isoformat()
 
 
+class AgentActivityKind(str, Enum):
+    """What a running agent is doing."""
+
+    IDLE = "idle"
+    WORKING = "working"
+    WAITING_FOR_USER = "waiting_for_user"
+
+
+def _read_activity_kind(value: object) -> object:
+    # A kind a later runtime adds is unknown here: it reads as absent, so the event is still read.
+    if isinstance(value, str) and value not in AgentActivityKind._value2member_map_:
+        return None
+    return value
+
+
+class AgentActivity(BaseModel):
+    """An agent's own report of what it is doing, sent to the guild manager when it changes.
+
+    It carries no time: the manager stamps its own when it receives the event. ``message_id`` names
+    the message the agent is handling, not this event's own message. ``reason`` is only for
+    ``waiting_for_user``. ``launch_id`` is None from an engine that sets none.
+    """
+
+    kind: Optional[AgentActivityKind] = None
+    message_id: Optional[int] = None
+    reason: Optional[str] = None
+    launch_id: Optional[str] = None
+
+    @field_validator("kind", mode="before")
+    @classmethod
+    def _read_kind(cls, value: object) -> object:
+        return _read_activity_kind(value)
+
+
+class AgentActivityEntry(BaseModel):
+    """One agent's current activity, as the guild manager holds it.
+
+    ``since`` is the manager's receipt time of the event that started the current kind, by the
+    manager's clock. ``reason`` is set only while waiting for the user.
+    """
+
+    kind: AgentActivityKind
+    since: UtcDatetime
+    reason: Optional[str] = None
+
+    @field_serializer("since")
+    def serialize_since(self, v: datetime, info: SerializationInfo) -> str:
+        return v.isoformat()
+
+
+class AgentActivityUpdate(BaseModel):
+    """Every agent's current activity, published by the guild manager on ``guild_activity_topic``.
+
+    Keys are agent ids. An agent never heard from is absent. ``generated_at`` is the manager's clock,
+    as in ``AgentsHealthReport``, so a reader keeps whichever of the two maps is latest.
+    """
+
+    activity: Dict[str, AgentActivityEntry] = Field(default_factory=dict)
+    generated_at: UtcDatetime = Field(default_factory=utc_now)
+
+    @field_serializer("generated_at")
+    def serialize_generated_at(self, v: datetime, info: SerializationInfo) -> str:
+        return v.isoformat()
+
+
 class AgentsHealthReport(BaseModel):
     agents: Dict[str, Heartbeat] = Field(default_factory=dict)
     # Agents that belong to one user (their proxies). Each user's client checks its own; one user's
@@ -94,10 +161,21 @@ class AgentsHealthReport(BaseModel):
     # When the manager built the report, by its own clock: every time in the report is measured
     # against it, never against the reader's clock.
     generated_at: Optional[UtcDatetime] = None
+    # Every agent's current activity, as in ``AgentActivityUpdate``. The manager always sets it, as
+    # ``{}`` when nothing is active. None (a report from an older core, or one the platform made) is
+    # left out of the serialized report, so a relayed copy never gains an empty map.
+    activity: Optional[Dict[str, AgentActivityEntry]] = None
 
     @field_serializer("generated_at")
     def serialize_generated_at(self, v: Optional[datetime], info: SerializationInfo) -> Optional[str]:
         return v.isoformat() if v is not None else None
+
+    @model_serializer(mode="wrap")
+    def _leave_out_absent_activity(self, handler: SerializerFunctionWrapHandler) -> Dict[str, object]:
+        data = handler(self)
+        if isinstance(data, dict) and data.get("activity", {}) is None:
+            del data["activity"]
+        return data
 
     @computed_field  # type: ignore[misc]
     @property
@@ -130,6 +208,9 @@ class AgentsHealthReport(BaseModel):
 
 class HealthConstants:
     HEARTBEAT_TOPIC = "heartbeat"
+    # How long an activity message is meant to live. Activity is current state: a stale copy is
+    # worth nothing to a reader that comes later.
+    ACTIVITY_TTL_SECONDS = 60
 
 
 if HealthConstants.HEARTBEAT_TOPIC not in GuildTopics.ESSENTIAL_TOPICS:

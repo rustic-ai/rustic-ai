@@ -79,9 +79,34 @@ class AgentMode(Enum):
     REMOTE = "remote"
 
 
+_ACTIVITY_LOCAL = threading.local()
+
+
+class _MessageActivity:
+    """What an agent reports while it handles one message.
+
+    Created when the message arrives; the first counting processor that passes its predicates
+    starts it (Working), and the end of ``Agent._on_message`` ends it (Idle). ``context`` is the
+    context of that first processor, through which every change is sent.
+    """
+
+    __slots__ = ("message_id", "kind", "reason", "context")
+
+    def __init__(self, message_id: int):
+        self.message_id = message_id
+        self.kind: Optional[str] = None
+        self.reason: Optional[str] = None
+        self.context: Optional["ProcessContext"] = None
+
+
 class Agent(Generic[APT], metaclass=AgentMetaclass):  # type: ignore
     """
     Base class for all agents
+
+    Activity: while an agent handles a message, it tells the guild manager it is Working, and Idle
+    when the message is done. Nothing in an agent's code is needed for that. A class that must not
+    report activity (the guild manager, a user's proxy) sets ``reports_activity = False``; the
+    default, when no class in its hierarchy sets it, is True.
     """
 
     def __init__(
@@ -343,6 +368,26 @@ class Agent(Generic[APT], metaclass=AgentMetaclass):  # type: ignore
         """
         return self._id_generator.get_id(priority)
 
+    def _reports_activity(self) -> bool:
+        return bool(getattr(type(self), "reports_activity", True))
+
+    def _activity_stack(self) -> List[Optional[_MessageActivity]]:
+        """The activity of each message this thread is handling for this agent, innermost last.
+
+        A stack, since an in-process backend can deliver a message to this agent while the same
+        thread is still inside one of its processors.
+        """
+        # Kept per thread outside the agent, so the agent stays picklable.
+        stacks: Optional[Dict[int, List[Optional[_MessageActivity]]]] = getattr(_ACTIVITY_LOCAL, "stacks", None)
+        if stacks is None:
+            stacks = {}
+            _ACTIVITY_LOCAL.stacks = stacks
+        return stacks.setdefault(id(self), [])
+
+    def _current_activity(self) -> Optional[_MessageActivity]:
+        stack = getattr(_ACTIVITY_LOCAL, "stacks", {}).get(id(self))
+        return stack[-1] if stack else None
+
     def _on_message(self, message: Message) -> None:
         """
         Handles a message received by the agent.
@@ -350,10 +395,23 @@ class Agent(Generic[APT], metaclass=AgentMetaclass):  # type: ignore
         Args:
             message (Message): The message received by the agent.
         """
-        handlers = self._get_applicable_processors(message)
+        activity = _MessageActivity(message.id) if self._reports_activity() else None
+        stack = self._activity_stack()
+        stack.append(activity)
+        try:
+            handlers = self._get_applicable_processors(message)
 
-        for name, mh in handlers.items():
-            mh.handler(self, message)
+            for name, mh in handlers.items():
+                mh.handler(self, message)
+        finally:
+            stack.pop()
+            if not stack:
+                getattr(_ACTIVITY_LOCAL, "stacks", {}).pop(id(self), None)
+            # The message is done, on return or on error: Idle, which also closes an open wait.
+            if activity is not None and activity.kind is not None and activity.context is not None:
+                activity.kind = "idle"
+                activity.reason = None
+                activity.context._send_activity("idle")
 
     def _init_client(self, client_class: Type[Client], client_properties: Dict[str, Any]) -> Client:
         """
@@ -499,6 +557,9 @@ class ProcessContext[MDT]:
         )
 
         self._msg_context: JsonDict = deepcopy(message.session_state) if message.session_state else {}
+        # The activity of the message this context handles; None for a processor that doesn't
+        # count (``handle_essential``), an agent that doesn't report, or a context made outside one.
+        self._activity: Optional[_MessageActivity] = None
 
     def _get_id(self, priority: Priority) -> GemstoneID:
         return self._agent._generate_id(priority)
@@ -615,6 +676,100 @@ class ProcessContext[MDT]:
             self._origin_message.routing_slip = RoutingSlip()
 
         self._origin_message.routing_slip.add_step(routing_entry)
+
+    def waiting_for_user(self, reason: str) -> None:
+        """Announce that this agent is waiting for the user to do something it can observe.
+
+        Studio then shows "Waiting for you" for the agent, with ``reason`` in its details. Call it on
+        the processor's thread, at the moment the agent starts waiting.
+
+        A wait announces; it delivers nothing back. The agent learns the wait is over by watching
+        for it itself, with a timeout: a CAPTCHA, a consent page or a sign-in in the agent's own
+        browser window, which it checks every few seconds until it clears or the time runs out.
+
+        Never use it to wait for an answer in the chat. An agent that needs the user's answer sends
+        the question as an ordinary message, keeps what it needs in session or guild state, and
+        returns, so it is Idle; the reply arrives later as a new message. A processor that blocked
+        for the reply would hold the agent's thread, and the reply couldn't be handled.
+
+        An agent has at most one open wait: a second call replaces the reason. ``done_waiting``
+        ends it, and so does the end of the message, on return or on error. Called where activity
+        isn't tracked (a ``handle_essential`` processor, an agent with ``reports_activity = False``),
+        it does nothing.
+
+        Args:
+            reason: One sentence the user reads, saying what to do and where.
+        """
+        activity = self._activity
+        if activity is None:
+            logging.debug("waiting_for_user called where activity isn't tracked; ignored")
+            return
+        activity.kind = "waiting_for_user"
+        activity.reason = reason
+        self._send_activity("waiting_for_user", reason)
+
+    def done_waiting(self) -> None:
+        """End the wait ``waiting_for_user`` opened: the agent is Working again.
+
+        Call it on the processor's thread when the agent sees the wait is over, solved or timed out.
+        Without an open wait it does nothing. The end of the message also ends a wait.
+        """
+        activity = self._activity
+        if activity is None or activity.kind != "waiting_for_user":
+            return
+        activity.kind = "working"
+        activity.reason = None
+        self._send_activity("working")
+
+    def _start_activity(self) -> None:
+        """Called once a counting processor has passed its predicates: the message is now Working.
+        A second processor for the same message joins the same stretch of Working."""
+        activity = self._agent._current_activity()
+        if activity is None:
+            return
+        self._activity = activity
+        if activity.kind is None:
+            activity.kind = "working"
+            activity.context = self
+            self._send_activity("working")
+
+    def _send_activity(self, kind: str, reason: Optional[str] = None) -> None:
+        """Send the agent's activity to the guild manager's inbox. The one path activity takes.
+
+        The message is minimal and new: no routing slip, an empty history, no session state, no
+        ``in_response_to``, a short ``ttl``, HIGH priority. It bypasses on-send fixtures and outgoing
+        message modifiers. It never fails the processor: any error is logged and the event dropped.
+        """
+        try:
+            from rustic_ai.core.guild.agent_ext.mixins.health import (
+                AgentActivity,
+                HealthConstants,
+            )
+            from rustic_ai.core.guild.builders import GuildHelper
+
+            activity = AgentActivity.model_validate(
+                {
+                    "kind": kind,
+                    "message_id": self._origin_message.id,
+                    "reason": reason if kind == "waiting_for_user" else None,
+                    "launch_id": getattr(self._agent, "_launch_id", None),
+                }
+            )
+            manager_inbox = GuildTopics.get_agent_inbox(GuildHelper.get_manager_agent_id(self._agent.guild_id))
+            message = Message(
+                id_obj=self._get_id(Priority.HIGH),
+                topics=manager_inbox,
+                sender=self._agent.get_agent_tag(),
+                payload=activity.model_dump(mode="json"),
+                format=get_qualified_class_name(AgentActivity),
+                ttl=HealthConstants.ACTIVITY_TTL_SECONDS,
+            )
+            self._publish_activity(message)
+        except Exception:
+            logging.exception(f"Could not send the activity of {self._agent.id} ({kind}); dropped")
+
+    def _publish_activity(self, message: Message) -> None:
+        self._client.publish(message)
 
     def send_error(self, payload: BaseModel, reason: Optional[str] = None) -> List[GemstoneID]:
         """
@@ -1173,6 +1328,9 @@ def processor(
                 context = self._make_process_context(
                     msg, func.__name__, clz, send_fixtures, error_fixtures, mod_fixtures
                 )
+                if not handle_essential:
+                    # Platform processors (health, state, stop, the launch deadline) never count.
+                    context._start_activity()
 
                 dependencies = ProcessorHelper.resolve_dependencies(self, deps, context, func.__name__)
                 if dependencies is None:

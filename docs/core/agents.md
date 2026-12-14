@@ -13,6 +13,7 @@ Agents are the fundamental, autonomous, and message-driven entities in Rustic AI
 - [Agent Fixtures and Modifiers](#agent-fixtures-and-modifiers-agentfixtures)
 - [Dependency Injection in Handlers](#dependency-injection-in-handlers)
 - [Agent State Management](#agent-state-management)
+- [Activity: Working, Idle and Waiting for You](#activity-working-idle-and-waiting-for-you)
 - [Error Handling Strategies](#error-handling-strategies)
 - [Testing Agents in Isolation](#testing-agents-in-isolation)
 - [Agent Mixins: Behind-the-Scenes Support](#agent-mixins-behind-the-scenes-support)
@@ -471,6 +472,71 @@ from rustic_ai.core.state.models import StateOwner, StateUpdateRequest
 
 For detailed information, see the [State Management documentation](state_management.md).
 
+## Activity: Working, Idle and Waiting for You
+
+While a chat runs, the user sees what each agent is doing: Working, Idle, or Waiting for you. You write no code for Working and Idle.
+
+### Working and Idle
+
+An agent reports its activity to the guild manager as it changes, on the thread handling the message:
+
+- **Working** when the first processor for a message passes its predicates. A message handled by two processors is one stretch of Working.
+- **Idle** when the agent is done with the message, whether its processors returned or raised.
+
+Processors declared with `handle_essential=True` (health checks, state, stopping the guild) never count. Every activity report goes to the guild manager's inbox only, so no other agent receives it. A failure to send one is logged and dropped; it never fails your processor.
+
+The manager keeps the activity of every agent and publishes it to the platform on `guild_activity_topic` (see [Client-Server Flow](../howto/client_server_flow.md#agentactivityupdate)).
+
+### Waiting for the user: `ctx.waiting_for_user` and `ctx.done_waiting`
+
+`ctx.waiting_for_user(reason)` announces that the agent is waiting for the user; the user sees "Waiting for you" and your `reason`. `ctx.done_waiting()` returns the agent to Working. Call both on the processor's thread.
+
+```python
+@agent.processor(SearchRequest)
+def search(self, ctx: agent.ProcessContext[SearchRequest]) -> None:
+    page = self.browser.open(ctx.payload.query)
+    if page.is_captcha():
+        ctx.waiting_for_user("Google wants to check you're not a robot. Solve it in the Chrome window to continue.")
+        solved = self.browser.wait_until(lambda: not page.is_captcha(), timeout_s=120)
+        ctx.done_waiting()
+        if not solved:
+            raise SearchBlocked("captcha")
+    ctx.send(SearchResults(results=page.results()))
+```
+
+The contract:
+
+- **A wait announces; it delivers nothing back.** The agent learns the wait is over by watching for it itself.
+- **Use it only while the agent waits for something it can observe, with a timeout:** a CAPTCHA, a consent page or a sign-in in the agent's own browser window, which it checks every few seconds until it clears or the time runs out.
+- **Never use it to wait for an answer in the chat.** An agent that needs the user's answer sends the question as an ordinary message, keeps what it needs in session or guild state, and returns, so it is Idle. The reply arrives later as a new message, handled by a processor like any other. A processor that blocked for the reply would hold the agent's thread, and the reply couldn't be handled while it runs.
+- **One open wait.** A second `waiting_for_user` replaces the reason. The end of the message closes the wait, on return or on error.
+- **A wait is for the chat's creator.** Other participants see it as waiting for the creator.
+- **Write the reason for the user:** one sentence saying what to do and where.
+- Called in a `handle_essential` processor, or in an agent that doesn't report activity, both calls do nothing.
+
+### `reports_activity`
+
+A class that must not report activity sets `reports_activity = False`. The guild manager and the user proxy do: one handles protocol messages, the other relays the user's messages. Leave it alone in your own agents.
+
+```python
+class MyRelayAgent(Agent[MyProps]):
+    reports_activity = False
+```
+
+### Testing
+
+`wrap_agent_for_testing` records activity apart from the messages it returns, so your existing assertions are unchanged. Read it with `get_recorded_activity`:
+
+```python
+from rustic_ai.core.guild.agent_ext.mixins.health import AgentActivity
+from rustic_ai.testing.helpers import get_recorded_activity, wrap_agent_for_testing
+
+agent, results = wrap_agent_for_testing(spec)
+agent._on_message(message)
+kinds = [AgentActivity.model_validate(m.payload).kind for m in get_recorded_activity(agent)]
+assert [k.value for k in kinds] == ["working", "waiting_for_user", "working", "idle"]
+```
+
 ## Error Handling Strategies
 
 Robust agents need to handle errors gracefully.
@@ -631,6 +697,7 @@ def test_greeter(greeter_test_setup):
 - **Simulating Input**: Craft `Message` objects with appropriate `payload`, `format`, `sender`, `id_obj` (using the provided `id_generator`), etc., to correctly trigger your target handler.
 - **Invoking Handler**: Call `agent_instance._on_message(input_message)` to simulate message arrival. The `AgentMetaclass` and base `Agent` logic will then find and invoke the correct `@processor`.
 - **Capturing & Asserting Output**: The `results` list returned by `wrap_agent_for_testing` collects all `Message` objects sent by the agent. Assert their `payload`, `format`, `recipient_list`, `in_response_to` field, etc.
+- **Activity**: The agent's activity (Working, Waiting for you, Idle) never joins `results`; read it with `get_recorded_activity(agent)` ([Activity](#activity-working-idle-and-waiting-for-you)).
 
 ### Mocking External Calls with `unittest.mock.patch`
 

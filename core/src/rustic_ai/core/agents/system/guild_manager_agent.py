@@ -81,6 +81,9 @@ class GuildManagerAgent(Agent[GuildManagerAgentProps], GuildLaunchMixin):
     It isn't a user interface: it takes and sends typed protocol messages only, never chat text.
     """
 
+    # It keeps every agent's activity; it reports none of its own.
+    reports_activity = False
+
     guild_spec: GuildSpec
     launch_triggered: bool
 
