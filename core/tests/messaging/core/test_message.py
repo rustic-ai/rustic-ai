@@ -176,31 +176,35 @@ class TestMessage:
 
     def test_create_message_with_extra_parameters(self, generator):
         """
-        Tests that a ValueError is raised when creating a Message object with extra parameters.
+        Unknown fields are ignored, so a field added by a newer core or Forge can't stop an older agent.
         """
-        with pytest.raises(ValueError):
-            Message(
-                topics="topic",
-                sender=AgentTag(id="senderId", name="sender"),
-                payload={"key": "value"},
-                format=MessageConstants.RAW_JSON_FORMAT,
-                id_obj=generator.get_id(Priority.NORMAL),
-                extra_parameter="extra",
-            )
+        message = Message(
+            topics="topic",
+            sender=AgentTag(id="senderId", name="sender"),
+            payload={"key": "value"},
+            format=MessageConstants.RAW_JSON_FORMAT,
+            id_obj=generator.get_id(Priority.NORMAL),
+            extra_parameter="extra",
+        )
+        assert "extra_parameter" not in message.model_dump()
+
+        parsed = Message.from_json(message.to_json()[:-1] + ', "a_later_field": {"x": 1}}')
+        assert parsed.payload == {"key": "value"}
 
     def test_create_message_with_internal_id(self, generator):
         """
-        Tests that a ValueError is raised when creating a Message object with _id.
+        An _id passed in is ignored: the id always comes from id_obj.
         """
-        with pytest.raises(ValueError):
-            Message(
-                topics="topic",
-                sender=AgentTag(id="senderId", name="sender"),
-                payload={"key": "value"},
-                format=MessageConstants.RAW_JSON_FORMAT,
-                id_obj=generator.get_id(Priority.NORMAL),
-                _id=123,
-            )
+        id_obj = generator.get_id(Priority.NORMAL)
+        message = Message(
+            topics="topic",
+            sender=AgentTag(id="senderId", name="sender"),
+            payload={"key": "value"},
+            format=MessageConstants.RAW_JSON_FORMAT,
+            id_obj=id_obj,
+            _id=123,
+        )
+        assert message.id == id_obj.to_int()
 
     def test_message_encoder_encodes_message_to_json(self, generator):
         """

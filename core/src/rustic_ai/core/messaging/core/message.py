@@ -45,6 +45,16 @@ class ProcessStatus(StrEnum):
     COMPLETED = "completed"
 
 
+class Presentation(StrEnum):
+    """How a client shows a message sent to the user. A step is work toward the turn's answer, not the answer."""
+
+    STEP = "step"
+
+
+def _is_none(value: Any) -> bool:
+    return value is None
+
+
 class ExpressionType(StrEnum):
     JSONATA = "jsonata"
     CEL = "cel"
@@ -416,6 +426,7 @@ class RoutingRule(BaseModel):
         agent_state_update (Optional[StateTransformer]): The state update request to be applied to the agent.
         guild_state_update (Optional[StateTransformer]): The state update request to be applied to the guild.
         process_status (Optional[ProcessStatus]): The status of message processing.
+        presentation (Optional[Presentation]): How the client shows the messages this rule produces.
     """
 
     agent: Optional[AgentTag] = None
@@ -433,6 +444,8 @@ class RoutingRule(BaseModel):
     guild_state_update: Optional[StateTransformer] = None
     process_status: Optional[ProcessStatus] = None
     reason: Optional[str] = None
+    # Left out when unset, so a core that predates it still reads the rule.
+    presentation: Optional[Presentation] = Field(default=None, exclude_if=_is_none)
 
     @property
     def hashid(self) -> str:
@@ -442,6 +455,7 @@ class RoutingRule(BaseModel):
 
         Note:
             Mutable runtime fields (such as route_times, process_status, reason)
+            and presentation, which cores of different versions must hash alike,
             are excluded from the hash so that it remains a stable identifier
             for the logical routing rule across processing steps.
         """
@@ -450,7 +464,7 @@ class RoutingRule(BaseModel):
         # Exclude mutable runtime fields to keep the hash stable.
         data = self.model_dump(
             exclude_none=True,
-            exclude={"route_times", "process_status", "reason"},
+            exclude={"route_times", "process_status", "reason", "presentation"},
         )
         canonical_str = json.dumps(data, sort_keys=True)
         return hashlib.sha256(canonical_str.encode("utf-8")).hexdigest()
@@ -762,6 +776,7 @@ class MessageRoutable(BaseModel):
         context (Optional[JsonDict]): The context of the message.
         enrich_with_history (Optional[int]): The number of previous messages to include in the context.
         process_status (Optional[str]): The status of message processing.
+        presentation (Optional[Presentation]): How the client shows the message.
     """
 
     topics: Union[str, List[str]]
@@ -776,6 +791,7 @@ class MessageRoutable(BaseModel):
     context: Optional[JsonDict] = Field(default=None)
     enrich_with_history: Optional[int] = 0
     process_status: Annotated[Optional[ProcessStatus], Field(default=None)]
+    presentation: Optional[Presentation] = Field(default=None, exclude_if=_is_none)
 
 
 class Message(BaseModel):
@@ -798,12 +814,14 @@ class Message(BaseModel):
         topic_published_to (Optional[str]): The topic to which the message was published.
         enrich_with_history (Optional[int]): The number of previous messages to include in the context.
         process_status (Optional[str]): The status of message processing.
+        presentation (Optional[Presentation]): How the client shows the message.
 
     Raises:
         ValueError: If the provided payload is not JSON-serializable or if any of the attributes are not valid.
     """
 
-    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    # Unknown fields are ignored, so a field added by a newer core or Forge can't stop an older agent.
+    model_config = ConfigDict(str_strip_whitespace=True, extra="ignore")
 
     sender: AgentTag
 
@@ -835,6 +853,9 @@ class Message(BaseModel):
     enrich_with_history: Optional[int] = 0
 
     process_status: Annotated[Optional[ProcessStatus], Field(default=None)]
+
+    # Set only by the rule that produced the message, never inherited; left out when unset.
+    presentation: Optional[Presentation] = Field(default=None, exclude_if=_is_none)
 
     # Cross-guild origin tracking stack - each guild in the chain pushes an entry.
     # When a response returns, the stack is popped to route back through the chain.

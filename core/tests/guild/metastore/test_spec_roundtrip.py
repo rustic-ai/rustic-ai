@@ -94,6 +94,7 @@ def complete_spec():
         },
         "process_status": "error",
         "reason": "Keep route metadata",
+        "presentation": "step",
     }
     second_agent = deepcopy(agent) | {
         "id": "a-agent",

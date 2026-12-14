@@ -14,6 +14,7 @@ from rustic_ai.core.agents.system.models import (
 from rustic_ai.core.guild import BaseAgentProps
 from rustic_ai.core.guild.agent import (
     Agent,
+    AgentFixtures,
     AgentType,
     ProcessContext,
     SelfReadyNotification,
@@ -208,11 +209,19 @@ class UserProxyAgent(Agent[UserProxyAgentProps], GuildRefreshMixin):
             destination=RoutingDestination(
                 topics=self.user_notifications_topic,
             ),
+            # The one place presentation carries over: the user sees the message as its sender marked it.
+            presentation=ctx.message.presentation,
         )
 
         ctx.add_routing_step(routing_entry)
 
         ctx.send_dict(ctx.payload, format=ctx.message.format, forwarding=True)
+
+    @AgentFixtures.outgoing_message_modifier
+    def keep_error_flag_on_forward(self, ctx: ProcessContext, message: Message) -> None:
+        # A forward is sent as a plain message; an error stays marked, so the user's client can tell it from an answer.
+        if ctx.method_name == "forward_message_to_user" and ctx.message.is_error_message:
+            message.is_error_message = True
 
     @staticmethod
     def get_user_agent_id(user_id: str) -> str:

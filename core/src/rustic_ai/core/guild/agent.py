@@ -915,6 +915,8 @@ class ProcessContext[MDT]:
             forward_header=None,  # Don't carry forward - only set if forwarding=True or mark_forwarded=True
             context=self.get_context(),
             process_status=step.process_status if step.process_status else self._origin_message.process_status,
+            # Never inherited: a step's descendants, such as an answer built from steps, are not steps.
+            presentation=step.presentation,
         )
 
         routed = step.apply(self._origin_message, agent_state, guild_state, routable, forwarding)
@@ -1024,6 +1026,7 @@ class ProcessContext[MDT]:
             session_state=self.get_context() | routed_context,
             enrich_with_history=routed.enrich_with_history,
             process_status=routed.process_status,
+            presentation=routed.presentation,
             origin_guild_stack=new_origin_stack,
         )
 

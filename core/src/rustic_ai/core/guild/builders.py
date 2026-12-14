@@ -48,6 +48,7 @@ from rustic_ai.core.messaging.core.message import (
     ExpressionType,
     FunctionalTransformer,
     PayloadTransformer,
+    Presentation,
     ProcessStatus,
     RoutingRule,
     RoutingSlip,
@@ -112,6 +113,7 @@ class RoutingKeys(StrEnum):
     MARK_FORWARDED = "mark_forwarded"
     ROUTE_TIMES = "route_times"
     PROCESS_STATUS = "process_status"
+    PRESENTATION = "presentation"
     TRANSFORMER = "transformer"
     REASON = "reason"
 
@@ -1357,6 +1359,11 @@ class RouteBuilder:
 
     def set_process_status(self, process_status: ProcessStatus) -> "RouteBuilder":
         self.rule_dict[RoutingKeys.PROCESS_STATUS.value] = process_status
+        return self
+
+    def set_presentation(self, presentation: Presentation) -> "RouteBuilder":
+        """Mark the messages this route produces, for example as steps toward the turn's answer."""
+        self.rule_dict[RoutingKeys.PRESENTATION.value] = presentation
         return self
 
     def set_reason(self, reason: str) -> "RouteBuilder":
