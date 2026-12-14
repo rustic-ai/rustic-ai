@@ -98,6 +98,7 @@ class LaunchFailureCause(str, Enum):
     """
 
     DEPENDENCY_UNRESOLVABLE = "dependency_unresolvable"
+    PACKAGE_MISMATCH = "package_mismatch"
     DISK_FULL = "disk_full"
     PERMISSION_DENIED = "permission_denied"
     PROGRAM_NOT_RUNNABLE = "program_not_runnable"
@@ -119,6 +120,7 @@ class LaunchFailureCause(str, Enum):
 FINAL_CAUSES: FrozenSet[LaunchFailureCause] = frozenset(
     {
         LaunchFailureCause.DEPENDENCY_UNRESOLVABLE,
+        LaunchFailureCause.PACKAGE_MISMATCH,
         LaunchFailureCause.DISK_FULL,
         LaunchFailureCause.PERMISSION_DENIED,
         LaunchFailureCause.PROGRAM_NOT_RUNNABLE,

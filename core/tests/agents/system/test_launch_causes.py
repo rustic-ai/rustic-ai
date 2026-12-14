@@ -42,6 +42,7 @@ class TestVerdicts:
         "reason, cause, final",
         [
             (Reason.DEPENDENCY_INSTALL_FAILED, Cause.DEPENDENCY_UNRESOLVABLE, True),
+            (Reason.DEPENDENCY_INSTALL_FAILED, Cause.PACKAGE_MISMATCH, True),
             (Reason.DEPENDENCY_INSTALL_FAILED, Cause.NETWORK, False),
             (Reason.DEPENDENCY_INSTALL_FAILED, Cause.SERVICE_ERROR, False),
             (Reason.INTERNAL_ERROR, Cause.DISK_FULL, True),
