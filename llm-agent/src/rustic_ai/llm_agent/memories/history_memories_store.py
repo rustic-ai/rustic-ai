@@ -209,13 +209,16 @@ class HistoryBasedMemoriesStore(MemoriesStore):
 
         # A copy made on someone's behalf stands for the original, and is theirs.
         forwarded = {message.forward_header.origin_message_id for message in history if message.forward_header}
+        current_forward = getattr(getattr(ctx, "message", None), "forward_header", None)
+        if current_forward:
+            forwarded.add(current_forward.origin_message_id)
 
         turns: list[LLMMessage] = []
         pending: Optional[_Pending] = None
         for message in history:
             if message.format == USER_MESSAGE_WRAPPER or message.id in forwarded:
                 continue
-            author = message.forward_header.on_behalf_of if message.forward_header else message.sender
+            author = _author(message)
             author_id = getattr(author, "id", None)
             author_name = getattr(author, "name", None) or author_id
             own = own_id is not None and author_id == own_id
@@ -305,9 +308,12 @@ class HistoryBasedMemoriesStore(MemoriesStore):
     def _current_turns(
         self, ctx: ProcessContext, current: list[LLMMessage], pending: Optional[_Pending]
     ) -> list[LLMMessage]:
-        """The request being answered: named after its sender, or the result of the pending call."""
+        """
+        The request being answered: named after its sender, or the result of the pending call. A request forwarded
+        on someone's behalf, such as one a scope agent's route passes on, is theirs.
+        """
         message = getattr(ctx, "message", None)
-        sender = getattr(message, "sender", None)
+        sender = _author(message)
         sender_name = (sender.name or sender.id) if sender is not None else None
 
         if pending is not None and self._answers(message, pending):
@@ -401,6 +407,12 @@ class HistoryBasedMemoriesStore(MemoriesStore):
                 if text_parts:
                     kept.append(message.model_copy(update={"content": ArrayOfContentParts(root=text_parts)}))
         return kept
+
+
+def _author(message: Any) -> Any:
+    """Who a message speaks for: the one a forward was made on behalf of, else its sender."""
+    forward_header = getattr(message, "forward_header", None)
+    return forward_header.on_behalf_of if forward_header else getattr(message, "sender", None)
 
 
 def _text(content: Any) -> str:

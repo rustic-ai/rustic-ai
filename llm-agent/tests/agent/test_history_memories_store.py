@@ -299,6 +299,22 @@ def test_forwards_are_one_turn_by_their_author_and_equal_words_stay_two():
     assert recalled[0].name == "Rohit"
 
 
+def test_a_request_forwarded_on_the_users_behalf_is_theirs():
+    # A scope agent's route passes the user's request on, marked as forwarded on the user proxy's behalf.
+    sorter = AgentTag(id="request_sorter", name="Request Sorter")
+    chain = Chain()
+    wrapper = chain.add(USER, {"text": "x"}, fmt=get_qualified_class_name(Message))
+    asked = chain.add(PROXY, request("Add milk"), forward_of=wrapper)
+    current = chain.add(sorter, request("Add milk"), forward_of=asked)
+    out = preprocess(HistoryBasedMemoriesStore(), agent("orchestrator"), chain, current, system="You track tasks.")
+    assert shape(out.messages) == [("system", None, "You track tasks."), ("user", "Rohit", "Add milk")]
+
+    # Later, with the chain as its history, the request is one turn, the user's.
+    chain.add(AgentTag(id="orchestrator", name="Orchestrator"), request("Added."))
+    recalled = HistoryBasedMemoriesStore().recall(agent("orchestrator"), chain.ctx(), [])
+    assert shape(recalled) == [("user", "Rohit", "Add milk"), ("assistant", None, "Added.")]
+
+
 def test_a_repeated_answer_is_kept():
     chain = Chain()
     chain.add(PROXY, request("yes"))
