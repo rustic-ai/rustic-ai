@@ -907,3 +907,144 @@ class TestStandardAgents:
 
         source_guild.shutdown()
         target_guild.shutdown()
+
+
+class ProgressCollectorAgent(Agent):
+    """Collects returned activity reports and responses, with the session state each carries."""
+
+    def __init__(self):
+        self.reports = []
+        self.responses = []
+
+    @agent.processor(
+        JsonDict,
+        predicate=lambda self, msg: msg.format == "rustic_ai.core.guild.agent_ext.mixins.health.AgentActivity",
+    )
+    def collect_report(self, ctx: agent.ProcessContext[JsonDict]) -> None:
+        self.reports.append({"payload": ctx.payload, "session_state": ctx.message.session_state})
+
+    @agent.processor(JsonDict, predicate=lambda self, msg: msg.format == "MyStateResponse")
+    def collect_response(self, ctx: agent.ProcessContext[JsonDict]) -> None:
+        self.responses.append({"payload": ctx.payload, "session_state": ctx.message.session_state})
+
+
+def test_a_services_activity_returns_to_the_guild_that_asked(database, org_id):
+    """service-activity.md: the target's agents' reports go back through a wiring agent and the
+    gateways; the asking guild's gateway restores the saga for each and keeps it for the reply."""
+    from rustic_ai.core.agents.eip.basic_wiring_agent import BasicWiringAgent
+    from rustic_ai.core.guild.dsl import GuildTopics
+    from rustic_ai.core.messaging.core.message import (
+        AgentTag,
+        FunctionalTransformer,
+        RoutingDestination,
+        RoutingRule,
+        TransformationType,
+    )
+
+    activity = "rustic_ai.core.guild.agent_ext.mixins.health.AgentActivity"
+    backend = ("rustic_ai.core.messaging.backend", "InMemoryMessagingBackend", {})
+    forward = RoutingRule(
+        agent=AgentTag(name="Activity Wiring"),
+        message_format=activity,
+        destination=RoutingDestination(topics="outbound"),
+        transformer=FunctionalTransformer(
+            style=TransformationType.CBR,
+            handler=(
+                f'($.format = "{activity}" and $.payload.origin_guild_id) ? '
+                '{"payload": $merge([$.payload, {"agent": {"id": $.origin.sender.id, '
+                '"name": $.origin.sender.name}}])} : null'
+            ),
+        ),
+    )
+    asking = (
+        GuildBuilder(guild_name="asking", guild_description="asks").set_messaging(*backend).bootstrap(database, org_id)
+    )
+    service = (
+        GuildBuilder(guild_name="service", guild_description="answers")
+        .set_messaging(*backend)
+        .add_route(forward)
+        .bootstrap(database, org_id)
+    )
+
+    service._add_local_agent(
+        AgentBuilder(GatewayAgent)
+        .set_id("gateway")
+        .set_name("Gateway")
+        .set_description("service gateway")
+        .set_properties(
+            GatewayAgentProps(
+                input_formats=["MyStateRequest"],
+                output_formats=["MyStateResponse", activity],
+                returned_formats=[],
+            )
+        )
+        .add_additional_topic("outbound")
+        .build_spec()
+    )
+    service._add_local_agent(
+        AgentBuilder(SagaResponderAgent).set_id("responder").set_name("Responder").set_description("r").build_spec()
+    )
+    service._add_local_agent(
+        AgentBuilder(BasicWiringAgent)
+        .set_id("activity_wiring")
+        .set_name("Activity Wiring")
+        .set_description("sends activity back")
+        .add_additional_topic(GuildTopics.GUILD_ACTIVITY_TOPIC)
+        .listen_to_default_topic(False)
+        .build_spec()
+    )
+
+    asking._add_local_agent(
+        AgentBuilder(GatewayAgent)
+        .set_id("gateway")
+        .set_name("Gateway")
+        .set_description("asking gateway")
+        .set_properties(
+            GatewayAgentProps(
+                input_formats=[],
+                output_formats=[],
+                returned_formats=["MyStateResponse", activity],
+                progress_formats=[activity],
+            )
+        )
+        .build_spec()
+    )
+    asking._add_local_agent(
+        AgentBuilder(EnvoyAgent)
+        .set_id("envoy")
+        .set_name("Envoy")
+        .set_description("asks the service")
+        .set_properties(EnvoyAgentProps(target_guild=service.id, formats_to_forward=["MyStateRequest"]))
+        .add_additional_topic("outbound")
+        .build_spec()
+    )
+    collector: ProgressCollectorAgent = asking._add_local_agent(  # type: ignore
+        AgentBuilder(ProgressCollectorAgent).set_id("collector").set_name("Collector").set_description("c").build_spec()
+    )
+    probe: ProbeAgent = asking._add_local_agent(  # type: ignore
+        AgentBuilder(ProbeAgent).set_id("probe").set_name("Probe").set_description("p").build_spec()
+    )
+    time.sleep(1.0)
+
+    probe.publish_dict(
+        topic="outbound",
+        payload={"request_id": "r1", "action": "process"},
+        format="MyStateRequest",
+        session_state={"turn": "t1"},
+    )
+    time.sleep(3.0)
+
+    try:
+        assert collector.responses, "the reply returns"
+        assert collector.responses[0]["session_state"] == {"turn": "t1"}, "a report never takes the saga"
+
+        responder_reports = [r for r in collector.reports if (r["payload"].get("agent") or {}).get("id") == "responder"]
+        assert [r["payload"]["kind"] for r in responder_reports] == ["working", "idle"]
+        for report in responder_reports:
+            assert report["payload"]["origin_guild_id"] == asking.id
+            assert report["payload"]["agent"]["name"] == "Responder"
+        assert responder_reports[0]["session_state"] == {"turn": "t1"}, "a report carries the asking guild's context"
+        assert all(r["payload"].get("agent") for r in collector.reports), "the map and own reports stay home"
+    finally:
+        asking.shutdown()
+        service.shutdown()

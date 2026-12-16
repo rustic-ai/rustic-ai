@@ -267,3 +267,67 @@ def test_the_id_generator_never_repeats_an_id_across_threads(threads):
     for w in workers:
         w.join()
     assert len(ids) == len(set(ids)) == threads * 2000
+
+
+# -- work for another guild's request (service-activity.md) ---------------------------------------
+
+
+def _stack(*guilds):
+    from rustic_ai.core.messaging.core.message import GuildStackEntry
+
+    return [GuildStackEntry(guild_id=g, saga_id=f"saga-{g}") for g in guilds]
+
+
+def test_a_report_for_another_guilds_request_names_it_and_goes_on_the_activity_topic():
+    agent = _build(Worker)
+    _deliver(agent, Task(), origin_guild_stack=_stack("council"))
+
+    reports = _activity(agent)
+    assert [AgentActivity.model_validate(m.payload).kind.value for m in reports] == ["working", "idle"]
+    for report in reports:
+        assert AgentActivity.model_validate(report.payload).origin_guild_id == "council"
+        manager_inbox = GuildTopics.get_agent_inbox(GuildHelper.get_manager_agent_id(GUILD_ID))
+        assert report.topics == [manager_inbox, GuildTopics.GUILD_ACTIVITY_TOPIC]
+        assert [e.guild_id for e in report.origin_guild_stack] == ["council"]
+        assert report.origin_guild_stack[0].saga_id == "saga-council"
+        assert report.routing_slip is not None, "the guild's routes take the report on"
+
+
+def test_a_report_for_the_guilds_own_work_is_unchanged():
+    agent = _build(Worker)
+    _deliver(agent, Task())
+
+    manager_inbox = GuildTopics.get_agent_inbox(GuildHelper.get_manager_agent_id(GUILD_ID))
+    for report in _activity(agent):
+        assert AgentActivity.model_validate(report.payload).origin_guild_id is None
+        assert report.topics == manager_inbox
+        assert report.origin_guild_stack == []
+        assert report.routing_slip is None
+
+
+def test_a_stack_whose_top_is_this_guild_is_its_own_work():
+    agent = _build(Worker)
+    _deliver(agent, Task(), origin_guild_stack=_stack(GUILD_ID))
+
+    for report in _activity(agent):
+        assert AgentActivity.model_validate(report.payload).origin_guild_id is None
+        assert report.origin_guild_stack == []
+
+
+class PassesOn(Agent[BaseAgentProps]):
+    @processor(AgentActivity)
+    def pass_on(self, ctx: ProcessContext[AgentActivity]) -> None:
+        ctx.send(Done())
+
+
+def test_handling_an_activity_report_is_never_reported():
+    agent = _build(PassesOn)
+    _deliver(
+        agent,
+        AgentActivity(kind=AgentActivityKind.WORKING, origin_guild_id="council"),
+        topic=GuildTopics.GUILD_ACTIVITY_TOPIC,
+        origin_guild_stack=_stack("council"),
+    )
+
+    assert _activity(agent) == []
+    assert any(m.format == get_qualified_class_name(Done) for m in _published(agent))

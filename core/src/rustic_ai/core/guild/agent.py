@@ -16,6 +16,7 @@ from typing import (
     Optional,
     Type,
     TypeVar,
+    Union,
     get_type_hints,
 )
 
@@ -80,6 +81,9 @@ class AgentMode(Enum):
 
 
 _ACTIVITY_LOCAL = threading.local()
+
+# AgentActivity's format, named here: health.py imports this module.
+_ACTIVITY_FORMAT = "rustic_ai.core.guild.agent_ext.mixins.health.AgentActivity"
 
 
 class _MessageActivity:
@@ -395,7 +399,11 @@ class Agent(Generic[APT], metaclass=AgentMetaclass):  # type: ignore
         Args:
             message (Message): The message received by the agent.
         """
-        activity = _MessageActivity(message.id) if self._reports_activity() else None
+        # An activity report is never itself reported: the agents that pass reports on (a wiring
+        # agent, a gateway) would otherwise send their own reports round after them.
+        activity = (
+            _MessageActivity(message.id) if self._reports_activity() and message.format != _ACTIVITY_FORMAT else None
+        )
         stack = self._activity_stack()
         stack.append(activity)
         try:
@@ -756,13 +764,24 @@ class ProcessContext[MDT]:
                 }
             )
             manager_inbox = GuildTopics.get_agent_inbox(GuildHelper.get_manager_agent_id(self._agent.guild_id))
+            # Work for another guild's request: the report also goes on the activity topic with the
+            # request's stack, so a route can send it back to the guild that asked.
+            stack = list(self._origin_message.origin_guild_stack or [])
+            asked_by = stack[-1].guild_id if stack and stack[-1].guild_id != self._agent.guild_id else None
+            topics: Union[str, List[str]] = manager_inbox
+            if asked_by:
+                activity.origin_guild_id = asked_by
+                topics = [manager_inbox, GuildTopics.GUILD_ACTIVITY_TOPIC]
             message = Message(
                 id_obj=self._get_id(Priority.HIGH),
-                topics=manager_inbox,
+                topics=topics,
                 sender=self._agent.get_agent_tag(),
                 payload=activity.model_dump(mode="json"),
                 format=get_qualified_class_name(AgentActivity),
                 ttl=HealthConstants.ACTIVITY_TTL_SECONDS,
+                origin_guild_stack=stack if asked_by else [],
+                # The guild's routes, as on any message its agents route: a route takes the report on.
+                routing_slip=self._agent.guild_spec.routes.model_copy(deep=True) if asked_by else None,
             )
             self._publish_activity(message)
         except Exception:

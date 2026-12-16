@@ -1,7 +1,7 @@
 from datetime import datetime
 from enum import Enum
 import logging
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from pydantic import (
     BaseModel,
@@ -109,12 +109,19 @@ class AgentActivity(BaseModel):
     It carries no time: the manager stamps its own when it receives the event. ``message_id`` names
     the message the agent is handling, not this event's own message. ``reason`` is only for
     ``waiting_for_user``. ``launch_id`` is None from an engine that sets none.
+
+    ``origin_guild_id`` is set when the message being handled came from another guild: the guild
+    that asked, at the top of its ``origin_guild_stack``. Such a report is also published on the
+    guild's activity topic with that stack, so the asking guild can be sent it (service-activity.md).
+    ``agent`` is not set by the reporting agent; a route that forwards the report adds it.
     """
 
     kind: Optional[AgentActivityKind] = None
     message_id: Optional[int] = None
     reason: Optional[str] = None
     launch_id: Optional[str] = None
+    origin_guild_id: Optional[str] = None
+    agent: Optional[Dict[str, Any]] = None
 
     @field_validator("kind", mode="before")
     @classmethod
