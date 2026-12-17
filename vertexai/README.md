@@ -20,6 +20,26 @@ poetry install --with dev
 poetry build
 ```
 
+## The Vertex AI project dependency
+
+`ContentModerationAgent` and `VertexAiImagenAgent` take their project from a `vertex_project` dependency, served by
+`rustic_ai.vertexai.agent_ext.project.VertexAIProjectResolver`:
+
+```python
+dependency_map = {
+    "vertex_project": DependencySpec(
+        class_name="rustic_ai.vertexai.agent_ext.project.VertexAIProjectResolver",
+        properties={"project_id": "<project-id>", "location": "us-central1"},
+    )
+}
+```
+
+The resolver reads a service account key's content (its JSON, not a path) from `GOOGLE_CLOUD_SERVICE_ACCOUNT_KEY`.
+Without it, Google's application default credentials are used.
+
+A guild that binds no `vertex_project` can set the agents' `project_id` and `location` properties, or the
+environment variables below, instead.
+
 ## Usage
 The library also supports using environment variables `VERTEXAI_PROJECT` and `VERTEXAI_LOCATION` in addition to the ones supported by [Google Cloud AI Platform SDK](https://cloud.google.com/python/docs/reference/aiplatform/latest) 
 ```shell

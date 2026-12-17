@@ -12,7 +12,12 @@ from rustic_ai.core.guild.agent_ext.depends.llm.models import (
     TextContentPart,
     UserMessage,
 )
-from rustic_ai.vertexai.client import VertexAIBase, VertexAIConf
+from rustic_ai.vertexai.agent_ext.project import (
+    VERTEX_PROJECT,
+    VertexAIProject,
+    use_properties_when_unbound,
+)
+from rustic_ai.vertexai.client import VertexAIConf
 
 
 class ContentModeratorProps(BaseAgentProps, VertexAIConf):
@@ -40,12 +45,17 @@ class ModerationResponseWithReason(BaseModel):
     reason: str
 
 
-class ContentModerationAgent(Agent[ContentModeratorProps], VertexAIBase):
-    def __init__(self):
-        VertexAIBase.__init__(self, self.config.project_id, self.config.location)
-        self.client = language.LanguageServiceClient()  # Reuse client instance
+class ContentModerationAgent(Agent[ContentModeratorProps]):
+    """Moderates chat requests and responses with Google Cloud's Natural Language API.
 
-    def moderate_text(self, text_content: str) -> ModerationResponseWithReason:
+    The project comes from the `vertex_project` dependency. Outside Forge, a guild that binds none can set the
+    `project_id` and `location` properties instead.
+    """
+
+    def __init__(self):
+        use_properties_when_unbound(self)
+
+    def moderate_text(self, text_content: str, client: language.LanguageServiceClient) -> ModerationResponseWithReason:
         # Validate input
         if not text_content or not text_content.strip():
             return ModerationResponseWithReason(
@@ -57,7 +67,7 @@ class ContentModerationAgent(Agent[ContentModeratorProps], VertexAIBase):
             type_=language.Document.Type.PLAIN_TEXT,
         )
 
-        response: language.ModerateTextResponse = self.client.moderate_text(document=document)
+        response: language.ModerateTextResponse = client.moderate_text(document=document)
 
         # Get categories to check from config (if provided and not empty)
         requested_categories = self.config.categories if self.config.categories else None
@@ -98,8 +108,8 @@ class ContentModerationAgent(Agent[ContentModeratorProps], VertexAIBase):
             reason=reason,
         )
 
-    @agent.processor(ChatCompletionRequest)
-    def moderate_llm_request(self, ctx: agent.ProcessContext[ChatCompletionRequest]):
+    @agent.processor(ChatCompletionRequest, depends_on=[VERTEX_PROJECT])
+    def moderate_llm_request(self, ctx: agent.ProcessContext[ChatCompletionRequest], vertex_project: VertexAIProject):
         content_list = []
         for msg in ctx.payload.messages:
             if isinstance(msg, UserMessage):
@@ -111,14 +121,16 @@ class ContentModerationAgent(Agent[ContentModeratorProps], VertexAIBase):
                         if isinstance(part, TextContentPart):
                             content_list.extend([part.text])
         combined_text: str = " ".join(content_list)
-        result: ModerationResponseWithReason = self.moderate_text(combined_text)
+        result: ModerationResponseWithReason = self.moderate_text(combined_text, vertex_project.language_client)
         ctx.send(result.response, reason=result.reason)
 
-    @agent.processor(ChatCompletionResponse)
-    def moderate_llm_response(self, ctx: agent.ProcessContext[ChatCompletionResponse]):
+    @agent.processor(ChatCompletionResponse, depends_on=[VERTEX_PROJECT])
+    def moderate_llm_response(self, ctx: agent.ProcessContext[ChatCompletionResponse], vertex_project: VertexAIProject):
         first_choice = ctx.payload.choices[0] if ctx.payload.choices else None
         if first_choice and first_choice.message.content:
-            result: ModerationResponseWithReason = self.moderate_text(first_choice.message.content)
+            result: ModerationResponseWithReason = self.moderate_text(
+                first_choice.message.content, vertex_project.language_client
+            )
             ctx.send(result.response, reason=result.reason)
         else:
             ctx.send(ModerationResponse(source_text="", is_flagged=False), reason="Empty input provided")

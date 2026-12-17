@@ -12,7 +12,12 @@ from rustic_ai.core.agents.commons.media import MediaLink
 from rustic_ai.core.guild import agent
 from rustic_ai.core.guild.agent_ext.depends.filesystem import FileSystem
 from rustic_ai.core.guild.dsl import BaseAgentProps
-from rustic_ai.vertexai.client import VertexAIBase, VertexAIConf
+from rustic_ai.vertexai.agent_ext.project import (
+    VERTEX_PROJECT,
+    VertexAIProject,
+    use_properties_when_unbound,
+)
+from rustic_ai.vertexai.client import VertexAIConf
 
 
 class VertexAiImagenAgentProps(BaseAgentProps, VertexAIConf):
@@ -33,18 +38,28 @@ class VertexAiImageGenerationRequest(BaseModel):
     image_format: Optional[str] = "png"
 
 
-class VertexAiImagenAgent(Agent[VertexAiImagenAgentProps], VertexAIBase):
-    def __init__(self):
-        VertexAIBase.__init__(self, self.config.project_id, self.config.location)
-        print("initialized vertexai")
+class VertexAiImagenAgent(Agent[VertexAiImagenAgentProps]):
+    """Generates images with Imagen on Vertex AI.
 
-    @agent.processor(VertexAiImageGenerationRequest, depends_on=["filesystem:guild_fs:True"])
-    def generate_image(self, ctx: agent.ProcessContext[VertexAiImageGenerationRequest], guild_fs: FileSystem) -> None:
+    The project comes from the `vertex_project` dependency. Outside Forge, a guild that binds none can set the
+    `project_id` and `location` properties instead.
+    """
+
+    def __init__(self):
+        use_properties_when_unbound(self)
+
+    @agent.processor(VertexAiImageGenerationRequest, depends_on=["filesystem:guild_fs:True", VERTEX_PROJECT])
+    def generate_image(
+        self,
+        ctx: agent.ProcessContext[VertexAiImageGenerationRequest],
+        guild_fs: FileSystem,
+        vertex_project: VertexAIProject,
+    ) -> None:
         image_gen_request = ctx.payload
         gen_error_msg = "Failed to generate image as the prompt was too complicated or triggered a safety mechanism."
         result = ImageGenerationResponse(files=[], errors=[], request=image_gen_request.model_dump_json())
         try:
-            model_response = self.genai_client.models.generate_images(
+            model_response = vertex_project.genai_client.models.generate_images(
                 model=self.config.model_id,
                 prompt=image_gen_request.prompt,
                 config=types.GenerateImagesConfig(
