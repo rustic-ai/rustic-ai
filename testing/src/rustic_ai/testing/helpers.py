@@ -5,7 +5,10 @@ from unittest.mock import MagicMock
 from pydantic import BaseModel
 
 from rustic_ai.core.guild.agent import Agent, ProcessContext
-from rustic_ai.core.guild.agent_ext.depends.dependency_resolver import DependencySpec
+from rustic_ai.core.guild.agent_ext.depends.dependency_resolver import (
+    DependencyResolver,
+    DependencySpec,
+)
 from rustic_ai.core.guild.builders import GuildBuilder
 from rustic_ai.core.guild.dsl import AgentSpec
 from rustic_ai.core.guild.execution.utils import build_agent_from_spec
@@ -31,6 +34,30 @@ def get_recorded_activity(agent: Agent) -> List[Message]:
     joins. Read each payload with ``AgentActivity.model_validate``.
     """
     return getattr(agent, RECORDED_ACTIVITY_ATTR, [])
+
+
+def shutdown_wrapped_agent(agent: Agent) -> None:
+    """Shut down the dependency resolvers a wrapped agent built, as a guild's shutdown would.
+
+    ``wrap_agent_for_testing`` runs no execution engine, so nothing else releases what those
+    resolvers hold (stores, models, connections) until garbage collection finds them. Call it when
+    the test is done with the agent, for example in a fixture's teardown.
+    """
+    seen: set[int] = set()
+    resolvers: List[DependencyResolver] = []
+
+    def collect(resolver: DependencyResolver) -> None:
+        if id(resolver) in seen:
+            return
+        seen.add(id(resolver))
+        resolvers.append(resolver)
+        for child in tuple(getattr(resolver, "_injectors", {}).values()):
+            collect(child)
+
+    for resolver in getattr(agent, "_owned_dependency_resolvers", ()):
+        collect(resolver)
+    for resolver in resolvers:
+        resolver.shutdown()
 
 
 def wrap_agent_for_testing(

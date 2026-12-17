@@ -2,12 +2,13 @@
 
 from hashlib import sha256
 
+import pytest
+from rustic_ai.testing.helpers import shutdown_wrapped_agent, wrap_agent_for_testing
+
 from rustic_ai.core.guild.dsl import AgentSpec
 from rustic_ai.core.messaging.core.message import AgentTag, Message, ProcessStatus
 from rustic_ai.core.utils.gemstone_id import GemstoneID
 from rustic_ai.uniko_agent import MemoryAgent, MemoryAgentConfig
-
-from rustic_ai.testing.helpers import wrap_agent_for_testing
 
 REQUEST = "rustic_ai.core.guild.agent_ext.depends.llm.models.ChatCompletionRequest"
 RESPONSE = "rustic_ai.core.guild.agent_ext.depends.llm.models.ChatCompletionResponse"
@@ -32,7 +33,9 @@ def send(agent, identifier, sender, format_, payload, context, status=None):
     agent._on_message(message)
 
 
-def test_separate_request_response_and_bounded_user_recall(uniko_dependency_spec, filesystem_dependency_spec):
+@pytest.fixture
+def memory_agent(uniko_dependency_spec, filesystem_dependency_spec):
+    """The memory agent and the messages it sends; teardown closes its uniko store."""
     agent, sent = wrap_agent_for_testing(
         AgentSpec(
             id="analysis_memory",
@@ -47,6 +50,12 @@ def test_separate_request_response_and_bounded_user_recall(uniko_dependency_spec
         ),
         dependency_map={"uniko": uniko_dependency_spec, "filesystem": filesystem_dependency_spec},
     )
+    yield agent, sent
+    shutdown_wrapped_agent(agent)
+
+
+def test_separate_request_response_and_bounded_user_recall(memory_agent):
+    agent, sent = memory_agent
     prior = identity(agent.guild_id, "upa-alice", "101")
     send(agent, 101, "initializer", REQUEST, {"messages": [{"role": "user", "content": "Revenue by region"}]}, prior)
     assert sent == []
