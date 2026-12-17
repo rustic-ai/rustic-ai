@@ -4,7 +4,9 @@ import asyncio
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import re
 import threading
+from unittest.mock import AsyncMock, MagicMock, patch
 
+from playwright.async_api import Error as PlaywrightError
 import pytest
 
 from rustic_ai.core.agents.commons.media import MediaLink
@@ -276,3 +278,78 @@ async def test_a_failing_consent_step_never_fails_the_page():
     state = SimpleNamespace(logger=Mock())
     await PlaywrightScraperAgent._accept_consent(state, page)
     state.logger.debug.assert_called_once()
+
+
+NO_SANDBOX = (
+    "BrowserType.launchPersistentContext: Target page, context or browser has been closed\n"
+    "[pid=4242][err] [4242:4242:FATAL:zygote_host_impl_linux.cc(128)] No usable sandbox! If you are running on "
+    "Ubuntu 23.10+ or another Linux distro that has disabled unprivileged user namespaces with AppArmor, see "
+    "https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md."
+)
+
+
+def launch_reader(tmp_path, *errors, **properties):
+    """Run the reader's launch fallbacks against a fake Playwright that fails with `errors` before succeeding."""
+    agent, _ = make_reader(tmp_path, user_data_dir=str(tmp_path / "profiles"), **properties)
+    chromium = MagicMock()
+    chromium.launch_persistent_context = AsyncMock(side_effect=[*(PlaywrightError(e) for e in errors), "context"])
+    agent._playwright = MagicMock(chromium=chromium)
+    return agent, chromium.launch_persistent_context
+
+
+def test_the_reader_launches_with_chromes_sandbox(tmp_path):
+    agent, _ = make_reader(tmp_path)
+    assert agent._launch_kwargs()["chromium_sandbox"] is True
+
+
+@pytest.mark.asyncio
+async def test_no_usable_sandbox_starts_without_it_before_the_channel_fallback(tmp_path):
+    agent, launch = launch_reader(tmp_path, NO_SANDBOX)
+    with patch.object(agent.logger, "warning") as warning, patch.object(agent, "_install_chromium") as install:
+        assert await agent._launch_with_fallbacks() == "context"
+
+    first, second = launch.call_args_list
+    assert first.kwargs["chromium_sandbox"] is True and first.kwargs["channel"] == "chrome"
+    # The installed Chrome is kept: the sandbox matcher runs before the channel fallback.
+    assert second.kwargs["chromium_sandbox"] is False and second.kwargs["channel"] == "chrome"
+    assert agent._channel == "chrome" and agent._sandbox_off
+    install.assert_not_called()
+    assert "browser sandbox off" in warning.call_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_the_sandbox_is_given_up_once_then_the_channel_falls_back(tmp_path):
+    agent, launch = launch_reader(tmp_path, NO_SANDBOX, NO_SANDBOX)
+    with patch.object(agent, "_install_chromium"):
+        assert await agent._launch_with_fallbacks() == "context"
+
+    kwargs = [call.kwargs for call in launch.call_args_list]
+    assert [k["chromium_sandbox"] for k in kwargs] == [True, False, False]
+    assert kwargs[1]["channel"] == "chrome" and "channel" not in kwargs[2]
+
+
+@pytest.mark.asyncio
+async def test_a_started_reader_reports_the_sandbox_off(tmp_path):
+    agent, _ = make_reader(tmp_path, headless=False, user_data_dir=str(tmp_path / "profiles"))
+    chromium = MagicMock()
+    chromium.launch_persistent_context = AsyncMock(side_effect=[PlaywrightError(NO_SANDBOX), MagicMock(browser=None)])
+    playwright = MagicMock(chromium=chromium)
+    with (
+        patch("rustic_ai.playwright.agent.async_playwright") as start,
+        patch.object(agent.logger, "info") as info,
+        patch.object(agent.logger, "warning"),
+    ):
+        start.return_value.start = AsyncMock(return_value=playwright)
+        await agent._initialize_context()
+
+    assert "browser sandbox off" in info.call_args.args[0]
+
+
+def test_the_reader_declares_its_effects():
+    effects = PlaywrightScraperAgent.rustic_effects
+    assert [(e["id"], e["where"], e.get("when")) for e in effects] == [
+        ("opens-window", "desktop", {"headless": False}),
+        ("browser-profile", "desktop", None),
+        ("browser-profile", "hosted", None),
+    ]
+    assert all(e["summary"].endswith(".") for e in effects)

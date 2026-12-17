@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import timedelta
 import logging
 from typing import Dict
 
@@ -9,6 +9,7 @@ import shortuuid
 from rustic_ai.core.agents.commons.message_formats import ErrorMessage
 from rustic_ai.core.guild.agent import ProcessContext, processor
 from rustic_ai.core.utils import JsonDict
+from rustic_ai.core.utils.utc_time import utc_now
 
 log = logging.getLogger(__name__)
 
@@ -80,7 +81,7 @@ class SchedulerMixin:
         # remove previous job with same key
         self.cancel_timer(key)
 
-        run_time = datetime.now() + timedelta(seconds=delay_seconds)
+        run_time = utc_now() + timedelta(seconds=delay_seconds)
 
         if not self._scheduler:
             raise Exception("Scheduler not initialized!")

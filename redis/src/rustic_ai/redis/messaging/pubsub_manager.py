@@ -1,10 +1,11 @@
 """Redis pub/sub manager for handling publish/subscribe operations."""
 
+from collections import deque
 import logging
 import queue
 import threading
 import time
-from typing import Callable, Dict, Optional, Set, Tuple, Union
+from typing import Callable, Deque, Dict, Optional, Set, Tuple, Union
 
 import redis
 
@@ -22,6 +23,9 @@ from rustic_ai.redis.messaging.retry_utils import (
     calculate_exponential_backoff,
     execute_with_retry,
 )
+
+# How many handled message ids each client remembers per topic, to skip a second copy of one.
+HANDLED_IDS_PER_TOPIC = 1024
 
 
 class RedisPubSubManager:
@@ -70,6 +74,10 @@ class RedisPubSubManager:
         # Fanout subscription handlers (for per-client topics, we register ONE internal handler per topic)
         # Key: topic, Value: the fanout callable (already registered in pub/sub)
         self._fanout_topics: Set[str] = set()
+        # (topic, client_id) -> ids its worker handled lately. A message can be queued twice: from
+        # pub/sub and from the backlog replay when it is published while the client subscribes, or
+        # by a replay that finds it still waiting in the queue. The worker handles it once.
+        self._handled_ids: Dict[Tuple[str, str], Tuple[Set[int], Deque[int]]] = {}
         self._dead_letter_store = RedisMessageStore(client, config)
 
     def setup(self) -> None:
@@ -318,6 +326,10 @@ class RedisPubSubManager:
                 continue
 
             namespace, topic, handler, message = item
+            if not self._mark_handled(client_id, topic, message.id):
+                logging.debug("Skipping message %s already handled for client %s on %s", message.id, client_id, topic)
+                client_queue.task_done()
+                continue
             try:
                 handler(message)
                 # Handler succeeded — advance position
@@ -326,6 +338,18 @@ class RedisPubSubManager:
                 self._handle_delivery_failure(client_id, namespace, topic, message, exc)
             finally:
                 client_queue.task_done()
+
+    def _mark_handled(self, client_id: str, topic: str, message_id: int) -> bool:
+        """Record that the client's worker is handling a message; False when it already did."""
+        with self.lock:
+            ids, order = self._handled_ids.setdefault((topic, client_id), (set(), deque()))
+            if message_id in ids:
+                return False
+            ids.add(message_id)
+            order.append(message_id)
+            if len(order) > HANDLED_IDS_PER_TOPIC:
+                ids.discard(order.popleft())
+            return True
 
     def _load_position(self, client_id: str, topic: str) -> int:
         """Load last processed message ID for a client+topic from Redis."""
@@ -440,6 +464,7 @@ class RedisPubSubManager:
         """Remove a per-client subscription and clean up if no more clients on topic."""
         with self.lock:
             self._client_handlers.pop((topic, client_id), None)
+            self._handled_ids.pop((topic, client_id), None)
             if topic in self._topic_client_ids:
                 self._topic_client_ids[topic].discard(client_id)
                 remaining_clients = self._topic_client_ids[topic]

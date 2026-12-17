@@ -24,7 +24,7 @@ from enum import StrEnum
 import logging
 import random
 import time
-from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
@@ -50,7 +50,12 @@ from rustic_ai.serpapi.local_engines import (
     LocalSearchEngine,
     RawResult,
 )
-from rustic_ai.serpapi.search import OnBlocked
+from rustic_ai.serpapi.search import (
+    UNBLOCKED_SOLVED,
+    UNBLOCKED_TIMED_OUT,
+    OnBlocked,
+    OnUnblocked,
+)
 
 # Extra time the caller waits beyond the search's own deadline, so the search can cancel itself cleanly first.
 _DEADLINE_SLACK_S = 15.0
@@ -81,6 +86,9 @@ class LocalSearchFailure(Exception):
         self.reason = reason
         # With several engines: each engine's name and why it failed, in the configured order.
         self.engine_failures = engine_failures or {}
+        # Set by `LocalBrowserSearch.search`: whether it waited for the user, and whether the browser ran headless.
+        self.waited = False
+        self.headless: Optional[bool] = None
 
 
 class LocalSERPConfig(BaseAgentProps):
@@ -237,20 +245,34 @@ class LocalBrowserSearch:
         self._search_lock = asyncio.Lock()
         self._loop_thread = get_playwright_loop_thread()
 
-    def search(self, query: SERPQuery, on_blocked: Optional[OnBlocked] = None) -> SERPResults:
+    def search(
+        self, query: SERPQuery, on_blocked: Optional[OnBlocked] = None, on_unblocked: Optional[OnUnblocked] = None
+    ) -> SERPResults:
         """
         Search synchronously; raises `LocalSearchFailure` when the search cannot be completed.
 
-        `on_blocked` is called once per wait for the user, just before it. It runs on the browser's event-loop thread,
-        not the caller's, and must return quickly; an exception it raises is logged and ignored.
+        `on_blocked` is called once per wait for the user, just before it, and `on_unblocked` once the wait is over,
+        with "solved" or "timed_out". Both run on the browser's event-loop thread, not the caller's, and must return
+        quickly; an exception either raises is logged and ignored.
         """
+        waited = False
+
+        def blocked(engine: str, reason: str, wait_s: float) -> None:
+            nonlocal waited
+            waited = True
+            if on_blocked is not None:
+                on_blocked(engine, reason, wait_s)
+
         try:
             found, total_results = self._loop_thread.run_coroutine(
-                self._run_search(self.engines_for(query), query, on_blocked),
+                self._run_search(self.engines_for(query), query, blocked, on_unblocked),
                 timeout=self.deadline_s() + _DEADLINE_SLACK_S,
             )
         except Exception as e:
-            raise self.as_failure(e) from e
+            failure = self.as_failure(e)
+            failure.waited = waited
+            failure.headless = self._browser.headless if self._browser is not None else self.config.headless
+            raise failure from e
         return self.results_message(query, [result for result, _ in found], total_results, [by for _, by in found])
 
     def close(self) -> None:
@@ -291,14 +313,19 @@ class LocalBrowserSearch:
 
     @staticmethod
     def error_message(query: SERPQuery, failure: LocalSearchFailure) -> SearchError:
-        response = {
+        response: Dict[str, Any] = {
             "status": "Error",
             "provider": LOCAL_BROWSER_PROVIDER,
             "code": failure.reason.value,
             "engine": query.engine,
             "reason": failure.reason.value,
             "error": str(failure),
+            # Whether the search waited for the user; a block without a wait was headless when `headless` is true,
+            # else waiting was disabled (`captcha_wait_s` 0).
+            "waited": failure.waited,
         }
+        if failure.headless is not None:
+            response["headless"] = failure.headless
         if failure.engine_failures:
             response["engines"] = dict(failure.engine_failures)
         return SearchError(id=query.id, response=response)
@@ -341,14 +368,18 @@ class LocalBrowserSearch:
         return self.config.search_timeout_s + user_wait
 
     async def _run_search(
-        self, engines: List[LocalSearchEngine], query: SERPQuery, on_blocked: Optional[OnBlocked] = None
+        self,
+        engines: List[LocalSearchEngine],
+        query: SERPQuery,
+        on_blocked: Optional[OnBlocked] = None,
+        on_unblocked: Optional[OnUnblocked] = None,
     ) -> Tuple[List[Tuple[RawResult, List[str]]], Optional[int]]:
         async with self._search_lock:
             if self._browser is None:
                 self._browser = self._create_browser()
             try:
                 return await asyncio.wait_for(
-                    self._search_engines(self._browser, engines, query, on_blocked), self.deadline_s()
+                    self._search_engines(self._browser, engines, query, on_blocked, on_unblocked), self.deadline_s()
                 )
             finally:
                 if self.config.close_browser_after_request:
@@ -360,6 +391,7 @@ class LocalBrowserSearch:
         engines: List[LocalSearchEngine],
         query: SERPQuery,
         on_blocked: Optional[OnBlocked] = None,
+        on_unblocked: Optional[OnUnblocked] = None,
     ) -> Tuple[List[Tuple[RawResult, List[str]]], Optional[int]]:
         """
         Search every engine at once, each in its own tab, and merge what they return.
@@ -369,7 +401,7 @@ class LocalBrowserSearch:
         """
         if len(engines) == 1:
             engine = engines[0]
-            results, total = await self._collect(browser, engine, query, on_blocked)
+            results, total = await self._collect(browser, engine, query, on_blocked, on_unblocked=on_unblocked)
             return [(result, [engine.name]) for result in results], total
 
         tabs = {engine.name: browser.tab(engine.name) for engine in engines}
@@ -391,7 +423,7 @@ class LocalBrowserSearch:
             total_results = max(filter(None, (total_results, engine_total)), default=None)
 
         if not any(found.values()):
-            await self._ask_user_on_a_blocked_engine(tabs, engines, query, on_blocked, found, failures)
+            await self._ask_user_on_a_blocked_engine(tabs, engines, query, on_blocked, found, failures, on_unblocked)
         if not found:
             raise self._all_failed(engines, failures)
 
@@ -413,6 +445,7 @@ class LocalBrowserSearch:
         on_blocked: Optional[OnBlocked],
         found: Dict[str, List[RawResult]],
         failures: Dict[str, LocalSearchFailure],
+        on_unblocked: Optional[OnUnblocked] = None,
     ) -> None:
         """
         No engine returned anything: search again on the first engine that showed a CAPTCHA or consent page, this time
@@ -423,7 +456,9 @@ class LocalBrowserSearch:
         if engine is None or tabs[engine.name].headless or self.config.captcha_wait_s <= 0:
             return
         try:
-            found[engine.name], _ = await self._collect(tabs[engine.name], engine, query, on_blocked)
+            found[engine.name], _ = await self._collect(
+                tabs[engine.name], engine, query, on_blocked, on_unblocked=on_unblocked
+            )
             del failures[engine.name]
         except asyncio.CancelledError:
             raise
@@ -448,6 +483,7 @@ class LocalBrowserSearch:
         query: SERPQuery,
         on_blocked: Optional[OnBlocked] = None,
         ask_user: bool = True,
+        on_unblocked: Optional[OnUnblocked] = None,
     ) -> Tuple[List[RawResult], Optional[int]]:
         """
         Collect `query.num` results starting at `query.start`, page by page. With `ask_user` False, a CAPTCHA or
@@ -475,7 +511,7 @@ class LocalBrowserSearch:
             if parsed.block_reason is not None:
                 if ask_user and not asked_user:
                     asked_user = True  # at most once per search, so an unattended guild is not stalled repeatedly
-                    content = await self._wait_for_user(browser, engine, parsed.block_reason, on_blocked)
+                    content = await self._wait_for_user(browser, engine, parsed.block_reason, on_blocked, on_unblocked)
                     if content is not None:
                         continue
                 if collected:
@@ -521,10 +557,11 @@ class LocalBrowserSearch:
         engine: LocalSearchEngine,
         reason: BlockReason,
         on_blocked: Optional[OnBlocked] = None,
+        on_unblocked: Optional[OnUnblocked] = None,
     ) -> Optional[PageContent]:
         """
         Headed mode: show the window and wait for the user to clear a CAPTCHA / consent page; `on_blocked` is told
-        first.
+        first, and `on_unblocked` once the wait is over ("solved", or "timed_out" for any other end).
 
         Returns the page once it is no longer blocked, or None when waiting is disabled or the user does not respond.
         """
@@ -541,19 +578,28 @@ class LocalBrowserSearch:
             f"{engine.name} is showing a {reason.value} page. Please complete it in the browser window within "
             f"{self.config.captcha_wait_s:.0f}s; the search will then continue."
         )
-        await browser.show_window()
+        outcome = UNBLOCKED_TIMED_OUT
         try:
+            await browser.show_window()
             deadline = time.monotonic() + self.config.captcha_wait_s
             while time.monotonic() < deadline:
                 await asyncio.sleep(self._user_poll_s())
                 snapshot = await browser.snapshot()
                 if snapshot is not None and not engine.parse(snapshot.html, snapshot.url).blocked:
+                    outcome = UNBLOCKED_SOLVED
                     self.logger.info(f"{engine.name} {reason.value} page completed; continuing the search")
                     return await browser.read()
             return None
         finally:
-            if self.config.hide_window:
-                await browser.hide_window()
+            try:
+                if self.config.hide_window:
+                    await browser.hide_window()
+            finally:
+                if on_unblocked is not None:
+                    try:
+                        on_unblocked(engine.display_name, outcome)
+                    except Exception:
+                        self.logger.exception("The on_unblocked callback failed")
 
     @staticmethod
     async def _resolve_links(browser: BrowserView, results: List[RawResult]) -> List[RawResult]:

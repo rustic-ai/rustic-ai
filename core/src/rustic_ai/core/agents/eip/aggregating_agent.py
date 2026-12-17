@@ -9,7 +9,11 @@ from pydantic import BaseModel, Field
 from rustic_ai.core.guild import agent
 from rustic_ai.core.guild.agent import Agent, ProcessContext
 from rustic_ai.core.guild.dsl import BaseAgentProps
-from rustic_ai.core.messaging.core.message import MessageConstants
+from rustic_ai.core.messaging.core.message import (
+    AgentTag,
+    MessageConstants,
+    ProcessEntry,
+)
 from rustic_ai.core.state import StateUpdateFormat
 from rustic_ai.core.state.models import StateUpdateResponse
 from rustic_ai.core.utils.json_utils import JsonDict, JsonUtils
@@ -28,6 +32,9 @@ class PayloadWithFormat(BaseModel):
 
     data: JsonDict
     """The actual payload data."""
+
+    sender: Optional[AgentTag] = None
+    """The agent that sent the collected message."""
 
 
 # Collector Classes
@@ -251,6 +258,8 @@ class AggregatedMessages(BaseModel):
 class AggregatingAgent(Agent[AggregatorConf]):
     """An agent that aggregates messages based on a correlation ID."""
 
+    TURNS_KEY = "aggregation_turns"
+
     def __init__(self):
         self.handled_formats = [MessageConstants.RAW_JSON_FORMAT]
 
@@ -289,7 +298,25 @@ class AggregatingAgent(Agent[AggregatorConf]):
         logging.debug(f"Correlation ID: {correlation_id}")
         logging.debug(f"Collecting message: {ctx.message.payload}")
 
-        payload_with_format = PayloadWithFormat(type=ctx.message.format, data=ctx.message.payload)
+        payload_with_format = PayloadWithFormat(
+            type=ctx.message.format, data=ctx.message.payload, sender=ctx.message.sender
+        )
+
+        # Keep the turn this correlation belongs to, once, beside the collected list rather than in it: the
+        # result is sent from a state update, and without this it would carry no trace of the request it answers.
+        turns: JsonDict = (self.get_agent_state() or {}).get(self.TURNS_KEY) or {}
+        if correlation_id not in turns:
+            self.update_state(  # type: ignore[no-untyped-call]
+                ctx,
+                update_format=StateUpdateFormat.JSON_MERGE_PATCH,
+                update={
+                    correlation_id: {
+                        "session_state": ctx.message.session_state or {},
+                        "message_history": [entry.model_dump(mode="json") for entry in ctx.message.message_history],
+                    }
+                },
+                update_path=self.TURNS_KEY,
+            )
 
         # Use collector to generate state operations
         operations = self.collector.get_state_operations(correlation_id, payload_with_format)
@@ -329,14 +356,20 @@ class AggregatingAgent(Agent[AggregatorConf]):
 
                 aggregated_messages = AggregatedMessages(correlation_id=correlation_id, messages=payloads)
 
+                # Send as part of the turn the collected messages belong to.
+                turn: JsonDict = (state.get(self.TURNS_KEY) or {}).get(correlation_id) or {}
+                ctx.message.message_history = [
+                    ProcessEntry.model_validate(entry) for entry in turn.get("message_history", [])
+                ]
+                if turn.get("session_state"):
+                    ctx.update_context(turn["session_state"])
+
                 if self.correlation_location == CorrelationLocation.SESSION:
                     if not self.path:
                         self.path = "correlation_id"
                     context: JsonDict = {}
                     JsonUtils.update_at_path(context, self.path, correlation_id)
                     ctx.update_context(context)
-
-                ctx.message.message_history = []
 
                 logging.debug(f"Sending aggregated messages for correlation_id={correlation_id}")
                 ctx.send(
@@ -351,4 +384,10 @@ class AggregatingAgent(Agent[AggregatorConf]):
                     update_format=StateUpdateFormat.JSON_MERGE_PATCH,
                     update={correlation_id: None},
                     update_path="aggregations",
+                )
+                self.update_state(  # type: ignore[no-untyped-call]
+                    ctx,
+                    update_format=StateUpdateFormat.JSON_MERGE_PATCH,
+                    update={correlation_id: None},
+                    update_path=self.TURNS_KEY,
                 )

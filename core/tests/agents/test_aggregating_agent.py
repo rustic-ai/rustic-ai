@@ -20,6 +20,7 @@ from rustic_ai.core.agents.eip.aggregating_agent import (
     PayloadWithFormat,
     TypeCollector,
 )
+from rustic_ai.core.messaging.core.message import AgentTag, ProcessEntry
 from rustic_ai.core.state.models import StateUpdateFormat
 from rustic_ai.core.state.updater.json_merge_patch_updater import JsonMergePatchUpdater
 from rustic_ai.core.utils.json_utils import JsonDict
@@ -137,13 +138,20 @@ class TestAggregatingAgentRaceCondition:
         # Verify the correlation is now tracked
         assert "new_correlation" in agent._processed_correlations
 
-        # Cleanup removes the completed entry from the parent map using an
+        # Cleanup removes the completed entry, and the turn kept for it, from their parent maps using an
         # idempotent merge patch instead of treating "/" as a root pointer.
-        agent.update_state.assert_called_once_with(
+        assert agent.update_state.call_count == 2
+        agent.update_state.assert_any_call(
             mock_ctx,
             update_format=StateUpdateFormat.JSON_MERGE_PATCH,
             update={"new_correlation": None},
             update_path="aggregations",
+        )
+        agent.update_state.assert_any_call(
+            mock_ctx,
+            update_format=StateUpdateFormat.JSON_MERGE_PATCH,
+            update={"new_correlation": None},
+            update_path=AggregatingAgent.TURNS_KEY,
         )
 
     def test_cleanup_patch_is_idempotent_and_preserves_other_correlations(self):
@@ -413,3 +421,34 @@ class TestAggregatedMessagesModel:
         assert payload.type == "my_type"
         assert payload.data["key"] == "value"
         assert payload.data["num"] == 42
+
+
+class TestAggregatingAgentKeepsTheTurn:
+    """The result is sent from a state update; it must still belong to the turn the collected messages came from."""
+
+    def _agent(self, state: JsonDict) -> AggregatingAgent:
+        agent = object.__new__(AggregatingAgent)
+        agent.config = AggregatorConf(collector=ListCollector(), aggregator=CountingAggregator(count=2))
+        agent.handled_formats = []
+        agent.update_state = MagicMock()
+        agent.get_agent_state = MagicMock(return_value=state)
+        agent.__init__()
+        return agent
+
+    def test_result_is_sent_with_the_turn(self):
+        agent = self._agent({})
+        entry = ProcessEntry(agent=AgentTag(id="upa-u", name="u"), processor="p", origin=11, result=12)
+        state: JsonDict = {
+            "aggregations": {"7": [{"type": "t", "data": {"v": 1}}, {"type": "t", "data": {"v": 2}}]},
+            AggregatingAgent.TURNS_KEY: {
+                "7": {"session_state": {"asked": "why"}, "message_history": [entry.model_dump(mode="json")]}
+            },
+        }
+        ctx = MagicMock()
+        ctx.message.message_history = []
+
+        agent.on_state_updated(state, ctx)
+
+        assert ctx.message.message_history == [entry]
+        ctx.update_context.assert_any_call({"asked": "why"})
+        ctx.send.assert_called_once()

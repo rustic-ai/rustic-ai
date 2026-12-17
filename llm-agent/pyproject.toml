@@ -5,7 +5,7 @@ build-backend = "poetry.core.masonry.api"
 
 [project]
 name = "rusticai-llm-agent"
-version = "1.6.0"
+version = "1.7.0"
 description = "A complete set of LLM agents"
 authors = [{name = "Dragonscale Industries Inc.", email = "dev@dragonscale.ai"}]
 license = "Apache-2.0"
@@ -20,6 +20,7 @@ packages = [{ include = "rustic_ai", from = "src" }]
 
 [tool.poetry.dependencies]
 rusticai-core = { path = "../core", develop = true }
+rusticai-router = { path = "../router", develop = true }
 jsonschema = "^4.26.0"
 openai = "^3.59.0"
 tzlocal = "^5.4.5"

@@ -108,6 +108,9 @@ def workspace(monkeypatch, database):
             return CallToolResponse(results=[ToolResult(type="text", content=text)])
 
     class LocalModerator:
+        def __init__(self, **kwargs):
+            pass
+
         def moderate_text(self, document):
             return SimpleNamespace(
                 moderation_categories=[SimpleNamespace(name="Toxic", confidence=1 if blocked["value"] else 0)]
@@ -123,6 +126,11 @@ def workspace(monkeypatch, database):
         data["id"] = "workspace-" + uuid4().hex
         WorkspaceResolver.calls = calls
         data["dependency_map"]["llm"] = {"class_name": WorkspaceResolver.get_qualified_class_name()}
+        # The moderator's Google Cloud project, which Forge binds at launch.
+        data["dependency_map"]["vertex_project"] = {
+            "class_name": "rustic_ai.vertexai.agent_ext.project.VertexAIProjectResolver",
+            "properties": {"project_id": "workspace-test"},
+        }
         builder = GuildBuilder.from_spec(GuildSpec.model_validate(data))
         builder.add_agent_spec(
             AgentBuilder(UserProxyAgent)

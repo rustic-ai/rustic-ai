@@ -103,6 +103,46 @@ class ExecutionEngine(ABC):
         """
         pass  # pragma: no cover
 
+    def is_launch_running(self, guild_id: str, agent_id: str, launch_id: str) -> bool:
+        """
+        Checks if one launch of an agent is running: not merely the agent. An engine that tracks
+        launch ids answers for ``launch_id`` itself; others answer for the agent.
+
+        Parameters:
+            guild_id: The ID of the guild
+            agent_id: The ID of the agent
+            launch_id: The launch to check
+        """
+        return self.is_agent_running(guild_id, agent_id)
+
+    def current_launch_id(self, guild_id: str, agent_id: str) -> Optional[str]:
+        """
+        The launch the engine tracks for an agent. After a launch request it can differ from the
+        launch requested: a platform that refuses a second copy of a running agent answers with
+        the running launch. None from an engine that doesn't track launch ids.
+
+        Parameters:
+            guild_id: The ID of the guild
+            agent_id: The ID of the agent
+        """
+        return None
+
+    def adopt_launch(
+        self, guild_id: str, agent_id: str, launch_id: str, replaced_launch_id: Optional[str] = None
+    ) -> None:
+        """
+        The platform reports the agent runs under ``launch_id`` (an ``adopted`` launch event): an
+        engine that tracks launch ids takes it as the agent's current one, unless that would undo
+        something newer (it holds ``launch_id`` already, or holds a launch other than
+        ``replaced_launch_id``). Others ignore it.
+
+        Parameters:
+            guild_id: The ID of the guild
+            agent_id: The ID of the agent
+            launch_id: The launch the agent runs under
+            replaced_launch_id: The launch it replaces, when the event names one
+        """
+
     @abstractmethod
     def shutdown(self) -> None:
         """

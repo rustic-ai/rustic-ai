@@ -1,4 +1,3 @@
-from datetime import datetime
 import logging
 from typing import Any, List, Optional
 
@@ -73,6 +72,7 @@ from rustic_ai.core.utils.basic_class_utils import get_qualified_class_name
 from rustic_ai.core.utils.class_utils import get_state_manager
 from rustic_ai.core.utils.json_utils import JsonDict
 from rustic_ai.core.utils.priority import Priority
+from rustic_ai.core.utils.utc_time import to_utc, utc_now
 
 
 class GuildManagerAgent(Agent[GuildManagerAgentProps], GuildLaunchMixin):
@@ -80,6 +80,9 @@ class GuildManagerAgent(Agent[GuildManagerAgentProps], GuildLaunchMixin):
 
     It isn't a user interface: it takes and sends typed protocol messages only, never chat text.
     """
+
+    # It keeps every agent's activity; it reports none of its own.
+    reports_activity = False
 
     guild_spec: GuildSpec
     launch_triggered: bool
@@ -663,8 +666,8 @@ class GuildManagerAgent(Agent[GuildManagerAgentProps], GuildLaunchMixin):
             status = HeartbeatStatus.OK
             checkmeta = {}
             qos_latency = self.agent_spec.qos.latency
-            time_now = datetime.now()
-            checktime = ctx.payload.checktime
+            time_now = utc_now()
+            checktime = to_utc(ctx.payload.checktime)
             msg_latency = (time_now - checktime).total_seconds() * 1000  # Convert to milliseconds
             if qos_latency and msg_latency > qos_latency:
                 status = HeartbeatStatus.BACKLOGGED

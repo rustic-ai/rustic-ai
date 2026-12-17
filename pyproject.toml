@@ -36,6 +36,7 @@ rusticai-research-manager = { path = "./research-manager", develop = true }
 gcsfs = { version = "^2026.10.1", optional = true }
 rusticai-vertexai = { path = "./vertexai", develop = true }
 rusticai-llm-agent = { path = "./llm-agent", develop = true }
+rusticai-router = { path = "./router", develop = true }
 rusticai-mcp = {path = "./mcp", develop = true}
 rusticai-claude = {path = "./claude", develop = true}
 rusticai-skills = {path = "./skills", develop = true}

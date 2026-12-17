@@ -8,7 +8,7 @@ from rustic_ai.core.guild.builders import AgentBuilder, GuildBuilder
 from rustic_ai.core.guild.dsl import DependencySpec
 from rustic_ai.uniko_agent import MemoryAgent, MemoryAgentConfig
 
-from rustic_ai.testing.helpers import wrap_agent_for_testing
+from rustic_ai.testing.helpers import shutdown_wrapped_agent, wrap_agent_for_testing
 
 
 @pytest.fixture
@@ -208,10 +208,12 @@ def memory_test_harness(memory_agent_spec, uniko_dependency_spec, filesystem_dep
         uniko_dependency_spec: Uniko dependency specification
         filesystem_dependency_spec: Filesystem dependency specification
 
-    Returns:
-        Tuple of (agent, messages list)
+    Yields:
+        The harness. Teardown shuts down the agent's resolvers, closing its uniko store.
     """
-    return _build_memory_test_harness(memory_agent_spec, uniko_dependency_spec, filesystem_dependency_spec)
+    harness = _build_memory_test_harness(memory_agent_spec, uniko_dependency_spec, filesystem_dependency_spec)
+    yield harness
+    shutdown_wrapped_agent(harness.agent)
 
 
 @pytest.fixture
@@ -226,10 +228,12 @@ def memory_test_harness_async_fs(memory_agent_spec, uniko_dependency_spec, files
         uniko_dependency_spec: Uniko dependency specification
         filesystem_dependency_spec_async: Filesystem dependency specification, async mode
 
-    Returns:
-        Tuple of (agent, messages list)
+    Yields:
+        The harness. Teardown shuts down the agent's resolvers, closing its uniko store.
     """
-    return _build_memory_test_harness(memory_agent_spec, uniko_dependency_spec, filesystem_dependency_spec_async)
+    harness = _build_memory_test_harness(memory_agent_spec, uniko_dependency_spec, filesystem_dependency_spec_async)
+    yield harness
+    shutdown_wrapped_agent(harness.agent)
 
 
 @pytest.fixture

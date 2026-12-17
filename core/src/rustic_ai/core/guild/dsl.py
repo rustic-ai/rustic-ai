@@ -87,6 +87,10 @@ class GuildTopics:
 
     GUILD_STATUS_TOPIC: str = "guild_status_topic"
 
+    # The guild manager publishes AgentActivityUpdate here. Not essential: no agent subscribes; the
+    # platform's socket does.
+    GUILD_ACTIVITY_TOPIC: str = "guild_activity_topic"
+
     ESSENTIAL_TOPICS: List[str] = [GUILD_STATUS_TOPIC, STATE_TOPIC]
 
     AGENT_SELF_INBOX_PREFIX: str = "agent_self_inbox"

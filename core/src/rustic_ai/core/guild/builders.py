@@ -48,6 +48,7 @@ from rustic_ai.core.messaging.core.message import (
     ExpressionType,
     FunctionalTransformer,
     PayloadTransformer,
+    Presentation,
     ProcessStatus,
     RoutingRule,
     RoutingSlip,
@@ -62,6 +63,7 @@ from rustic_ai.core.state.manager.state_manager import (
 from rustic_ai.core.utils import class_utils
 from rustic_ai.core.utils.basic_class_utils import get_qualified_class_name
 from rustic_ai.core.utils.jexpr import JxScript
+from rustic_ai.core.utils.utc_time import utc_now
 from rustic_ai.core.utils.yaml_utils import load_yaml
 
 _MUSTACHE_VARIABLE = re.compile(r"{{\s*([A-Za-z0-9_.-]+)\s*}}")
@@ -111,6 +113,7 @@ class RoutingKeys(StrEnum):
     MARK_FORWARDED = "mark_forwarded"
     ROUTE_TIMES = "route_times"
     PROCESS_STATUS = "process_status"
+    PRESENTATION = "presentation"
     TRANSFORMER = "transformer"
     REASON = "reason"
 
@@ -929,8 +932,6 @@ class GuildHelper:
     ) -> None:
         """The manager can't record its own launch failure; bootstrap records it on the guild and
         on the manager's row."""
-        from datetime import datetime
-
         from sqlmodel import Session
 
         from rustic_ai.core.agents.system.launch import AgentLaunchFailure
@@ -949,7 +950,7 @@ class GuildHelper:
                     reason=reason,
                     terminal=True,
                     message=f"The guild manager could not start: {type(error).__name__}: {error}"[:500],
-                    at=datetime.now(),
+                    at=utc_now(),
                     source="rustic_ai.core",
                 ).model_dump(mode="json")
                 guild_model.status = GuildStatus.ERROR
@@ -1358,6 +1359,11 @@ class RouteBuilder:
 
     def set_process_status(self, process_status: ProcessStatus) -> "RouteBuilder":
         self.rule_dict[RoutingKeys.PROCESS_STATUS.value] = process_status
+        return self
+
+    def set_presentation(self, presentation: Presentation) -> "RouteBuilder":
+        """Mark the messages this route produces, for example as steps toward the turn's answer."""
+        self.rule_dict[RoutingKeys.PRESENTATION.value] = presentation
         return self
 
     def set_reason(self, reason: str) -> "RouteBuilder":

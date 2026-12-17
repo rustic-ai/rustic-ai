@@ -18,6 +18,12 @@ LOGGER = logging.getLogger(__name__)
 NO_DISPLAY = PlaywrightError("Looks like you launched a headed browser without having a XServer running")
 PROFILE_LOCKED = PlaywrightError("Failed to create a ProcessSingleton for your profile directory")
 CHROME_MISSING = PlaywrightError("Chromium distribution 'chrome' is not found at /opt/google/chrome/chrome")
+NO_SANDBOX = PlaywrightError(
+    "BrowserType.launchPersistentContext: Target page, context or browser has been closed\n"
+    "[pid=4242][err] [4242:4242:FATAL:zygote_host_impl_linux.cc(128)] No usable sandbox! If you are running on "
+    "Ubuntu 23.10+ or another Linux distro that has disabled unprivileged user namespaces with AppArmor, see "
+    "https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md."
+)
 
 
 def launch(browser: LocalBrowser, *errors: Exception):
@@ -47,6 +53,10 @@ class TestLaunchOptions:
     def test_headed_visible(self):
         kwargs = LocalBrowser(BrowserOptions(headless=False, hide_window=False), LOGGER)._launch_kwargs()
         assert "--start-minimized" not in kwargs["args"]
+
+    def test_the_sandbox_is_on(self):
+        assert LocalBrowser(BrowserOptions(), LOGGER)._launch_kwargs()["chromium_sandbox"] is True
+        assert LocalBrowser(BrowserOptions(headless=False), LOGGER)._launch_kwargs()["chromium_sandbox"] is True
 
     def test_bundled_chromium_has_no_channel(self):
         assert "channel" not in LocalBrowser(BrowserOptions(channel=None), LOGGER)._launch_kwargs()
@@ -88,6 +98,42 @@ class TestLaunchFallbacks:
         install.assert_called_once()
         assert "channel" not in calls[1].kwargs
         assert calls[1].args[0] == str(tmp_path / "chromium")
+
+    def test_no_usable_sandbox_starts_without_it_and_says_so(self, tmp_path, caplog):
+        browser = LocalBrowser(BrowserOptions(user_data_dir=str(tmp_path)), LOGGER)
+        with caplog.at_level(logging.WARNING, logger=LOGGER.name):
+            calls = launch(browser, NO_SANDBOX)
+
+        assert calls[0].kwargs["chromium_sandbox"] is True
+        assert calls[1].kwargs["chromium_sandbox"] is False
+        assert browser.sandbox_off
+        assert "browser sandbox off" in caplog.text
+
+    def test_no_usable_sandbox_keeps_the_channel(self, tmp_path):
+        browser = LocalBrowser(BrowserOptions(user_data_dir=str(tmp_path)), LOGGER)
+        with patch("rustic_ai.serpapi.local_browser.install", return_value=True) as install:
+            calls = launch(browser, NO_SANDBOX)
+
+        install.assert_not_called()
+        assert calls[1].kwargs["channel"] == "chrome"
+        assert calls[1].args[0] == str(tmp_path / "chrome")
+
+    def test_the_sandbox_is_given_up_once(self, tmp_path):
+        browser = LocalBrowser(BrowserOptions(user_data_dir=str(tmp_path)), LOGGER)
+        with pytest.raises(PlaywrightError, match="No usable sandbox"):
+            launch(browser, NO_SANDBOX, NO_SANDBOX)
+
+    def test_a_started_browser_reports_the_sandbox_off(self, tmp_path, caplog):
+        browser = LocalBrowser(BrowserOptions(user_data_dir=str(tmp_path), channel=None), LOGGER)
+        browser._user_agent = "Mozilla/5.0 Chrome/131"  # no relaunch to drop the headless marker
+        context = MagicMock()
+        chromium = MagicMock()
+        chromium.launch_persistent_context = AsyncMock(side_effect=[NO_SANDBOX, context])
+        browser._playwright = MagicMock(chromium=chromium)
+        with caplog.at_level(logging.INFO, logger=LOGGER.name):
+            asyncio.run(browser._ensure_context())
+
+        assert "Local search browser started (chromium, headless, browser sandbox off)" in caplog.text
 
     def test_other_errors_propagate(self, tmp_path):
         browser = LocalBrowser(BrowserOptions(user_data_dir=str(tmp_path)), LOGGER)

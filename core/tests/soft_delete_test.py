@@ -328,6 +328,12 @@ def test_guild_status_aggregation(guild_manager, metastore_engine):
 
     guild_manager.state_manager.get_state.return_value = MockStateResponse()
 
+    # The manager last recorded agent1 as starting: the heartbeat below changes it, so it is recorded.
+    # (A heartbeat that changes nothing writes nothing.)
+    guild_manager._recorded_health[agent1] = Heartbeat(
+        checktime=datetime.now(), checkstatus=HeartbeatStatus.STARTING
+    ).model_dump(mode="json")
+
     # Trigger update with one heartbeat
     hb = Heartbeat(checktime=datetime.now(), checkstatus=HeartbeatStatus.OK)
     ctx = ProcessContext(

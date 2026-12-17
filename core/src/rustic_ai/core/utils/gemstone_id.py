@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import threading
 import time
 
 from rustic_ai.core.utils.priority import Priority
@@ -152,25 +153,39 @@ class GemstoneGenerator:
         self.machine_id = machine_id
         self.sequence_number = 0
         self.last_timestamp = -1
+        # An agent draws ids on more than one thread: the thread handling its messages, timers
+        # (the guild manager's deadlines and activity window), SchedulerMixin's background thread,
+        # and whoever calls a probe's publish. Without the lock two of them could share an id.
+        self._lock = threading.Lock()
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state.pop("_lock", None)
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._lock = threading.Lock()
 
     def get_id(self, priority: Priority) -> GemstoneID:
         """Generate a new GemstoneID."""
-        timestamp = time.time_ns() // 1000000
-        if timestamp < self.last_timestamp:
-            raise ClockMovedBackwardsError("Clock moved backwards!")
+        with self._lock:
+            timestamp = time.time_ns() // 1000000
+            if timestamp < self.last_timestamp:
+                raise ClockMovedBackwardsError("Clock moved backwards!")
 
-        if timestamp == self.last_timestamp:
-            self.sequence_number = (self.sequence_number + 1) & SEQUENCE_BITMASK
-            if self.sequence_number == 0:
-                # We have already generated 4096 IDs in this millisecond, wait until the next one
-                while timestamp <= self.last_timestamp:  # pragma: no cover
-                    timestamp = time.time_ns() // 1000000
-        else:
-            self.sequence_number = 0
+            if timestamp == self.last_timestamp:
+                self.sequence_number = (self.sequence_number + 1) & SEQUENCE_BITMASK
+                if self.sequence_number == 0:
+                    # We have already generated 4096 IDs in this millisecond, wait until the next one
+                    while timestamp <= self.last_timestamp:  # pragma: no cover
+                        timestamp = time.time_ns() // 1000000
+            else:
+                self.sequence_number = 0
 
-        self.last_timestamp = timestamp
+            self.last_timestamp = timestamp
 
-        return GemstoneID(priority, timestamp, self.machine_id, self.sequence_number)
+            return GemstoneID(priority, timestamp, self.machine_id, self.sequence_number)
 
     def get_id_from_int(self, id: int) -> GemstoneID:
         """Create a new GemstoneID from a 64-bit integer."""

@@ -8,7 +8,7 @@ protocol member: users can't reach it through their proxy.
 from datetime import datetime, timedelta
 import json
 import time
-from typing import Callable, List, Optional
+from typing import Callable, Dict, List, Optional
 import uuid
 
 from pydantic import BaseModel
@@ -19,12 +19,15 @@ from sqlmodel import Session
 from rustic_ai.core import GuildTopics, Message, MessagingConfig, Priority
 from rustic_ai.core.agents.commons.message_formats import ErrorMessage
 from rustic_ai.core.agents.system.launch import (
+    SILENCE_REASONS,
+    TERMINAL_REASONS,
     AgentCredentialEvent,
     AgentLaunchEvent,
     AgentLaunchFailure,
     AgentLaunchPhase,
     AgentLaunchResult,
     CredentialNeed,
+    LaunchFailureCause,
     LaunchFailureReason,
     PlatformSenders,
     RetryAgentLaunchRequest,
@@ -34,9 +37,9 @@ from rustic_ai.core.agents.system.launch import (
 from rustic_ai.core.agents.system.launch_tracker import LaunchTracker
 from rustic_ai.core.agents.system.models import (
     AgentLaunchRequest,
-    RemoveAgentRequest,
     AgentLaunchResponse,
     ConflictResponse,
+    RemoveAgentRequest,
     UserAgentCreationRequest,
     UserAgentCreationResponse,
 )
@@ -67,6 +70,7 @@ from rustic_ai.core.messaging.core.message import (
 )
 from rustic_ai.core.utils import GemstoneGenerator
 from rustic_ai.core.utils.basic_class_utils import get_qualified_class_name
+from rustic_ai.core.utils.utc_time import utc_now
 
 # -- test agents ---------------------------------------------------------------------------------
 
@@ -310,6 +314,166 @@ class TestLaunchTracker:
         # A launch the manager never saw (the platform relaunched it) is still adopted.
         assert tracker.apply(_event("a", "other", AgentLaunchPhase.STARTED), now) is not None
 
+    # -- evidence withdraws a failure from silence (agent-state-authority.md) -------------------
+
+    def test_recovered_withdraws_a_failure_from_silence(self):
+        tracker = LaunchTracker()
+        now = datetime.now()
+        launch = tracker.begin("a", now)
+        failed = _event(
+            "a", launch, AgentLaunchPhase.FAILED, reason=LaunchFailureReason.DISPATCH_TIMEOUT, terminal=True, attempt=1
+        )
+        assert tracker.apply(failed, now).checkstatus == HeartbeatStatus.ERROR
+        hb = tracker.apply(_event("a", launch, AgentLaunchPhase.RECOVERED), now)
+        assert hb is not None and hb.failure is None and hb.checkstatus == HeartbeatStatus.STARTING
+        assert tracker.failure("a") is None and tracker.deadline_of("a") is None
+        ok = Heartbeat(checktime=now, checkstatus=HeartbeatStatus.OK, checkmeta={}, launch_id=launch)
+        assert tracker.accept_heartbeat("a", ok) is True, "the recovered launch's heartbeats are accepted"
+        # A second sleep on the same attempt fails and recovers again.
+        assert tracker.apply(failed, now) is not None
+        assert tracker.apply(_event("a", launch, AgentLaunchPhase.RECOVERED), now) is not None
+        assert tracker.failure("a") is None
+
+    def test_recovered_leaves_an_observed_failure_standing(self):
+        tracker = LaunchTracker()
+        now = datetime.now()
+        launch = tracker.begin("a", now)
+        tracker.apply(
+            _event("a", launch, AgentLaunchPhase.FAILED, reason=LaunchFailureReason.AGENT_INIT_FAILED, terminal=True),
+            now,
+        )
+        assert tracker.apply(_event("a", launch, AgentLaunchPhase.RECOVERED), now) is None
+        assert tracker.has_failed_terminally("a")
+        assert tracker.withdraw("a", now) is None
+
+    def test_node_lost_is_silence(self):
+        assert LaunchFailureReason.NODE_LOST in SILENCE_REASONS
+        assert LaunchFailureReason.LAUNCH_DEADLINE_EXCEEDED not in SILENCE_REASONS
+        assert not (SILENCE_REASONS & TERMINAL_REASONS)
+
+    def test_a_heartbeat_of_the_same_launch_withdraws_a_failure_from_silence(self):
+        tracker = LaunchTracker()
+        now = datetime.now()
+        launch = tracker.begin("a", now)
+        tracker.apply(
+            _event("a", launch, AgentLaunchPhase.FAILED, reason=LaunchFailureReason.DISPATCH_TIMEOUT, terminal=True),
+            now,
+        )
+        other = Heartbeat(checktime=now, checkstatus=HeartbeatStatus.OK, checkmeta={}, launch_id="other")
+        assert tracker.accept_heartbeat("a", other) is False, "another launch's heartbeat withdraws nothing"
+        assert tracker.has_failed_terminally("a")
+        ok = Heartbeat(checktime=now, checkstatus=HeartbeatStatus.OK, checkmeta={}, launch_id=launch)
+        assert tracker.accept_heartbeat("a", ok) is True
+        assert tracker.failure("a") is None and tracker.deadline_of("a") is None
+
+    def test_a_heartbeat_leaves_a_deadline_failure_standing(self):
+        tracker = LaunchTracker(deadline=timedelta(seconds=1))
+        now = datetime.now()
+        launch = tracker.begin("a", now)
+        assert tracker.expire("a", launch, now + timedelta(seconds=2)) is not None
+        ok = Heartbeat(checktime=now, checkstatus=HeartbeatStatus.OK, checkmeta={}, launch_id=launch)
+        assert tracker.accept_heartbeat("a", ok) is False, "launch_deadline_exceeded is an observation"
+        assert tracker.has_failed_terminally("a")
+
+    @pytest.mark.parametrize("phase", [AgentLaunchPhase.STARTED, AgentLaunchPhase.READY])
+    def test_started_or_ready_of_the_same_launch_withdraws_a_failure_from_silence(self, phase):
+        tracker = LaunchTracker()
+        now = datetime.now()
+        launch = tracker.begin("a", now)
+        tracker.apply(_event("a", launch, phase, attempt=1), now)
+        tracker.apply(
+            _event(
+                "a",
+                launch,
+                AgentLaunchPhase.FAILED,
+                reason=LaunchFailureReason.LAUNCH_TIMEOUT,
+                terminal=True,
+                attempt=1,
+            ),
+            now,
+        )
+        assert tracker.apply(_event("a", "other", phase, attempt=1), now) is None
+        hb = tracker.apply(_event("a", launch, phase, attempt=1), now)
+        assert hb is not None and hb.failure is None and hb.checkstatus == HeartbeatStatus.STARTING
+        assert tracker.failure("a") is None
+        if phase == AgentLaunchPhase.STARTED:
+            assert tracker.deadline_of("a") == now + tracker.deadline, "a starting launch is bounded again"
+        else:
+            assert tracker.deadline_of("a") is None
+
+    def test_ready_leaves_an_observed_failure_standing(self):
+        tracker = LaunchTracker()
+        now = datetime.now()
+        launch = tracker.begin("a", now)
+        tracker.apply(
+            _event("a", launch, AgentLaunchPhase.FAILED, reason=LaunchFailureReason.CRASHED, terminal=True), now
+        )
+        assert tracker.apply(_event("a", launch, AgentLaunchPhase.READY), now) is None
+        assert tracker.apply(_event("a", launch, AgentLaunchPhase.STARTED), now) is None
+        assert tracker.has_failed_terminally("a")
+
+    def test_adopted_for_the_launch_held_changes_nothing(self):
+        tracker = LaunchTracker()
+        now = datetime.now()
+        launch = tracker.begin("a", now)
+        tracker.apply(
+            _event("a", launch, AgentLaunchPhase.FAILED, reason=LaunchFailureReason.CRASHED, terminal=True), now
+        )
+        duplicate = _event("a", launch, AgentLaunchPhase.ADOPTED, detail={"replaced_launch_id": "refused"})
+        assert tracker.apply(duplicate, now) is None, "a duplicate can't revive a launch that has since failed"
+        assert tracker.has_failed_terminally("a") and tracker.current_launch("a") == launch
+
+    def test_a_late_adopted_cannot_take_over_from_a_newer_launch(self):
+        tracker = LaunchTracker()
+        now = datetime.now()
+        refused = tracker.begin("a", now)
+        newer = tracker.begin("a", now)  # the user's Retry started a newer launch since
+        late = _event("a", "running", AgentLaunchPhase.ADOPTED, detail={"replaced_launch_id": refused})
+        assert tracker.apply(late, now) is None
+        assert tracker.current_launch("a") == newer and tracker.deadline_of("a") is not None
+        ok = Heartbeat(checktime=now, checkstatus=HeartbeatStatus.OK, checkmeta={}, launch_id=newer)
+        assert tracker.accept_heartbeat("a", ok) is True
+
+    def test_adopted_applies_when_the_record_holds_no_launch(self):
+        tracker = LaunchTracker()
+        now = datetime.now()
+        tracker.adopt_running("a", now)  # found running on restart: no launch id known
+        hb = tracker.apply(_event("a", "running", AgentLaunchPhase.ADOPTED, detail={"replaced_launch_id": "x"}), now)
+        assert hb is not None and tracker.current_launch("a") == "running"
+        hb = tracker.apply(_event("b", "running", AgentLaunchPhase.ADOPTED, detail={"replaced_launch_id": "x"}), now)
+        assert hb is not None and tracker.current_launch("b") == "running"
+
+    def test_the_live_launch_a_spawn_reply_names_replaces_the_requested_one(self):
+        tracker = LaunchTracker()
+        now = datetime.now()
+        requested = tracker.begin("a", now)
+        deadline = tracker.deadline_of("a")
+        assert tracker.follow_live_launch("a", requested, "live") is True
+        assert tracker.current_launch("a") == "live"
+        assert tracker.deadline_of("a") == deadline, "the deadline holds until the live launch is reported running"
+        assert tracker.apply(_event("a", requested, AgentLaunchPhase.FAILED, terminal=True), now) is None
+        assert tracker.follow_live_launch("a", requested, "other") is False, "only the launch it requested"
+        assert tracker.current_launch("a") == "live"
+
+    def test_adopted_makes_its_launch_current(self):
+        tracker = LaunchTracker()
+        now = datetime.now()
+        retried = tracker.begin("a", now)
+        tracker.apply(
+            _event("a", retried, AgentLaunchPhase.FAILED, reason=LaunchFailureReason.LAUNCH_TIMEOUT, terminal=True),
+            now,
+        )
+        hb = tracker.apply(
+            _event("a", "running", AgentLaunchPhase.ADOPTED, detail={"replaced_launch_id": retried}), now
+        )
+        assert hb is not None and hb.launch_id == "running" and hb.failure is None
+        assert tracker.current_launch("a") == "running"
+        assert tracker.deadline_of("a") is None, "the manager's deadline doesn't stop the adopted launch"
+        ok = Heartbeat(checktime=now, checkstatus=HeartbeatStatus.OK, checkmeta={}, launch_id="running")
+        assert tracker.accept_heartbeat("a", ok) is True
+        stale = _event("a", retried, AgentLaunchPhase.FAILED, reason=LaunchFailureReason.CRASHED, terminal=True)
+        assert tracker.apply(stale, now) is None, "the replaced launch's late events are dropped"
+
     def test_an_empty_retry_list_means_all(self):
         tracker = LaunchTracker()
         now = datetime.now()
@@ -446,6 +610,7 @@ class TestWrapperLaunchEvents:
         (event,) = self._events(probe, "boom")
         assert event.phase == AgentLaunchPhase.FAILED
         assert event.reason == LaunchFailureReason.AGENT_INIT_FAILED
+        assert event.cause == LaunchFailureCause.AGENT_ERROR
         assert event.terminal and event.launch_id == launch_id and "boom" in event.message
         assert _wait_for(lambda: not guild.execution_engine.is_agent_running(guild.id, "boom"))
         guild.execution_engine.stop_agent(guild.id, "boom")  # idempotent after a failed launch
@@ -587,6 +752,157 @@ class TestGuildManagerLaunches:
                 return row.last_error is not None and row.last_error["launch_id"] != first.launch_id
 
             assert _wait_for(relaunched_and_failed)
+        finally:
+            guild.shutdown()
+
+    def test_evidence_withdraws_a_failure_from_silence(self, database, org_id):
+        guild = _builder().add_agent_spec(_spec(EchoAgent, "echo")).bootstrap(database, org_id)
+        try:
+            assert _wait_for(lambda: _row(database, guild.id, "echo").status == AgentStatus.RUNNING)
+            observer = _probe(guild, "observer", GuildTopics.GUILD_STATUS_TOPIC, essential=True)
+            ping = _probe(guild, "ping")
+            ping.publish(HealthConstants.HEARTBEAT_TOPIC, HealthCheckRequest())
+            assert _wait_for(lambda: bool(_messages_of(observer, AgentsHealthReport)))
+            report = AgentsHealthReport.model_validate(_messages_of(observer, AgentsHealthReport)[-1].payload)
+            launch_id = report.agents["echo"].launch_id
+            assert launch_id
+
+            platform = _probe(guild, "forge", GuildTopics.AGENT_LIFECYCLE_TOPIC)
+            platform.publish(
+                GuildTopics.AGENT_LIFECYCLE_TOPIC,
+                AgentLaunchEvent(
+                    guild_id=guild.id,
+                    agent_id="echo",
+                    launch_id=launch_id,
+                    phase=AgentLaunchPhase.FAILED,
+                    reason=LaunchFailureReason.DISPATCH_TIMEOUT,
+                    terminal=True,
+                ),
+            )
+            assert _wait_for(lambda: _row(database, guild.id, "echo").status == AgentStatus.ERROR)
+
+            platform.publish(
+                GuildTopics.AGENT_LIFECYCLE_TOPIC,
+                AgentLaunchEvent(
+                    guild_id=guild.id, agent_id="echo", launch_id=launch_id, phase=AgentLaunchPhase.RECOVERED
+                ),
+            )
+            assert _wait_for(lambda: _row(database, guild.id, "echo").last_error is None)
+            ping.publish(HealthConstants.HEARTBEAT_TOPIC, HealthCheckRequest())
+            assert _wait_for(lambda: _row(database, guild.id, "echo").status == AgentStatus.RUNNING)
+        finally:
+            guild.shutdown()
+
+    @staticmethod
+    def _fail_from_silence(guild: Guild, database: str) -> str:
+        """Fail the running echo agent's launch with dispatch_timeout; returns the launch id."""
+        observer = _probe(guild, "observer", GuildTopics.GUILD_STATUS_TOPIC, essential=True)
+        ping = _probe(guild, "ping")
+        ping.publish(HealthConstants.HEARTBEAT_TOPIC, HealthCheckRequest())
+        assert _wait_for(lambda: bool(_messages_of(observer, AgentsHealthReport)))
+        report = AgentsHealthReport.model_validate(_messages_of(observer, AgentsHealthReport)[-1].payload)
+        launch_id = report.agents["echo"].launch_id
+        assert launch_id
+        platform = _probe(guild, "forge", GuildTopics.AGENT_LIFECYCLE_TOPIC)
+        platform.publish(
+            GuildTopics.AGENT_LIFECYCLE_TOPIC,
+            AgentLaunchEvent(
+                guild_id=guild.id,
+                agent_id="echo",
+                launch_id=launch_id,
+                phase=AgentLaunchPhase.FAILED,
+                reason=LaunchFailureReason.DISPATCH_TIMEOUT,
+                terminal=True,
+            ),
+        )
+        assert _wait_for(lambda: _row(database, guild.id, "echo").status == AgentStatus.ERROR)
+        return launch_id
+
+    def test_the_launchs_own_heartbeat_withdraws_a_failure_from_silence(self, database, org_id):
+        guild = _builder().add_agent_spec(_spec(EchoAgent, "echo")).bootstrap(database, org_id)
+        try:
+            assert _wait_for(lambda: _row(database, guild.id, "echo").status == AgentStatus.RUNNING)
+            self._fail_from_silence(guild, database)
+            _probe(guild, "ping2").publish(HealthConstants.HEARTBEAT_TOPIC, HealthCheckRequest())
+            assert _wait_for(lambda: _row(database, guild.id, "echo").status == AgentStatus.RUNNING)
+            assert _row(database, guild.id, "echo").last_error is None
+        finally:
+            guild.shutdown()
+
+    @pytest.mark.parametrize("failed_launch_runs", [True, False])
+    def test_retry_withdraws_only_when_the_failed_launch_runs(self, database, org_id, failed_launch_runs):
+        guild = _builder().add_agent_spec(_spec(EchoAgent, "echo")).bootstrap(database, org_id)
+        try:
+            assert _wait_for(lambda: _row(database, guild.id, "echo").status == AgentStatus.RUNNING)
+            launch_id = self._fail_from_silence(guild, database)
+            manager = _manager(guild)
+            asked = []
+
+            def is_launch_running(guild_id: str, agent_id: str, launch: str) -> bool:
+                asked.append((guild_id, agent_id, launch))
+                return failed_launch_runs
+
+            # The engine lists the agent either way: only the failed launch's own status decides.
+            manager.guild.execution_engine.is_launch_running = is_launch_running
+            platform = _probe(guild, PlatformSenders.PLATFORM_API, GuildTopics.SYSTEM_TOPIC)
+            platform.publish(GuildTopics.SYSTEM_TOPIC, RetryAgentLaunchRequest(requested_by="u1"))
+            assert _wait_for(lambda: bool(_messages_of(platform, RetryAgentLaunchResponse)))
+            response = RetryAgentLaunchResponse.model_validate(
+                _messages_of(platform, RetryAgentLaunchResponse)[0].payload
+            )
+            assert response.retried == ["echo"]
+            assert asked == [(guild.id, "echo", launch_id)]
+            current = manager.launch_tracker.current_launch("echo")
+            if failed_launch_runs:
+                assert current == launch_id, "withdrawn: nothing stopped or started"
+            else:
+                assert current != launch_id, "relaunched under a new launch id"
+        finally:
+            guild.shutdown()
+
+    def test_a_launch_follows_the_live_launch_the_engine_names(self, database, org_id, monkeypatch):
+        guild = _builder().add_agent_spec(_spec(EchoAgent, "echo")).bootstrap(database, org_id)
+        try:
+            assert _wait_for(lambda: _row(database, guild.id, "echo").status == AgentStatus.RUNNING)
+            manager = _manager(guild)
+            # A platform that refused a second copy: nothing new starts, and the engine names the
+            # launch that runs.
+            monkeypatch.setattr(manager.guild, "launch_agent", lambda spec, launch_id=None: None)
+            engine = manager.guild.execution_engine
+            engine.current_launch_id = lambda guild_id, agent_id: "live" if agent_id == "late" else None
+            spec = _spec(EchoAgent, "late")
+            manager.guild.register_agent(spec)
+            assert manager._start_launch(None, spec) is True
+            assert manager.launch_tracker.current_launch("late") == "live"
+            assert manager.launch_tracker.deadline_of("late") is not None
+        finally:
+            guild.shutdown()
+
+    def test_a_heartbeat_of_the_live_launch_named_later_is_followed(self, database, org_id, monkeypatch):
+        """A spawn resent after the store came back is answered with the agent's live launch after
+        run_agent returned: the manager follows that launch from its first heartbeat."""
+        guild = _builder().add_agent_spec(_spec(EchoAgent, "echo")).bootstrap(database, org_id)
+        try:
+            assert _wait_for(lambda: _row(database, guild.id, "echo").status == AgentStatus.RUNNING)
+            manager = _manager(guild)
+            monkeypatch.setattr(manager.guild, "launch_agent", lambda spec, launch_id=None: None)
+            engine = manager.guild.execution_engine
+            named: Dict[str, str] = {}
+            engine.current_launch_id = lambda guild_id, agent_id: named.get(agent_id)
+            spec = _spec(EchoAgent, "late")
+            manager.guild.register_agent(spec)
+            assert manager._start_launch(None, spec) is True
+            requested = manager.launch_tracker.current_launch("late")
+            heartbeat = Heartbeat(checktime=utc_now(), checkstatus=HeartbeatStatus.OK, checkmeta={}, launch_id="live")
+            # Before the engine names it, another launch's heartbeat is ignored.
+            assert manager._follow_engine_launch("late", "live") is False
+            named["late"] = "live"
+            assert manager._follow_engine_launch("late", "live") is True
+            assert manager.launch_tracker.current_launch("late") == "live"
+            assert manager.launch_tracker.accept_heartbeat("late", heartbeat) is True
+            # A late heartbeat of the replaced launch is not followed back.
+            assert manager._follow_engine_launch("late", requested) is False
+            assert manager.launch_tracker.current_launch("late") == "live"
         finally:
             guild.shutdown()
 

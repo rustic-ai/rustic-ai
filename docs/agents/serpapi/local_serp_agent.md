@@ -31,16 +31,25 @@ The messages are the same as `SERPAgent`'s, so switching agents only means chang
 - **Output:** `SERPResults`. Each result is a `MediaLink` with the same metadata keys as `SERPAgent` (`title`, `snippet`, `date`, `search_position`, `query_id`, `favicon`), plus `engine` (the first engine that returned the page), `engines` (every engine that did) and `source: "local_browser"`. A search that finds nothing returns an empty `SERPResults`.
 - **Errors:** `SearchError`, sent when every engine searched failed.
 - **While waiting for the user:** `SearchUpdate(id, engine, reason, wait_s)`, sent when the window comes forward for the user to solve a CAPTCHA or consent page, before the `SERPResults` or `SearchError`. `engine` is the engine's display name (`Google`, `Bing`, `DuckDuckGo`), `reason` is `captcha` or `consent`, and `wait_s` is how long the search waits. Nothing is sent in headless mode or with `captcha_wait_s: 0`, which never wait.
+- **Waiting for the user:** during that wait the agent reports itself as waiting for the user (`ctx.waiting_for_user`), with the reason "Google wants to check you're not a robot. Solve it in the Chrome window to continue." for a CAPTCHA, or "Google wants you to accept its cookie choices in the Chrome window to continue." for a consent page, naming the engine. It is Working again (`ctx.done_waiting`) when the page is cleared, when the wait times out, or when the search returns.
 
 ### Errors
 
 When a search can't be completed, `SearchError.response` is:
 
 ```json
-{"status": "Error", "provider": "local_browser", "code": "captcha", "engine": "google", "reason": "captcha", "error": "google showed a captcha page"}
+{"status": "Error", "provider": "local_browser", "code": "captcha", "engine": "google", "reason": "captcha", "error": "google showed a captcha page", "waited": false, "headless": true}
 ```
 
-`code` and `reason` hold the same value; `code` is the field every search provider sets.
+`code` and `reason` hold the same value; `code` is the field every search provider sets. `waited` says whether the search waited for the user, and `headless` whether the browser ran headless, so a guild can word each case of a `captcha` or `consent` error:
+
+| `waited` | `headless` | Case |
+|---|---|---|
+| `false` | `true` | A headless browser, which can't show the page to the user. This includes a headed browser that fell back to headless for want of a display. |
+| `false` | `false` | A visible window with `captcha_wait_s: 0`, which never waits. |
+| `true` | `false` | The window waited, and the user didn't clear the page within `captcha_wait_s`. The window is minimized again (`hide_window`). |
+
+Both keys are in every `SearchError` this agent and the local browser provider send. One from an earlier `rusticai-serpapi` has neither.
 
 | `code` / `reason` | Meaning |
 |---|---|
@@ -124,4 +133,5 @@ Close the window when you're done. Stop any running `LocalSERPAgent` first, beca
 
 - `SearchError` is now sent with `send_error`, as `SERPAgent` and `WebSearchAgent` send it. It reaches the guild's error topic and any route for `SearchError`. A guild that relied on it arriving on the default route needs a route for `rustic_ai.serpapi.agent.SearchError`.
 - `SearchError.response` gained `provider` and `code`. The existing fields are unchanged.
+- `SearchError.response` gained `waited` and `headless`, and the agent reports "Waiting for you" while the window waits for the user. The package now requires `rusticai-core` 1.5.7 or later.
 - The agent closes its browser when it shuts down.

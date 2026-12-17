@@ -21,7 +21,12 @@ The messages are the same as the deprecated `SERPAgent` and `LocalSERPAgent` sen
 
 When the local browser meets a CAPTCHA or consent page in a visible window and waits for the user to clear it,
 `WebSearchAgent` sends a `SearchUpdate` (`id`, `engine`, `reason`, `wait_s`) as the wait starts, before the
-`SERPResults` or `SearchError`. SerpAPI never sends one.
+`SERPResults` or `SearchError`, and reports the agent as waiting for the user (`ctx.waiting_for_user`) with a reason
+naming the engine, until the user clears the page, the wait times out, or the search returns. SerpAPI never waits.
+
+The local browser's `SearchError.response` also carries `waited` (whether the search waited for the user) and
+`headless` (whether the browser ran headless), so a guild can tell a block the user could not see from a wait that
+timed out.
 """
 
 from abc import ABC, abstractmethod
@@ -30,7 +35,7 @@ import logging
 import os
 import queue
 import threading
-from typing import Callable, Iterator, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, NamedTuple, Optional, Tuple, Union
 
 import serpapi
 
@@ -54,6 +59,18 @@ _local_browser_logger = logging.getLogger(f"{__name__}.local_browser")
 # `on_blocked(engine, reason, wait_s)`: a search is about to wait up to `wait_s` seconds for the user to clear a
 # CAPTCHA or consent page (`reason`, "captcha" or "consent") shown by `engine` (its display name, such as "Google").
 OnBlocked = Callable[[str, str, float], None]
+# `on_unblocked(engine, outcome)`: the wait `on_blocked` announced is over; `outcome` is "solved" or "timed_out".
+OnUnblocked = Callable[[str, str], None]
+
+UNBLOCKED_SOLVED = "solved"
+UNBLOCKED_TIMED_OUT = "timed_out"
+
+
+def wait_reason(engine: str, reason: str) -> str:
+    """What the user reads while a search waits for them to clear `engine`'s `reason` page ("captcha" or "consent")."""
+    if reason == "consent":
+        return f"{engine} wants you to accept its cookie choices in the Chrome window to continue."
+    return f"{engine} wants to check you're not a robot. Solve it in the Chrome window to continue."
 
 
 class SearchProviderError(Exception):
@@ -68,10 +85,12 @@ class SearchProvider(ABC):
     """Answers a `SERPQuery`. Implementations raise `SearchProviderError` when a search cannot be completed."""
 
     @abstractmethod
-    def search(self, query: SERPQuery, on_blocked: Optional[OnBlocked] = None) -> SERPResults:
+    def search(
+        self, query: SERPQuery, on_blocked: Optional[OnBlocked] = None, on_unblocked: Optional[OnUnblocked] = None
+    ) -> SERPResults:
         """
-        Search for `query`. A provider that can wait for the user calls `on_blocked` once per wait, just before it;
-        it may call it from any thread.
+        Search for `query`. A provider that can wait for the user calls `on_blocked` once per wait, just before it,
+        and `on_unblocked` once the wait is over, solved or timed out; it may call either from any thread.
         """
         pass  # pragma: no cover
 
@@ -83,8 +102,10 @@ class SerpApiSearchProvider(SearchProvider):
     def __init__(self, api_key: str):
         self.client = serpapi.Client(api_key=api_key)  # type: ignore
 
-    def search(self, query: SERPQuery, on_blocked: Optional[OnBlocked] = None) -> SERPResults:
-        # SerpAPI never waits for the user, so `on_blocked` is never called.
+    def search(
+        self, query: SERPQuery, on_blocked: Optional[OnBlocked] = None, on_unblocked: Optional[OnUnblocked] = None
+    ) -> SERPResults:
+        # SerpAPI never waits for the user, so neither callback is called.
         try:
             return serpapi_search(self.client, query)
         except SerpApiSearchFailure as failure:
@@ -114,14 +135,16 @@ class LocalBrowserSearchProvider(SearchProvider):
     def __init__(self, local_search):
         self._local_search = local_search
 
-    def search(self, query: SERPQuery, on_blocked: Optional[OnBlocked] = None) -> SERPResults:
+    def search(
+        self, query: SERPQuery, on_blocked: Optional[OnBlocked] = None, on_unblocked: Optional[OnUnblocked] = None
+    ) -> SERPResults:
         from rustic_ai.serpapi.local_search import (
             LocalBrowserSearch,
             LocalSearchFailure,
         )
 
         try:
-            return self._local_search.search(query, on_blocked=on_blocked)
+            return self._local_search.search(query, on_blocked=on_blocked, on_unblocked=on_unblocked)
         except LocalSearchFailure as failure:
             raise SearchProviderError(LocalBrowserSearch.error_message(query, failure).response) from failure
 
@@ -167,36 +190,75 @@ class LocalBrowserSearchResolver(DependencyResolver[SearchProvider]):
         self.cache.clear()
 
 
-def accepts_on_blocked(provider: SearchProvider) -> bool:
-    """Whether `provider.search` takes `on_blocked`; providers written before it was added take only the query."""
+def _accepts_keyword(function: Callable, name: str) -> bool:
     try:
-        parameters = inspect.signature(provider.search).parameters.values()
+        parameters = inspect.signature(function).parameters.values()
     except (TypeError, ValueError):  # pragma: no cover - a builtin or C callable
         return False
-    return any(p.name == "on_blocked" or p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters)
+    return any(p.name == name or p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters)
 
 
-def search_with(provider: SearchProvider, query: SERPQuery, on_blocked: Optional[OnBlocked]) -> SERPResults:
-    """`provider.search(query, on_blocked=...)`, or `provider.search(query)` for a provider that predates it."""
+def accepts_on_blocked(provider: SearchProvider) -> bool:
+    """Whether `provider.search` takes `on_blocked`; providers written before it was added take only the query."""
+    return _accepts_keyword(provider.search, "on_blocked")
+
+
+def accepts_on_unblocked(provider: SearchProvider) -> bool:
+    """Whether `provider.search` takes `on_unblocked`; providers written before it was added don't."""
+    return _accepts_keyword(provider.search, "on_unblocked")
+
+
+def search_with(
+    provider: SearchProvider,
+    query: SERPQuery,
+    on_blocked: Optional[OnBlocked],
+    on_unblocked: Optional[OnUnblocked] = None,
+) -> SERPResults:
+    """
+    `provider.search(query, on_blocked=..., on_unblocked=...)`, leaving out each callback a provider written before it
+    doesn't take.
+    """
+    callbacks: Dict[str, Any] = {}
     if accepts_on_blocked(provider):
-        return provider.search(query, on_blocked=on_blocked)
-    return provider.search(query)  # type: ignore[call-arg]
+        callbacks["on_blocked"] = on_blocked
+        if accepts_on_unblocked(provider):
+            callbacks["on_unblocked"] = on_unblocked
+    return provider.search(query, **callbacks)  # type: ignore[arg-type]
 
 
 _DONE = object()
 
 
+class Blocked(NamedTuple):
+    """A search started waiting up to `wait_s` seconds for the user to clear `engine`'s `reason` page."""
+
+    engine: str
+    reason: str
+    wait_s: float
+
+
+class Unblocked(NamedTuple):
+    """The wait on `engine` is over: `outcome` is "solved" or "timed_out"."""
+
+    engine: str
+    outcome: str
+
+
+SearchEvent = Union[Blocked, Unblocked]
+
+
 class SearchRun:
     """
-    Runs `search(on_blocked)` on a worker thread, so the thread that started it can report the waits as they start.
+    Runs `search(on_blocked, on_unblocked)` on a worker thread, so the thread that started it can report the waits as
+    they start and end.
 
-    The local browser calls `on_blocked` from its own event-loop thread while the caller is blocked in the search, so
-    the caller could not send anything until the search returned. Here the caller iterates `waits()`, which yields each
-    `(engine, reason, wait_s)` as soon as it is reported and ends when the search does; `result()` then returns the
-    results or raises the search's exception.
+    The local browser calls the callbacks from its own event-loop thread while the caller is blocked in the search, so
+    the caller could not send anything until the search returned. Here the caller iterates `events()`, which yields
+    each `Blocked` and `Unblocked` as soon as it is reported and ends when the search does; `result()` then returns
+    the results or raises the search's exception. A `search` that takes only `on_blocked` is called with it alone.
     """
 
-    def __init__(self, search: Callable[[OnBlocked], SERPResults]):
+    def __init__(self, search: Callable[..., SERPResults]):
         self._events: "queue.Queue[object]" = queue.Queue()
         self._result: Optional[SERPResults] = None
         self._error: Optional[BaseException] = None
@@ -204,29 +266,53 @@ class SearchRun:
         self._worker.start()
 
     def _on_blocked(self, engine: str, reason: str, wait_s: float) -> None:
-        self._events.put((engine, reason, wait_s))
+        self._events.put(Blocked(engine, reason, wait_s))
 
-    def _run(self, search: Callable[[OnBlocked], SERPResults]) -> None:
+    def _on_unblocked(self, engine: str, outcome: str) -> None:
+        self._events.put(Unblocked(engine, outcome))
+
+    def _run(self, search: Callable[..., SERPResults]) -> None:
         try:
-            self._result = search(self._on_blocked)
+            if _takes_two_arguments(search):
+                self._result = search(self._on_blocked, self._on_unblocked)
+            else:
+                self._result = search(self._on_blocked)
         except BaseException as e:  # handed to the caller by result()
             self._error = e
         finally:
             self._events.put(_DONE)
 
-    def waits(self) -> Iterator[Tuple[str, str, float]]:
+    def events(self) -> Iterator[SearchEvent]:
         while (event := self._events.get()) is not _DONE:
             yield event  # type: ignore[misc]
-        self._events.put(_DONE)  # a second call to waits() ends at once
+        self._events.put(_DONE)  # a second call ends at once
+
+    def waits(self) -> Iterator[Tuple[str, str, float]]:
+        """The `(engine, reason, wait_s)` of each wait as it starts; the ends of waits are skipped."""
+        for event in self.events():
+            if isinstance(event, Blocked):
+                yield tuple(event)  # type: ignore[misc]
 
     def result(self) -> SERPResults:
-        for _ in self.waits():
+        for _ in self.events():
             pass
         self._worker.join()
         if self._error is not None:
             raise self._error
         assert self._result is not None
         return self._result
+
+
+def _takes_two_arguments(function: Callable) -> bool:
+    try:
+        parameters = list(inspect.signature(function).parameters.values())
+    except (TypeError, ValueError):  # pragma: no cover - a builtin or C callable
+        return True
+    positional = (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    return (
+        any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in parameters)
+        or len([p for p in parameters if p.kind in positional]) >= 2
+    )
 
 
 class WebSearchAgent(Agent):
@@ -236,10 +322,21 @@ class WebSearchAgent(Agent):
     def search(self, ctx: agent.ProcessContext[SERPQuery], provider: SearchProvider) -> None:
         query = ctx.payload
         self.logger.debug(f"Received search query: {query.query} for engine: {query.engine}")
-        run = SearchRun(lambda on_blocked: search_with(provider, query, on_blocked))
-        for engine, reason, wait_s in run.waits():
-            self.logger.info(f"Search on {engine} is waiting up to {wait_s:.0f}s for the user to clear a {reason} page")
-            ctx.send(SearchUpdate(id=query.id, engine=engine, reason=reason, wait_s=wait_s))
+        run = SearchRun(lambda on_blocked, on_unblocked: search_with(provider, query, on_blocked, on_unblocked))
+        # On the processor's thread: each wait is announced as it starts and ends, or when the search returns.
+        for event in run.events():
+            if isinstance(event, Blocked):
+                self.logger.info(
+                    f"Search on {event.engine} is waiting up to {event.wait_s:.0f}s for the user to clear a "
+                    f"{event.reason} page"
+                )
+                ctx.send(SearchUpdate(id=query.id, engine=event.engine, reason=event.reason, wait_s=event.wait_s))
+                if event.wait_s > 0:
+                    ctx.waiting_for_user(wait_reason(event.engine, event.reason))
+            else:
+                self.logger.info(f"The wait on {event.engine} is over: {event.outcome}")
+                ctx.done_waiting()
+        ctx.done_waiting()
         try:
             results: SERPResults = run.result()
         except SearchProviderError as failure:
@@ -251,13 +348,17 @@ class WebSearchAgent(Agent):
 
 
 __all__ = [
+    "Blocked",
     "LocalBrowserSearchProvider",
     "OnBlocked",
+    "OnUnblocked",
     "SearchRun",
     "LocalBrowserSearchResolver",
     "SearchProvider",
     "SearchProviderError",
+    "Unblocked",
     "SerpApiSearchProvider",
     "SerpApiSearchResolver",
     "WebSearchAgent",
+    "wait_reason",
 ]

@@ -1,6 +1,7 @@
 import queue
 import socket
 import threading
+import time
 from unittest.mock import Mock, patch
 import uuid
 
@@ -8,6 +9,8 @@ import fakeredis
 import pytest
 import redis
 
+from rustic_ai.core.messaging.core.message import Message
+from rustic_ai.core.utils import GemstoneGenerator, Priority
 from rustic_ai.redis.messaging.backend import RedisMessagingBackend
 from rustic_ai.redis.messaging.connection_manager import RedisBackendConfig
 from rustic_ai.redis.messaging.exceptions import RedisConnectionFailureError
@@ -47,6 +50,87 @@ class TestRedisDeliveryGuarantees(BaseTestBackendDeliveryGuarantees):
 
     def test_handler_failure_dead_letters_and_advances_position(self, backend, generator, topic, namespace):
         super().test_handler_failure_dead_letters_and_advances_position(backend, generator, topic, namespace)
+
+
+class TestRedisDuplicateDelivery:
+    """A client's handler runs once per message, however many times the message reaches its queue."""
+
+    @pytest.fixture
+    def backend(self):
+        storage = RedisMessagingBackend(fakeredis.FakeStrictRedis())
+        yield storage
+        storage.cleanup()
+
+    _ids = GemstoneGenerator(machine_id=1)
+
+    @classmethod
+    def _message(cls, topic: str) -> Message:
+        return Message(
+            id_obj=cls._ids.get_id(Priority.NORMAL),
+            sender={"name": "sender", "id": "sender"},
+            topics=topic,
+            payload={"text": "hello"},
+        )
+
+    @staticmethod
+    def _wait_for(condition, timeout: float = 3.0) -> None:
+        deadline = time.monotonic() + timeout
+        while not condition() and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+    def test_message_published_while_subscribing_is_handled_once(self, backend):
+        topic, namespace = f"race_{uuid.uuid4().hex[:8]}", "race_ns"
+        message = self._message(topic)
+        manager = backend._pubsub_manager
+        replay_backlog = manager._replay_backlog
+        release_handler = threading.Event()
+
+        def publish_then_replay(*args, **kwargs):
+            # Published after the live subscription, before the backlog is read: it reaches
+            # the client both ways.
+            backend.store_message(namespace, topic, message)
+            self._wait_for(lambda: manager._client_queues["client"].unfinished_tasks > 0)
+            return replay_backlog(*args, **kwargs)
+
+        handled = []
+
+        def handler(received):
+            release_handler.wait(3)
+            handled.append(received.id)
+
+        manager._replay_backlog = publish_then_replay
+        backend.subscribe(topic, handler, client_id="client", namespace=namespace)
+        release_handler.set()
+        self._wait_for(lambda: manager._client_queues["client"].unfinished_tasks == 0)
+        time.sleep(0.2)
+
+        assert handled == [message.id]
+
+    def test_subscribing_again_while_a_message_waits_handles_it_once(self, backend):
+        topic, namespace = f"resub_{uuid.uuid4().hex[:8]}", "resub_ns"
+        handler_started = threading.Event()
+        release_handler = threading.Event()
+        handled = []
+
+        def handler(received):
+            handler_started.set()
+            release_handler.wait(3)
+            handled.append(received.id)
+
+        backend.subscribe(topic, handler, client_id="client", namespace=namespace)
+        first, second = self._message(topic), self._message(topic)
+        backend.store_message(namespace, topic, first)
+        assert handler_started.wait(3)
+        backend.store_message(namespace, topic, second)
+        self._wait_for(lambda: backend._pubsub_manager._client_queues["client"].qsize() == 1)
+
+        # The saved position is still before both messages, so the replay queues them again.
+        backend.subscribe(topic, handler, client_id="client", namespace=namespace)
+        release_handler.set()
+        self._wait_for(lambda: backend._pubsub_manager._client_queues["client"].unfinished_tasks == 0)
+        time.sleep(0.2)
+
+        assert handled == [first.id, second.id]
 
 
 class TestRedisBackendConfiguration:

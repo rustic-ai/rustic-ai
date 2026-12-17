@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timezone
 import os
 import time
 
@@ -16,6 +16,7 @@ from rustic_ai.core.guild.builders import AgentBuilder, GuildBuilder, GuildHelpe
 from rustic_ai.core.guild.dsl import AgentSpec, GuildTopics
 from rustic_ai.core.guild.metastore.database import Metastore
 from rustic_ai.core.messaging.core.messaging_config import MessagingConfig
+from rustic_ai.core.utils.utc_time import to_utc
 
 
 class TestHealthMixin:
@@ -68,8 +69,26 @@ class TestHealthMixin:
         yield db
         Metastore.drop_db()
 
+    # A health check from an older gateway carries a naive local time; from this release, aware UTC.
+    # Either one is answered, with a latency measured against the same clock (agent-state-authority.md,
+    # "Times"; I-54).
+    @pytest.mark.parametrize(
+        "checktime",
+        [
+            pytest.param(lambda: datetime.now().isoformat(), id="naive-local"),
+            pytest.param(lambda: datetime.now(timezone.utc).isoformat(), id="aware-utc"),
+        ],
+    )
     def test_health_mixin(
-        self, guild_id, guild_name, guild_description, echo_agent, database, org_id, messaging_config: MessagingConfig
+        self,
+        guild_id,
+        guild_name,
+        guild_description,
+        echo_agent,
+        database,
+        org_id,
+        messaging_config: MessagingConfig,
+        checktime,
     ):
         builder = GuildBuilder(guild_id, guild_name, guild_description).add_agent_spec(echo_agent)
 
@@ -94,12 +113,11 @@ class TestHealthMixin:
 
         msging = probe_agent._client._messaging
 
-        heartbeat = HealthCheckRequest(checktime=datetime.now())
-        isotime = heartbeat.checktime.isoformat()
+        sent_checktime = checktime()
 
         msg_id = probe_agent.publish_dict(
             topic=HealthConstants.HEARTBEAT_TOPIC,
-            payload=heartbeat.model_dump(),
+            payload={"checktime": sent_checktime},
             format=HealthCheckRequest,
         ).to_int()
 
@@ -177,8 +195,10 @@ class TestHealthMixin:
         assert len(response_messages) >= 2, f"Expected at least 2 Heartbeat responses, got {len(response_messages)}"
 
         # Verify that our original request is among the HealthCheckRequest messages
-        our_request = next((msg for msg in request_messages if msg.payload["checktime"] == isotime), None)
-        assert our_request is not None, f"Could not find our HealthCheckRequest with checktime {isotime}"
+        our_request = next((msg for msg in request_messages if msg.payload["checktime"] == sent_checktime), None)
+        assert our_request is not None, f"Could not find our HealthCheckRequest with checktime {sent_checktime}"
+        # Heartbeats answer with the same instant, as aware UTC.
+        sent_instant = to_utc(datetime.fromisoformat(sent_checktime))
 
         messages = probe_agent.get_messages()
         # Filter for only heartbeat responses, not SelfReadyNotification
@@ -197,14 +217,18 @@ class TestHealthMixin:
         echo_message = mpair["EchoAgent"]
         assert echo_message.format == "rustic_ai.core.guild.agent_ext.mixins.health.Heartbeat"
         assert echo_message.in_response_to == msg_id
-        assert echo_message.payload["checktime"] == isotime
+        assert datetime.fromisoformat(echo_message.payload["checktime"]) == sent_instant
+        assert datetime.fromisoformat(echo_message.payload["checktime"]).utcoffset() is not None
+        assert 0 <= echo_message.payload["checkmeta"]["observed_latency"] < 5000
         assert echo_message.payload["checkstatus"] == HeartbeatStatus.OK.value
         assert echo_message.topic_published_to == HealthConstants.HEARTBEAT_TOPIC
 
         manager_message = mpair[manager_name]
         assert manager_message.format == "rustic_ai.core.guild.agent_ext.mixins.health.Heartbeat"
         assert manager_message.in_response_to == msg_id
-        assert manager_message.payload["checktime"] == isotime
+        assert datetime.fromisoformat(manager_message.payload["checktime"]) == sent_instant
+        assert datetime.fromisoformat(manager_message.payload["checktime"]).utcoffset() is not None
+        assert 0 <= manager_message.payload["checkmeta"]["observed_latency"] < 5000
         assert manager_message.payload["checkstatus"] == HeartbeatStatus.OK.value
         assert manager_message.topic_published_to == HealthConstants.HEARTBEAT_TOPIC
 

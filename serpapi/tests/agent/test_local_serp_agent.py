@@ -8,6 +8,7 @@ from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 import pytest
 
+from rustic_ai.core.guild.agent_ext.mixins.health import AgentActivity
 from rustic_ai.core.guild.builders import AgentBuilder
 from rustic_ai.core.messaging.core.message import AgentTag, Message
 from rustic_ai.core.utils.basic_class_utils import get_qualified_class_name
@@ -18,7 +19,7 @@ from rustic_ai.serpapi.local_browser import PageContent
 from rustic_ai.serpapi.local_engines import RawResult
 from rustic_ai.serpapi.local_search import LocalSERPConfig, fuse_results, result_key
 
-from rustic_ai.testing.helpers import wrap_agent_for_testing
+from rustic_ai.testing.helpers import get_recorded_activity, wrap_agent_for_testing
 
 FIXTURES = Path(__file__).parent / "fixtures" / "local_serp"
 
@@ -316,6 +317,17 @@ def search_update(message: Message) -> SearchUpdate:
     return SearchUpdate.model_validate(message.payload)
 
 
+def activity(agent):
+    """The agent's recorded activity as `(kind, reason)` pairs."""
+    events = [AgentActivity.model_validate(m.payload) for m in get_recorded_activity(agent)]
+    return [(event.kind.value if event.kind else None, event.reason) for event in events]
+
+
+WORKING, IDLE = ("working", None), ("idle", None)
+GOOGLE_CAPTCHA = "Google wants to check you're not a robot. Solve it in the Chrome window to continue."
+GOOGLE_CONSENT = "Google wants you to accept its cookie choices in the Chrome window to continue."
+
+
 class TestHeadedMode:
     @pytest.fixture(autouse=True)
     def google_captcha(self, browser):
@@ -329,6 +341,7 @@ class TestHeadedMode:
         assert search_update(results[0]) == SearchUpdate(id="q1", engine="Google", reason="captcha", wait_s=5)
         assert only_results(results[1:]).results[0].url == "https://example.com/g/1"
         assert browser.window == ["shown", "minimized"]
+        assert activity(agent) == [WORKING, ("waiting_for_user", GOOGLE_CAPTCHA), WORKING, IDLE]
 
     def test_update_is_sent_while_the_search_waits(self, generator, browser):
         browser.solved_page = "google_page1.html"
@@ -348,8 +361,10 @@ class TestHeadedMode:
         search(generator, agent, engine="google")
 
         assert search_update(results[0]).wait_s == 0.05
-        assert only_error(results[1:])["reason"] == "captcha"
+        response = only_error(results[1:])
+        assert (response["reason"], response["waited"], response["headless"]) == ("captcha", True, False)
         assert browser.window == ["shown", "minimized"]
+        assert activity(agent) == [WORKING, ("waiting_for_user", GOOGLE_CAPTCHA), WORKING, IDLE]
 
     def test_consent_page_reason(self, generator, browser):
         async def consent_wall(url, consent_selectors=()):
@@ -361,7 +376,9 @@ class TestHeadedMode:
         search(generator, agent, engine="google")
 
         assert search_update(results[0]).reason == "consent"
-        assert only_error(results[1:])["reason"] == "consent"
+        response = only_error(results[1:])
+        assert (response["reason"], response["waited"], response["headless"]) == ("consent", True, False)
+        assert activity(agent) == [WORKING, ("waiting_for_user", GOOGLE_CONSENT), WORKING, IDLE]
 
     def test_window_left_open_when_not_hiding(self, generator, browser):
         browser.solved_page = "google_page1.html"
@@ -377,16 +394,20 @@ class TestHeadedMode:
         agent, results = make_agent(headless=False, captcha_wait_s=0)
         search(generator, agent, engine="google")
 
-        assert only_error(results)["reason"] == "captcha"  # no SearchUpdate
+        response = only_error(results)  # no SearchUpdate
+        assert (response["reason"], response["waited"], response["headless"]) == ("captcha", False, False)
         assert browser.window == []
+        assert activity(agent) == [WORKING, IDLE]
 
     def test_headless_never_waits_for_user(self, generator, browser):
         browser.solved_page = "google_page1.html"
         agent, results = make_agent(headless=True, captcha_wait_s=5)
         search(generator, agent, engine="google")
 
-        assert only_error(results)["reason"] == "captcha"  # no SearchUpdate
+        response = only_error(results)  # no SearchUpdate
+        assert (response["reason"], response["waited"], response["headless"]) == ("captcha", False, True)
         assert browser.window == []
+        assert activity(agent) == [WORKING, IDLE]
 
     def test_engine_display_names(self):
         from rustic_ai.serpapi.local_engines import ENGINES

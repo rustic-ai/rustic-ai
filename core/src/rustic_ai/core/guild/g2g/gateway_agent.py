@@ -38,6 +38,10 @@ class GatewayAgentProps(BoundaryAgentProps):
         output_formats: Message formats to forward back as responses. Empty = deny all. Use ["*"] to forward all.
         returned_formats: Message formats to accept as returned responses (results from
             external guilds). Empty = deny all. Use ["*"] to accept all.
+        progress_formats: Returned formats that report progress on a request rather than answer
+            it, such as an external guild's agent activity. Their saga's session state is
+            restored and left in place, for the answer that follows. Each must also be in
+            returned_formats.
     """
 
     input_formats: List[str] = Field(
@@ -53,6 +57,11 @@ class GatewayAgentProps(BoundaryAgentProps):
     returned_formats: List[str] = Field(
         default_factory=list,
         description="Message formats to accept as returned responses. Empty = deny all. Use ['*'] to accept all.",
+    )
+
+    progress_formats: List[str] = Field(
+        default_factory=list,
+        description="Returned formats whose saga is restored and kept, for the answer that follows.",
     )
 
 
@@ -214,8 +223,9 @@ class GatewayAgent(BoundaryAgent[GatewayAgentProps]):
         if popped_entry.saga_id:
             state_key = get_saga_state_key(popped_entry.saga_id)
             restored_session_state = self._guild_state.get(state_key)
-            # Clean up saga state after restoration using StateRefresherMixin
-            if restored_session_state is not None:
+            # Clean up saga state after restoration using StateRefresherMixin; a progress report
+            # leaves it for the answer that follows.
+            if restored_session_state is not None and ctx.message.format not in self.config.progress_formats:
                 self.update_guild_state(
                     ctx,
                     update_format=StateUpdateFormat.JSON_MERGE_PATCH,

@@ -3904,7 +3904,7 @@ files = [
 
 [[package]]
 name = "rusticai-core"
-version = "1.5.6"
+version = "1.5.7"
 description = "Rustic AI’s modular, agentic AI framework for building human-centered, multi-agent workflows"
 optional = false
 python-versions = ">=3.13,<3.14"
@@ -3967,7 +3967,7 @@ url = "../litellm"
 
 [[package]]
 name = "rusticai-llm-agent"
-version = "1.6.0"
+version = "1.7.0"
 description = "A complete set of LLM agents"
 optional = false
 python-versions = ">=3.13,<3.14"
@@ -3979,6 +3979,7 @@ develop = true
 jsonschema = "^4.26.0"
 openai = "^3.59.0"
 rusticai-core = {path = "../core", develop = true}
+rusticai-router = {path = "../router", develop = true}
 tzdata = "^2026.6"
 tzlocal = "^5.4.5"
 
@@ -3990,8 +3991,28 @@ type = "directory"
 url = "../llm-agent"
 
 [[package]]
+name = "rusticai-router"
+version = "0.1.0"
+description = "Rustic AI scope agent: decides how an app handles each request, with pluggable routers"
+optional = false
+python-versions = ">=3.13,<3.14"
+groups = ["main"]
+files = []
+develop = true
+
+[package.dependencies]
+rusticai-core = {path = "../core", develop = true}
+
+[package.extras]
+test = ["pytest (>=9.2.0,<10.0.0)", "pytest-asyncio (>=1.5.0,<2.0.0)", "rusticai-testing @ file:///Users/rohit/Work/rustic-ai/testing"]
+
+[package.source]
+type = "directory"
+url = "../router"
+
+[[package]]
 name = "rusticai-testing"
-version = "1.5.2"
+version = "1.5.3"
 description = "Test Utilities for Rustic AI Framework"
 optional = false
 python-versions = ">=3.13,<3.14"

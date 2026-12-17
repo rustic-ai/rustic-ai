@@ -31,6 +31,9 @@ _SHOWN_WINDOW_BOUNDS = {"left": 80, "top": 80, "width": 1280, "height": 900}
 _PROFILE_LOCKED = ("ProcessSingleton", "SingletonLock")
 _CHANNEL_MISSING = ("is not found", "Executable doesn't exist", "distribution")
 _NO_DISPLAY = ("Missing X server", "$DISPLAY", "headed browser without having a XServer")
+# Chrome's sandbox can't start: unprivileged user namespaces are restricted (Ubuntu 23.10 and later, with AppArmor)
+# or the agent already runs in another sandbox's namespace (bubblewrap).
+_NO_SANDBOX = ("No usable sandbox",)
 
 
 def _matches(error: PlaywrightError, markers: Sequence[str]) -> bool:
@@ -152,11 +155,17 @@ class LocalBrowser:
         self._profile_suffix: Optional[str] = None
         self._profile_dir: Optional[str] = None
         self._user_agent: Optional[str] = None
+        self._sandbox_off = False
 
     @property
     def headless(self) -> bool:
         """Whether the browser runs headless; can become True after launch when there is no display."""
         return self._headless
+
+    @property
+    def sandbox_off(self) -> bool:
+        """Whether the browser runs without Chrome's sandbox, because the sandbox could not start here."""
+        return self._sandbox_off
 
     @property
     def profile_dir(self) -> Optional[str]:
@@ -304,7 +313,8 @@ class LocalBrowser:
                 context.on("close", lambda _: self._forget_context())
                 self._context = context
                 mode = "headless" if self._headless else "headed"
-                self._logger.info(f"Local search browser started ({self._channel or 'chromium'}, {mode})")
+                sandbox = ", browser sandbox off" if self._sandbox_off else ""
+                self._logger.info(f"Local search browser started ({self._channel or 'chromium'}, {mode}{sandbox})")
             return self._context
 
     def _forget_context(self) -> None:
@@ -327,7 +337,10 @@ class LocalBrowser:
         return context
 
     async def _launch_with_fallbacks(self) -> BrowserContext:
-        """Launch, adapting once to each recoverable problem: missing Chrome, missing display, locked profile."""
+        """
+        Launch, adapting once to each recoverable problem: no usable sandbox, missing Chrome, missing display, locked
+        profile. Without a usable sandbox the browser starts without it, and says so.
+        """
         assert self._playwright is not None
         while True:
             self._profile_dir = resolve_profile_dir(
@@ -338,7 +351,13 @@ class LocalBrowser:
                     self._profile_dir, **self._launch_kwargs()
                 )
             except PlaywrightError as e:
-                if self._channel and _matches(e, _CHANNEL_MISSING):
+                if not self._sandbox_off and _matches(e, _NO_SANDBOX):
+                    self._logger.warning(
+                        "Chrome's sandbox can't start here (no usable sandbox); starting the browser without it: "
+                        "browser sandbox off"
+                    )
+                    self._sandbox_off = True
+                elif self._channel and _matches(e, _CHANNEL_MISSING):
                     self._logger.warning(f"Browser channel '{self._channel}' is not installed; using bundled Chromium")
                     if not install([self._playwright.chromium]):
                         raise RuntimeError("Failed to install Chromium") from e
@@ -356,7 +375,13 @@ class LocalBrowser:
 
     def _launch_kwargs(self) -> Dict[str, Any]:
         args: List[str] = ["--disable-blink-features=AutomationControlled"]
-        kwargs: Dict[str, Any] = {"headless": self._headless, "locale": self._options.locale, "args": args}
+        kwargs: Dict[str, Any] = {
+            "headless": self._headless,
+            "locale": self._options.locale,
+            "args": args,
+            # Playwright adds --no-sandbox unless this is set.
+            "chromium_sandbox": not self._sandbox_off,
+        }
         if self._headless:
             kwargs["viewport"] = _HEADLESS_VIEWPORT
             if self._user_agent:

@@ -167,6 +167,9 @@ def unheadless_user_agent(user_agent: str) -> str:
 
 
 _PROFILE_LOCKED = ("ProcessSingleton", "SingletonLock")
+# Chrome's sandbox can't start: unprivileged user namespaces are restricted (Ubuntu 23.10 and later, with AppArmor)
+# or the agent already runs in another sandbox's namespace (bubblewrap).
+_NO_SANDBOX = ("No usable sandbox",)
 _VIEWPORT = {"width": 1920, "height": 1080}
 
 # Accept buttons of common consent managers, tried before the button texts below.
@@ -346,6 +349,28 @@ def get_playwright_loop_thread() -> PlaywrightEventLoopThread:
 
 
 class PlaywrightScraperAgent(Agent[PlaywrightScraperConfig]):
+    # What this agent does outside the chat window, read by Forge when the app is packed.
+    rustic_effects = [
+        {
+            "id": "opens-window",
+            "where": "desktop",
+            "when": {"headless": False},
+            "summary": "Opens a Chrome window on this computer to read web pages.",
+        },
+        {
+            "id": "browser-profile",
+            "where": "desktop",
+            "summary": "Reads web pages in its own browser on this computer, which keeps cookies between chats and "
+            "accepts cookie banners for you.",
+        },
+        {
+            "id": "browser-profile",
+            "where": "hosted",
+            "summary": "Reads web pages in a browser on the server that runs this chat, which keeps cookies between "
+            "chats, shared with other chats on that server, and accepts cookie banners for you.",
+        },
+    ]
+
     def __init__(self):
         self._playwright: Optional[Playwright] = None
         # One persistent context (a browser on a profile folder) serves every scrape, so cookies and consent
@@ -355,6 +380,7 @@ class PlaywrightScraperAgent(Agent[PlaywrightScraperConfig]):
         self._initialized = False
         self._chromium_installed = False
         self._channel: Optional[str] = self.config.browser_channel or None
+        self._sandbox_off = False
         self._profile_suffix: Optional[str] = None
         self._profile_dir: Optional[str] = None
         self._user_agent: Optional[str] = None
@@ -402,8 +428,9 @@ class PlaywrightScraperAgent(Agent[PlaywrightScraperConfig]):
             self._context = context
             self._initialized = True
             mode = "headless" if self.config.headless else "headed"
+            sandbox = ", browser sandbox off" if self._sandbox_off else ""
             self.logger.info(
-                f"Browser initialized ({self._channel or 'chromium'}, {mode}, profile {self._profile_dir})"
+                f"Browser initialized ({self._channel or 'chromium'}, {mode}{sandbox}, profile {self._profile_dir})"
             )
         except Exception as e:
             self.logger.error(f"Failed to initialize browser: {e}")
@@ -413,6 +440,9 @@ class PlaywrightScraperAgent(Agent[PlaywrightScraperConfig]):
         """
         Launch the persistent context, falling back to the bundled Chromium when the configured channel can't be
         launched, and to a profile private to this agent when the shared one is open in another browser.
+
+        When Chrome's sandbox can't start, the browser starts without it, and says so. That is matched first: the
+        channel fallback takes any error while a channel is set, and Chromium would fail the same way.
         """
         assert self._playwright is not None
         while True:
@@ -424,7 +454,13 @@ class PlaywrightScraperAgent(Agent[PlaywrightScraperConfig]):
                     self._profile_dir, **self._launch_kwargs()
                 )
             except PlaywrightError as e:
-                if any(marker in str(e) for marker in _PROFILE_LOCKED) and not self._profile_suffix:
+                if any(marker in str(e) for marker in _NO_SANDBOX) and not self._sandbox_off:
+                    self.logger.warning(
+                        "Chrome's sandbox can't start here (no usable sandbox); starting the browser without it: "
+                        "browser sandbox off"
+                    )
+                    self._sandbox_off = True
+                elif any(marker in str(e) for marker in _PROFILE_LOCKED) and not self._profile_suffix:
                     self.logger.warning(f"The browser profile {self._profile_dir} is in use; using a private profile")
                     self._profile_suffix = self.id
                 elif self._channel is not None:
@@ -448,7 +484,12 @@ class PlaywrightScraperAgent(Agent[PlaywrightScraperConfig]):
 
     def _launch_kwargs(self) -> Dict[str, Any]:
         # No user agent is set when headed: the browser sends its own.
-        kwargs: Dict[str, Any] = {"headless": self.config.headless, "viewport": _VIEWPORT}
+        kwargs: Dict[str, Any] = {
+            "headless": self.config.headless,
+            "viewport": _VIEWPORT,
+            # Playwright adds --no-sandbox unless this is set.
+            "chromium_sandbox": not self._sandbox_off,
+        }
         if self._channel:
             kwargs["channel"] = self._channel
         if self.config.headless and self._user_agent:

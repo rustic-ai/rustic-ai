@@ -1,4 +1,3 @@
-from datetime import datetime
 import json
 import logging
 import re
@@ -15,6 +14,7 @@ from rustic_ai.core.agents.system.models import (
 from rustic_ai.core.guild import BaseAgentProps
 from rustic_ai.core.guild.agent import (
     Agent,
+    AgentFixtures,
     AgentType,
     ProcessContext,
     SelfReadyNotification,
@@ -37,6 +37,7 @@ from rustic_ai.core.messaging.core.message import (
 )
 from rustic_ai.core.ui_protocol.types import FilesWithTextFormat, TextFormat
 from rustic_ai.core.utils.basic_class_utils import get_qualified_class_name
+from rustic_ai.core.utils.utc_time import utc_now
 
 
 class Participant(BaseModel):
@@ -78,6 +79,9 @@ def system_req_filter(upa: "UserProxyAgent", message: Message) -> bool:
 class UserProxyAgent(Agent[UserProxyAgentProps], GuildRefreshMixin):
 
     BROADCAST_TOPIC = "user_message_broadcast"
+
+    # A user's proxy relays; what the user's agents do is reported by them, not by it.
+    reports_activity = False
 
     def __init__(self):
         self.user_id = self.config.user_id
@@ -205,11 +209,19 @@ class UserProxyAgent(Agent[UserProxyAgentProps], GuildRefreshMixin):
             destination=RoutingDestination(
                 topics=self.user_notifications_topic,
             ),
+            # The one place presentation carries over: the user sees the message as its sender marked it.
+            presentation=ctx.message.presentation,
         )
 
         ctx.add_routing_step(routing_entry)
 
         ctx.send_dict(ctx.payload, format=ctx.message.format, forwarding=True)
+
+    @AgentFixtures.outgoing_message_modifier
+    def keep_error_flag_on_forward(self, ctx: ProcessContext, message: Message) -> None:
+        # A forward is sent as a plain message; an error stays marked, so the user's client can tell it from an answer.
+        if ctx.method_name == "forward_message_to_user" and ctx.message.is_error_message:
+            message.is_error_message = True
 
     @staticmethod
     def get_user_agent_id(user_id: str) -> str:
@@ -347,7 +359,7 @@ class UserProxyAgent(Agent[UserProxyAgentProps], GuildRefreshMixin):
 
         logging.info(f"Sending first heartbeat for {self.get_agent_tag()}")
 
-        hr = self.healthcheck(datetime.now())
+        hr = self.healthcheck(utc_now())
         ctx._direct_send(
             priority=Priority.HIGH,
             topics=[HealthConstants.HEARTBEAT_TOPIC],
