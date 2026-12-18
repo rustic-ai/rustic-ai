@@ -757,10 +757,14 @@ class GuildStackEntry(BaseModel):
         saga_id (Optional[str]): Reference to preserved session state in guild_state.
             When set, the gateway will restore the session state from
             guild_state["g2g:saga:{saga_id}"] when the response returns.
+        reply_expected (bool): Set by an envoy on the entry it pushes for a request it tracks (one of
+            its request_formats): this hop is waiting for an answer. The runtime answers for a down
+            target only when the top entry of a request's stack is marked.
     """
 
     guild_id: str
     saga_id: Optional[str] = None
+    reply_expected: bool = False
 
 
 class MessageRoutable(BaseModel):

@@ -9131,7 +9131,7 @@ url = "claude"
 
 [[package]]
 name = "rusticai-core"
-version = "1.5.7"
+version = "1.5.8"
 description = "Rustic AI’s modular, agentic AI framework for building human-centered, multi-agent workflows"
 optional = false
 python-versions = ">=3.13,<3.14"
@@ -9491,7 +9491,7 @@ url = "serpapi"
 
 [[package]]
 name = "rusticai-showcase"
-version = "1.5.3"
+version = "1.5.4"
 description = "Module that showcases Rustic AI capabilities"
 optional = false
 python-versions = ">=3.13,<3.14"

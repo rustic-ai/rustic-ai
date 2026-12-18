@@ -12,6 +12,14 @@ from rustic_ai.core.utils import JsonDict
 # Saga state is stored in the guild's shared state under this prefix
 SAGA_STATE_PREFIX = "g2g_saga"
 
+# Key prefix for a tracked request (one of an envoy's request_formats) that has not been decided yet.
+# The envoy writes the entry when it forwards the request; the gateway removes it when it decides.
+PENDING_STATE_PREFIX = "g2g_pending"
+
+# Key prefix for the gateway's record of how it decided a tracked request. Whatever arrives later for
+# the request is dropped. The gateway removes the record after a day.
+DECIDED_STATE_PREFIX = "g2g_decided"
+
 
 def get_saga_state_key(saga_id: str) -> str:
     """
@@ -24,6 +32,16 @@ def get_saga_state_key(saga_id: str) -> str:
         Key to use in guild state dict, e.g., "g2g_saga.abc123"
     """
     return f"{SAGA_STATE_PREFIX}.{saga_id}"
+
+
+def get_pending_state_key(saga_id: str) -> str:
+    """Key in guild state of a tracked request that is waiting for its answer, e.g. "g2g_pending.abc123"."""
+    return f"{PENDING_STATE_PREFIX}.{saga_id}"
+
+
+def get_decided_state_key(saga_id: str) -> str:
+    """Key in guild state of the record of a decided request, e.g. "g2g_decided.abc123"."""
+    return f"{DECIDED_STATE_PREFIX}.{saga_id}"
 
 
 class BoundaryContext(ProcessContext[MDT]):
@@ -82,7 +100,10 @@ class BoundaryContext(ProcessContext[MDT]):
         self,
         target_guild_id: str,
         message: Message,
-    ) -> None:
+        saga_id: Optional[str] = None,
+        reply_expected: bool = False,
+        extra_guild_state: Optional[JsonDict] = None,
+    ) -> Optional[str]:
         """
         Forward a message to another guild's inbox in the shared namespace.
 
@@ -97,27 +118,36 @@ class BoundaryContext(ProcessContext[MDT]):
         Args:
             target_guild_id: The ID of the guild to send the message to.
             message: The message to forward.
+            saga_id: A saga id to record in the stack entry even when there is no session state to save,
+                so the answer can be matched to this request. Generated when omitted and there is
+                session state.
+            reply_expected: Mark the stack entry as waiting for an answer (a tracked request).
+            extra_guild_state: Further guild state entries to write in the same update as the saga state.
+
+        Returns:
+            The saga id recorded in the stack entry, if any.
         """
         # Get session state from context (already captured from message.session_state)
         session_state = self.get_context()
 
         # Generate saga_id and save session_state if not empty
-        saga_id: Optional[str] = None
+        state_update: JsonDict = dict(extra_guild_state or {})
         if session_state:
-            saga_id = str(uuid.uuid4())
-            state_key = get_saga_state_key(saga_id)
+            saga_id = saga_id or str(uuid.uuid4())
+            state_update[get_saga_state_key(saga_id)] = session_state
+        if state_update:
             # Use StateRefresherMixin.update_guild_state to persist saga state
             self.agent.update_guild_state(
                 self,
                 update_format=StateUpdateFormat.JSON_MERGE_PATCH,
-                update={state_key: session_state},
+                update=state_update,
             )
 
         # Push current guild onto the stack - enables multi-hop routing
         # The stack tracks the return path: A -> B -> C becomes [Entry(A), Entry(B)]
         # saga_id is recorded so GatewayAgent can restore session_state on response
         new_stack = list(message.origin_guild_stack)
-        new_stack.append(GuildStackEntry(guild_id=self.agent.guild_id, saga_id=saga_id))
+        new_stack.append(GuildStackEntry(guild_id=self.agent.guild_id, saga_id=saga_id, reply_expected=reply_expected))
 
         forwarded = message.model_copy(
             deep=True,
@@ -132,3 +162,4 @@ class BoundaryContext(ProcessContext[MDT]):
         )
 
         self._boundary_client.publish_to_guild_inbox(target_guild_id, forwarded)
+        return saga_id
