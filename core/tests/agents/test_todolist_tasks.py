@@ -59,14 +59,15 @@ def test_an_unreadable_date_is_rejected_with_a_readable_reason():
 
 def test_a_deadline_takes_the_end_of_the_day_and_a_start_the_beginning():
     task = build_task({"todo": "Buy milk", "start_time": "tomorrow morning", "deadline": "friday"})
+    tomorrow = (datetime.now() + timedelta(days=1)).date()
+    start = parse_task_time(task.start_time)
+    assert start.date() == tomorrow
+    assert (start.hour, start.minute) == (8, 0)
     deadline = parse_task_time(task.deadline)
     assert deadline.tzinfo is not None
-    assert deadline.weekday() == 4
+    # The first Friday on or after the start: run on a Friday, that is the next one.
+    assert deadline.date() == tomorrow + timedelta(days=(4 - tomorrow.weekday()) % 7)
     assert (deadline.hour, deadline.minute, deadline.second) == (23, 59, 59)
-    assert 0 <= (deadline.date() - datetime.now().date()).days < 7
-    start = parse_task_time(task.start_time)
-    assert start.date() == (datetime.now() + timedelta(days=1)).date()
-    assert (start.hour, start.minute) == (8, 0)
 
 
 def test_a_deadline_with_a_time_keeps_it():

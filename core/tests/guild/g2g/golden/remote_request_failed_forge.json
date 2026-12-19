@@ -1,0 +1,41 @@
+{
+  "id": 9611214315541495808,
+  "topics": "guild_inbox:council-chat",
+  "sender": {
+    "id": "forge_runtime",
+    "name": "Forge"
+  },
+  "recipient_list": [],
+  "format": "rustic_ai.core.guild.g2g.models.RemoteRequestFailed",
+  "payload": {
+    "reason": "target_down",
+    "target_guild": "svc-scholar",
+    "request_format": "app.research.ResearchRequest",
+    "detail": "the service isn't running"
+  },
+  "thread": [
+    9611214294569988102,
+    9611214294569988103
+  ],
+  "message_history": [],
+  "routing_slip": null,
+  "forward_header": null,
+  "traceparent": null,
+  "in_response_to": 9611214294569988103,
+  "conversation_id": null,
+  "ttl": null,
+  "is_error_message": false,
+  "session_state": null,
+  "topic_published_to": "guild_inbox:council-chat",
+  "enrich_with_history": 0,
+  "process_status": null,
+  "priority": 4,
+  "timestamp": 1765000005000,
+  "origin_guild_stack": [
+    {
+      "guild_id": "council-chat",
+      "saga_id": "saga-1",
+      "reply_expected": true
+    }
+  ]
+}
