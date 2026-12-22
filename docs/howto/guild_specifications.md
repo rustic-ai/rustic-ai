@@ -162,6 +162,32 @@ guild = builder.launch(org_id="myorg")
 - Keep prompts and long strings in `.md`/`.txt` files; keep routes/logic in separate `.yaml` or `.jsonata` files.
 - Validate with `poetry run pytest core/tests/guild/test_llm_prompt_loading.py` if you change prompt file extensions.
 
+## Checking a spec for mistakes
+
+Loading a spec is tolerant, so that an older version can read a newer one: a setting it doesn't know is ignored, and an agent whose package isn't installed is accepted. `validate_deployable()` is strict. Call it while you write a guild, and in your tests:
+
+```python
+from rustic_ai.core.guild.builders import GuildBuilder
+
+guild_spec = GuildBuilder.from_yaml_file("path/to/guild.yaml").validate_deployable()
+```
+
+It raises a `SpecCheckError` that lists every mistake it finds, with its place in the spec:
+
+- a setting nothing reads, such as `route_time` for `route_times`
+- a broken JSONata or CEL expression, in a route, a predicate or an agent's properties
+- a route for an agent that isn't in the guild
+- a `method_name` or predicate for a method the agent doesn't have
+- a transformer `style` that contradicts its fields
+
+Settings nothing reads are found only when the builder was made from a file, a string or a dictionary: a `GuildSpec` or `AgentSpec` has already dropped them. Keep notes in YAML comments, not in made-up keys.
+
+An expression can also be well formed and still fail when it runs, for example because it calls a function that doesn't exist. See [Expressions that fail while running](../core/messaging.md#expressions-that-fail-while-running).
+
+The guild manager runs the same check when a guild starts. There it only logs a warning for each mistake, and the guild opens.
+
+If your own agent sends under a name that isn't one of its methods, list that name in the class's `other_send_names`, so that a route may use it. If your agent's properties hold an expression, declare the field in `expression_fields`, for example `expression_fields: ClassVar[Dict[str, str]] = {"condition": "jsonata"}`.
+
 ## Key Components of a GuildSpec
 
 A complete `GuildSpec` includes:

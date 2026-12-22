@@ -459,6 +459,22 @@ class AgentWrapper:
 - Resource cleanup on client disconnect
 - Graceful handling of client failures
 
+## Expressions that fail while running
+
+When one of a guild's expressions fails while a message is handled, an `ErrorMessage` says so. It is sent after the agent's own message, never in its place.
+
+| What fails | `error_type` | What happens to the message | Where the error goes |
+|---|---|---|---|
+| A route's transformer, and no other route delivered the message | `ROUTE_FAILED` | It is dropped | The guild's routes and `error_topic` |
+| A route's transformer, but another route delivered the message | `ROUTE_FAILED` | The other route delivers it | `error_topic` |
+| A route's `agent_state_update` or `guild_state_update` | `STATE_UPDATE_FAILED` | It is delivered, and the state doesn't change | `error_topic` |
+| An agent's predicate | `PREDICATE_FAILED` | The handler doesn't run | `error_topic` |
+| An aggregator's condition | `CONDITION_FAILED` | The aggregator keeps waiting. Reported once for each correlation | `error_topic` |
+
+A transformer that returns nothing has not failed: it drops the message on purpose, and no error is sent.
+
+The error names the agent, its method and the kind of failure, never the message's content. The log has the details. A failure while handling an error, or a message that came from one of these errors, is only logged, so a broken route for errors can't start a loop.
+
 ## Monitoring and Observability
 
 ### Built-in Logging

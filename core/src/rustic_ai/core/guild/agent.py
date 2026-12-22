@@ -10,9 +10,12 @@ import threading
 from typing import (
     Any,
     Callable,
+    ClassVar,
     Dict,
+    FrozenSet,
     Generic,
     List,
+    NamedTuple,
     Optional,
     Type,
     TypeVar,
@@ -36,6 +39,7 @@ from rustic_ai.core.guild.metaprog.agent_registry import AgentDependency
 from rustic_ai.core.guild.metaprog.constants import MetaclassConstants
 from rustic_ai.core.messaging import MDT, AgentTag, Client, Message, Priority
 from rustic_ai.core.messaging.core.message import (
+    ExpressionError,
     ForwardHeader,
     GuildStackEntry,
     MessageConstants,
@@ -47,10 +51,26 @@ from rustic_ai.core.messaging.core.message import (
     RoutingRule,
     RoutingSlip,
     StateUpdate,
+    expression_error_kind,
 )
 from rustic_ai.core.state.models import StateOwner, StateUpdateRequest
 from rustic_ai.core.utils import GemstoneGenerator, GemstoneID, JsonDict
 from rustic_ai.core.utils.basic_class_utils import get_qualified_class_name
+
+# The error types of an expression of the spec that fails while running.
+ROUTE_FAILED = "ROUTE_FAILED"
+STATE_UPDATE_FAILED = "STATE_UPDATE_FAILED"
+PREDICATE_FAILED = "PREDICATE_FAILED"
+CONDITION_FAILED = "CONDITION_FAILED"
+
+# Marks the errors sent for them in the message history.
+EXPRESSION_FAILURE_REASON = "expression_failure"
+
+
+class _ExpressionFailure(NamedTuple):
+    error_type: str
+    error: str
+    detail: str
 
 
 class SelfReadyNotification(BaseModel):
@@ -111,7 +131,13 @@ class Agent(Generic[APT], metaclass=AgentMetaclass):  # type: ignore
     when the message is done. Nothing in an agent's code is needed for that. A class that must not
     report activity (the guild manager, a user's proxy) sets ``reports_activity = False``; the
     default, when no class in its hierarchy sets it, is True.
+
+    Routes: a route's ``method_name`` is the name of the method that sends. A class that sends under a
+    name that isn't one of its methods lists it in ``other_send_names``, so that the check of a guild
+    spec doesn't take a route naming it for a mistake.
     """
+
+    other_send_names: ClassVar[FrozenSet[str]] = frozenset()
 
     def __init__(
         self,
@@ -557,6 +583,8 @@ class ProcessContext[MDT]:
         self._outgoing_message_modifiers = outgoing_message_modifiers
         self._current_routing_step: Optional[RoutingRule] = None
         self._remaining_routing_steps = 0
+        # Expressions that failed while a message was being sent, reported once it has been.
+        self._expression_failures: List[_ExpressionFailure] = []
 
         self._routing_origin = RoutingOrigin(
             origin_sender=self._origin_message.sender,
@@ -800,6 +828,46 @@ class ProcessContext[MDT]:
 
         return self.send_dict(data_dict, format, error_message=True, reason=reason)
 
+    def report_expression_failure(
+        self, error_type: str, error: str, detail: str, to_guild_routes: bool = False
+    ) -> None:
+        """
+        Sends an ErrorMessage for an expression of the spec that failed while handling this context's message.
+
+        It goes to the error topic, and to the guild's routes only for a routing failure: guilds take an
+        ErrorMessage from their routes as the end of the request, and otherwise an answer may still come.
+
+        A failure caused by an earlier error is only logged, or a broken route for errors would never stop.
+        Agents that send on what they receive drop ``is_error_message``, so the errors sent here are also
+        marked in the message history.
+
+        Args:
+            error_type: Which kind of expression failed.
+            error: What failed and why. It must not hold any of the message's content.
+            detail: The failure's own text, for the log only: it can quote the message.
+            to_guild_routes: Whether the guild's routes get the error too.
+        """
+        caused_by_error = self._origin_message.is_error_message or any(
+            EXPRESSION_FAILURE_REASON in (entry.reason or []) for entry in self._origin_message.message_history
+        )
+        logging.error(f"[{self._agent.name}] {error_type}: {error}: {detail}{' (not sent)' if caused_by_error else ''}")
+        if caused_by_error:
+            return
+
+        payload = ErrorMessage(
+            agent_type=self._agent.get_qualified_class_name(), error_type=error_type, error_message=error
+        )
+        try:
+            self.send_dict(
+                payload.model_dump(),
+                get_qualified_class_name(ErrorMessage),
+                error_message=True,
+                reason=EXPRESSION_FAILURE_REASON,
+                _error_topic_only=not to_guild_routes,
+            )
+        except Exception:
+            logging.exception(f"Could not send the {error_type} error of {self._agent.id}")
+
     def send(
         self,
         payload: BaseModel,
@@ -826,6 +894,7 @@ class ProcessContext[MDT]:
         error_message: bool = False,
         reason: Optional[str] = None,
         clear_origin_stack: bool = False,
+        _error_topic_only: bool = False,
     ) -> List[GemstoneID]:
         """
         Sends a new message with the JsonDict payload using the routing rules from the routing slip of the origin message.
@@ -857,7 +926,7 @@ class ProcessContext[MDT]:
                     logging.exception(f"Error in on send fixture {fixture.__name__}: {e}")
 
         next_steps: List[RoutingRule] = []
-        if self._origin_message.routing_slip:
+        if self._origin_message.routing_slip and not _error_topic_only:
             next_steps = self._origin_message.routing_slip.get_next_steps(
                 self._agent.get_agent_tag(),
                 self._agent.get_qualified_class_name(),
@@ -894,19 +963,64 @@ class ProcessContext[MDT]:
 
         messages: List[GemstoneID] = []
 
+        # A fixture may send while this is sending: each send reports its own failures.
+        outer_failures, self._expression_failures = self._expression_failures, []
+
         self._remaining_routing_steps = len(next_steps)
 
         logging.debug(f"Agent [{self.agent.name}] from method [{self.method_name}] with rules :\n{next_steps}\n")
 
-        for step in next_steps:
-            msgid = self._prepare_and_send_message(
-                payload, format, new_thread, forwarding, error_message, step, reason, clear_origin_stack
-            )
-            if msgid:
-                messages.append(msgid)
-            self._remaining_routing_steps -= 1
+        finished = False
+        try:
+            for step in next_steps:
+                msgid = self._prepare_and_send_message(
+                    payload, format, new_thread, forwarding, error_message, step, reason, clear_origin_stack
+                )
+                if msgid:
+                    messages.append(msgid)
+                self._remaining_routing_steps -= 1
+            finished = True
+        finally:
+            failures, self._expression_failures = self._expression_failures, outer_failures
+            # A send that raised is the agent's to handle, so the guild's routes hear of it from there.
+            self._report_expression_failures(failures, bool(messages) or not finished, error_message)
 
         return messages
+
+    def _report_expression_failures(
+        self, failures: List[_ExpressionFailure], delivered: bool, error_message: bool
+    ) -> None:
+        """Reports the expressions that failed during a send, after it: an error sent in the middle of a
+        send would replace the step being sent."""
+        for failure in failures:
+            if error_message:
+                # An error's own route failed. Reporting that would start over.
+                logging.error(
+                    f"[{self._agent.name}] {failure.error_type}: {failure.error}: {failure.detail} (not sent)"
+                )
+            else:
+                self.report_expression_failure(
+                    failure.error_type,
+                    failure.error,
+                    failure.detail,
+                    to_guild_routes=failure.error_type == ROUTE_FAILED and not delivered,
+                )
+
+    def _run_step_expression(self, error_type: str, step: RoutingRule, run: Callable[[], Any]) -> Any:
+        """Runs one of a routing step's expressions. One that fails gives None and is reported after the send."""
+        try:
+            return run()
+        except ExpressionError as e:
+            what = "transformer" if error_type == ROUTE_FAILED else "state update"
+            taking = f" for {step.message_format}" if step.message_format else ""
+            self._expression_failures.append(
+                _ExpressionFailure(
+                    error_type,
+                    f"The {what} of a route from {self._agent.name}.{self.method_name}{taking} failed ({e.kind})",
+                    str(e),
+                )
+            )
+            return None
 
     def _prepare_and_send_message(
         self,
@@ -938,17 +1052,19 @@ class ProcessContext[MDT]:
             presentation=step.presentation,
         )
 
-        routed = step.apply(self._origin_message, agent_state, guild_state, routable, forwarding)
+        routed = self._run_step_expression(
+            ROUTE_FAILED,
+            step,
+            lambda: step.apply(self._origin_message, agent_state, guild_state, routable, forwarding),
+        )
 
         if routed is None:
             return None
 
-        guild_state_update: Optional[StateUpdate] = step.get_updated_guild_state(
-            self._origin_message,
-            agent_state,
-            guild_state,
-            routed,
-            routable,
+        guild_state_update: Optional[StateUpdate] = self._run_step_expression(
+            STATE_UPDATE_FAILED,
+            step,
+            lambda: step.get_updated_guild_state(self._origin_message, agent_state, guild_state, routed, routable),
         )
 
         if guild_state_update:
@@ -969,12 +1085,10 @@ class ProcessContext[MDT]:
                 reason=reason,
             )
 
-        agent_state_update: Optional[StateUpdate] = step.get_updated_state(
-            self._origin_message,
-            agent_state,
-            guild_state,
-            routed,
-            routable,
+        agent_state_update: Optional[StateUpdate] = self._run_step_expression(
+            STATE_UPDATE_FAILED,
+            step,
+            lambda: step.get_updated_state(self._origin_message, agent_state, guild_state, routed, routable),
         )
 
         if agent_state_update:
@@ -1331,12 +1445,20 @@ def processor(
                         should_process = runtime_predicate.evaluate(
                             msg.model_dump(), self.get_agent_state(), self.get_guild_state()
                         )
-                    except Exception as e:  # pragma: no cover
-                        logging.exception(
-                            f"Error in predicate for method [func.__name__]: {runtime_predicate.expression}: {e}"
-                        )
-                        # TODO: SEND ERROR MESSAGE
+                    except Exception as e:
                         should_process = False
+                        self._make_process_context(
+                            msg,
+                            func.__name__,
+                            clz,
+                            [],
+                            ProcessorHelper.get_on_error_fixtures(self.__class__),
+                            ProcessorHelper.get_message_mod_fixtures(self.__class__),
+                        ).report_expression_failure(
+                            PREDICATE_FAILED,
+                            f"The predicate on {self.name}.{func.__name__} failed ({expression_error_kind(e)})",
+                            str(e),
+                        )
 
                 if not should_process:
                     logging.debug(

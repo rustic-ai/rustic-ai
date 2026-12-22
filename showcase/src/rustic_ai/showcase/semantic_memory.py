@@ -156,6 +156,8 @@ class _Action:
 
 
 class SemanticMemoryAssistantCoordinatorAgent(Agent[SemanticMemoryAssistantConfig]):
+    other_send_names = frozenset({"workflow"})
+
     def __init__(self):
         self._lock = threading.RLock()
         self._requests: dict[str, _Turn] = {}

@@ -1,16 +1,23 @@
 from abc import abstractmethod
 from enum import Enum
 import logging
-from typing import Dict, Literal, Optional, Union
+from typing import ClassVar, Dict, Literal, Optional, Union
 
 from jsonata import Jsonata
 from pydantic import BaseModel, Field
 
 from rustic_ai.core.guild import agent
-from rustic_ai.core.guild.agent import Agent, ProcessContext
+from rustic_ai.core.guild.agent import (
+    CONDITION_FAILED,
+    Agent,
+    ProcessContext,
+    ProcessorHelper,
+)
 from rustic_ai.core.guild.dsl import BaseAgentProps
 from rustic_ai.core.messaging.core.message import (
     AgentTag,
+    ExpressionError,
+    ExpressionType,
     MessageConstants,
     ProcessEntry,
 )
@@ -172,12 +179,18 @@ class JsonataAggregator(BaseAggregator):
     - "$count(message_types[$distinct($)]) = 3" - Messages from exactly 3 different types
     """
 
+    expression_fields: ClassVar[Dict[str, str]] = {"expression": ExpressionType.JSONATA}
+
     aggregation_check: Literal["jsonata"] = "jsonata"
 
     expression: str
 
     def evaluate(self, correlation_id: str, messages: list[JsonDict]) -> bool:
-        """Evaluate the messages against the JSONata expression."""
+        """Evaluate the messages against the JSONata expression.
+
+        Raises:
+            ExpressionError: If the expression failed.
+        """
         try:
             jsonata = Jsonata(self.expression)
             context = {
@@ -198,8 +211,7 @@ class JsonataAggregator(BaseAggregator):
 
             return False
         except Exception as e:
-            logging.error(f"Error evaluating JSONata expression: {e}")
-            return False
+            raise ExpressionError(str(e)) from e
 
 
 class FormatWithCount(BaseModel):
@@ -277,6 +289,9 @@ class AggregatingAgent(Agent[AggregatorConf]):
         # Track processed correlation IDs to prevent duplicate outputs due to race conditions
         self._processed_correlations: set[str] = set()
 
+        # Correlations whose failing condition was reported: it is evaluated for every result.
+        self._failed_correlations: set[str] = set()
+
     @agent.processor(JsonDict)
     def collect_message(self, ctx: ProcessContext[JsonDict]) -> None:
         """Collects a message using the configured collection strategy."""
@@ -328,6 +343,45 @@ class AggregatingAgent(Agent[AggregatorConf]):
             update_path=f'aggregations["{correlation_id}"]',
         )
 
+    def _is_complete(
+        self, correlation_id: str, messages: list[JsonDict], state: JsonDict, ctx: ProcessContext[StateUpdateResponse]
+    ) -> bool:
+        """Whether the condition is met. One that fails isn't, and is reported once per correlation."""
+        try:
+            return self.aggregator.evaluate(correlation_id, messages)
+        except ExpressionError as e:
+            if correlation_id in self._failed_correlations:
+                return False
+            self._failed_correlations.add(correlation_id)
+
+            # Report it as part of the request the results belong to, not of this state update.
+            turn = self._turn(state, correlation_id)
+            message = ctx.message.model_copy(
+                update={
+                    "session_state": turn.get("session_state") or {},
+                    "message_history": self._turn_history(turn),
+                }
+            )
+            context = self._make_process_context(
+                message,
+                ctx.method_name,
+                StateUpdateResponse,
+                [],
+                ProcessorHelper.get_on_error_fixtures(self.__class__),
+                ProcessorHelper.get_message_mod_fixtures(self.__class__),
+            )
+            context.report_expression_failure(
+                CONDITION_FAILED, f"The condition of {self.name} failed ({e.kind})", str(e)
+            )
+            return False
+
+    def _turn(self, state: JsonDict, correlation_id: str) -> JsonDict:
+        return (state.get(self.TURNS_KEY) or {}).get(correlation_id) or {}
+
+    @staticmethod
+    def _turn_history(turn: JsonDict) -> list[ProcessEntry]:
+        return [ProcessEntry.model_validate(entry) for entry in turn.get("message_history", [])]
+
     def on_state_updated(self, state: JsonDict, ctx: ProcessContext[StateUpdateResponse]) -> None:
         """
         Handle state updates. Override from StateRefresherMixin.
@@ -345,7 +399,7 @@ class AggregatingAgent(Agent[AggregatorConf]):
             # Use collector to extract messages for evaluation (handles both list and dict states)
             messages = self.collector.get_messages(correlation_state)
 
-            if messages and self.aggregator.evaluate(correlation_id, messages):
+            if messages and self._is_complete(correlation_id, messages, state, ctx):
                 # Mark as processed before sending to prevent duplicate outputs
                 self._processed_correlations.add(correlation_id)
 
@@ -357,10 +411,8 @@ class AggregatingAgent(Agent[AggregatorConf]):
                 aggregated_messages = AggregatedMessages(correlation_id=correlation_id, messages=payloads)
 
                 # Send as part of the turn the collected messages belong to.
-                turn: JsonDict = (state.get(self.TURNS_KEY) or {}).get(correlation_id) or {}
-                ctx.message.message_history = [
-                    ProcessEntry.model_validate(entry) for entry in turn.get("message_history", [])
-                ]
+                turn = self._turn(state, correlation_id)
+                ctx.message.message_history = self._turn_history(turn)
                 if turn.get("session_state"):
                     ctx.update_context(turn["session_state"])
 

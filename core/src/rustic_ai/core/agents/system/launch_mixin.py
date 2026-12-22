@@ -58,6 +58,7 @@ from rustic_ai.core.guild.builders import AgentBuilder, GuildBuilder
 from rustic_ai.core.guild.dsl import AgentSpec, GuildSpec, GuildTopics
 from rustic_ai.core.guild.execution.agent_wrapper import classify_launch_error
 from rustic_ai.core.guild.metastore.models import AgentStatus, GuildStatus
+from rustic_ai.core.guild.spec_check import SpecCheck
 from rustic_ai.core.messaging.core.message import Message
 from rustic_ai.core.state.models import (
     StateFetchRequest,
@@ -164,6 +165,27 @@ class GuildLaunchMixin:
         # reading guild state. Filled from state on the first miss.
         self._recorded_health: Dict[str, dict] = {}
         self._init_activity_state()
+        self._check_spec(guild_spec)
+
+    def _check_spec(self, guild_spec: GuildSpec) -> None:
+        """Logs the spec's mistakes and keeps them in guild state. They never stop the guild: it may
+        have run with them for a long time. The settings a stored spec has lost can't be found here."""
+        try:
+            problems = SpecCheck(guild_spec.model_dump()).problems()
+            for problem in problems:
+                logging.warning("Guild %s: %s", guild_spec.id, problem)
+            self.state_manager.update_state(
+                StateUpdateRequest(
+                    state_owner=StateOwner.GUILD,
+                    guild_id=guild_spec.id,
+                    agent_id=self.id,
+                    update_path="spec_check",
+                    # Written when there are none too, or those of an earlier start would stay.
+                    state_update={"problems": [problem.model_dump() for problem in problems]},
+                )
+            )
+        except Exception:
+            logging.exception("Could not check the spec of guild %s; starting it all the same", guild_spec.id)
 
     def _initial_health(self, guild_spec: GuildSpec, stored_failures: Dict[str, Any]) -> Dict[str, dict]:
         """Every agent's health before launch. A terminal failure recorded earlier survives a

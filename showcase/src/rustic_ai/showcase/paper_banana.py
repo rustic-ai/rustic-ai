@@ -81,6 +81,8 @@ class _Outbound:
 
 
 class PaperBananaCoordinatorAgent(Agent[PaperBananaConfig]):
+    other_send_names = frozenset({"workflow"})
+
     def __init__(self):
         self._lock = threading.RLock()
         self._requests: dict[str, _Request] = {}

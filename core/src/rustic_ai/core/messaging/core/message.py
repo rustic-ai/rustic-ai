@@ -18,6 +18,7 @@ from typing import (
 )
 
 from jsonata import Jsonata
+from jsonata.jexception import JException
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -98,6 +99,25 @@ class AgentTag(BaseModel):
         return True
 
 
+class ExpressionError(Exception):
+    """An expression in a spec failed while running. Evaluating to nothing is not a failure.
+
+    Its text can quote the message the expression ran on, so it is for the log. ``kind`` never does.
+    """
+
+    @property
+    def kind(self) -> str:
+        """What went wrong, without any of the message's content: a JSONata error code or an exception's name."""
+        return expression_error_kind(self.__cause__ or self)
+
+
+def expression_error_kind(error: BaseException) -> str:
+    """See ``ExpressionError.kind``."""
+    if isinstance(error, JException):
+        return f"JSONata error {error.error} at character {error.location}"
+    return type(error).__name__
+
+
 class ProcessEntry(BaseModel):
     """
     Represents an entry for agent and previous message in the message history.
@@ -153,7 +173,10 @@ class Transformer(BaseModel, ABC):
 
         Returns:
             Optional[MessageRoutable]:
-                The transformed message content. If None, the transformer didn't work and the message should not be published.
+                The transformed message content. If None, the transformer dropped the message on purpose.
+
+        Raises:
+            ExpressionError: If the transformer failed.
         """
         pass
 
@@ -195,14 +218,15 @@ class PayloadTransformer(Transformer):
 
             if evaluated is None:
                 return None
+            if not isinstance(evaluated, dict):
+                raise TypeError(f"a payload must be an object, not {type(evaluated).__name__}")
             routable.payload = evaluated
 
             if self.output_format:
                 routable.format = self.output_format
 
         except Exception as e:
-            logging.error(f"Error in transformer: {e}")
-            return None
+            raise ExpressionError(str(e)) from e
 
         return routable
 
@@ -265,8 +289,7 @@ class FunctionalTransformer(Transformer):
             else:
                 return None
         except Exception as e:
-            logging.error(f"Error in transformer: {e}")
-            return None
+            raise ExpressionError(str(e)) from e
 
         return routable
 
@@ -318,6 +341,9 @@ class StateTransformer(BaseModel):
     ) -> Optional[StateUpdate]:
         """
         Apply the transformer to the state of an agent or guild.
+
+        Raises:
+            ExpressionError: If the expression failed, or made something that isn't a state update.
         """
         try:
             if self.state_update:
@@ -348,8 +374,7 @@ class StateTransformer(BaseModel):
             else:
                 return None
         except Exception as e:
-            logging.error(f"Error in transformer: {e}")
-            return None
+            raise ExpressionError(str(e)) from e
 
 
 class RoutingOrigin(BaseModel):
