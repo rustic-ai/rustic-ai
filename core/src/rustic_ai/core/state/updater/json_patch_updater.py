@@ -15,6 +15,7 @@ class JsonPatchOperation(BaseModel):
     op: str
     path: str
     value: Optional[JsonValue] = None
+    from_: Optional[str] = Field(default=None, alias="from")
 
 
 class JsonPatchUpdate(BaseModel):
@@ -27,7 +28,7 @@ class JsonPatchUpdate(BaseModel):
     )
 
     def get_ops(self) -> list:
-        return [op.model_dump(exclude_none=True) for op in self.operations]
+        return [op.model_dump(by_alias=True, exclude_unset=True) for op in self.operations]
 
 
 class JsonPatchUpdater(StateUpdater):
