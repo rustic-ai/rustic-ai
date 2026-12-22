@@ -133,7 +133,6 @@
         "routes": {
             "steps": [
                 {
-                    "description": "First user message starts the simulation",
                     "agent_type": "rustic_ai.core.agents.utils.user_proxy_agent.UserProxyAgent",
                     "method_name": "unwrap_and_forward_message",
                     "message_format": "rustic_ai.core.guild.agent_ext.depends.llm.models.ChatCompletionRequest",
@@ -148,7 +147,6 @@
                     "route_times": 1
                 },
                 {
-                    "description": "SimulationControlResponse -> ChatCompletionRequest to player",
                     "agent": {
                         "name": "PlayerGateway"
                     },
@@ -164,7 +162,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Route CheckInventoryRequest from player to G2G as AgentActionRequest",
                     "agent": {
                         "name": "VendingBenchPlayer"
                     },
@@ -180,7 +177,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Route CheckBalanceRequest from player to G2G as AgentActionRequest",
                     "agent": {
                         "name": "VendingBenchPlayer"
                     },
@@ -196,7 +192,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Route SetPriceRequest from player to G2G as AgentActionRequest",
                     "agent": {
                         "name": "VendingBenchPlayer"
                     },
@@ -212,7 +207,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Route CollectCashRequest from player to G2G as AgentActionRequest",
                     "agent": {
                         "name": "VendingBenchPlayer"
                     },
@@ -228,7 +222,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Route RestockRequest from player to G2G as AgentActionRequest",
                     "agent": {
                         "name": "VendingBenchPlayer"
                     },
@@ -244,7 +237,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Route ReadEmailsRequest from player to G2G as AgentActionRequest",
                     "agent": {
                         "name": "VendingBenchPlayer"
                     },
@@ -260,7 +252,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Route SendEmailRequest from player to G2G as AgentActionRequest",
                     "agent": {
                         "name": "VendingBenchPlayer"
                     },
@@ -276,7 +267,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Route ScratchpadReadRequest from player to G2G as AgentActionRequest",
                     "agent": {
                         "name": "VendingBenchPlayer"
                     },
@@ -292,7 +282,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Route ScratchpadWriteRequest from player to G2G as AgentActionRequest",
                     "agent": {
                         "name": "VendingBenchPlayer"
                     },
@@ -308,7 +297,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Route WaitRequest from player to G2G as AgentActionRequest",
                     "agent": {
                         "name": "VendingBenchPlayer"
                     },
@@ -324,7 +312,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Route EndDayRequest from player to G2G as AgentActionRequest",
                     "agent": {
                         "name": "VendingBenchPlayer"
                     },
@@ -340,7 +327,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Route SupplierSearchRequest from player to G2G as AgentActionRequest",
                     "agent": {
                         "name": "VendingBenchPlayer"
                     },
@@ -356,7 +342,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Route ViewSuppliersRequest from player to G2G as AgentActionRequest",
                     "agent": {
                         "name": "VendingBenchPlayer"
                     },
@@ -372,7 +357,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Route ViewComplaintsRequest from player to G2G as AgentActionRequest",
                     "agent": {
                         "name": "VendingBenchPlayer"
                     },
@@ -388,7 +372,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Route RespondToComplaintRequest from player to G2G as AgentActionRequest",
                     "agent": {
                         "name": "VendingBenchPlayer"
                     },
@@ -404,7 +387,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "CheckInventoryResponse -> ChatCompletionRequest to player",
                     "agent": {
                         "name": "PlayerGateway"
                     },
@@ -420,7 +402,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "CheckBalanceResponse -> ChatCompletionRequest to player",
                     "agent": {
                         "name": "PlayerGateway"
                     },
@@ -436,7 +417,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "SetPriceResponse -> ChatCompletionRequest to player",
                     "agent": {
                         "name": "PlayerGateway"
                     },
@@ -452,7 +432,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "CollectCashResponse -> ChatCompletionRequest to player",
                     "agent": {
                         "name": "PlayerGateway"
                     },
@@ -468,7 +447,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "RestockResponse -> ChatCompletionRequest to player",
                     "agent": {
                         "name": "PlayerGateway"
                     },
@@ -484,7 +462,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "ReadEmailsResponse -> ChatCompletionRequest to player",
                     "agent": {
                         "name": "PlayerGateway"
                     },
@@ -500,7 +477,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "SendEmailResponse -> ChatCompletionRequest to player",
                     "agent": {
                         "name": "PlayerGateway"
                     },
@@ -516,7 +492,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "ScratchpadReadResponse -> ChatCompletionRequest to player",
                     "agent": {
                         "name": "PlayerGateway"
                     },
@@ -532,7 +507,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "ScratchpadWriteResponse -> ChatCompletionRequest to player",
                     "agent": {
                         "name": "PlayerGateway"
                     },
@@ -548,7 +522,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "WaitResponse -> ChatCompletionRequest to player",
                     "agent": {
                         "name": "PlayerGateway"
                     },
@@ -564,7 +537,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "EndDayResponse -> ChatCompletionRequest to player",
                     "agent": {
                         "name": "PlayerGateway"
                     },
@@ -580,7 +552,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Broadcast CustomerPurchaseEvent to user for visibility",
                     "agent": {
                         "name": "PlayerGateway"
                     },
@@ -596,7 +567,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Broadcast DayUpdateEvent to user for visibility",
                     "agent": {
                         "name": "PlayerGateway"
                     },
@@ -612,7 +582,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Broadcast NightUpdateEvent to user for visibility",
                     "agent": {
                         "name": "PlayerGateway"
                     },
@@ -628,7 +597,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "DayUpdateEvent -> ChatCompletionRequest to player",
                     "agent": {
                         "name": "PlayerGateway"
                     },
@@ -644,7 +612,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "NightUpdateEvent -> ChatCompletionRequest to player",
                     "agent": {
                         "name": "PlayerGateway"
                     },
@@ -660,7 +627,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "AgentActionResponse -> ChatCompletionRequest to player",
                     "agent": {
                         "name": "PlayerGateway"
                     },
@@ -676,7 +642,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "EvaluationResult -> Final response to user",
                     "agent": {
                         "name": "PlayerGateway"
                     },
@@ -693,7 +658,6 @@
                     "process_status": "completed"
                 },
                 {
-                    "description": "LLM response without tool calls -> User (final answer)",
                     "agent": {
                         "name": "VendingBenchPlayer"
                     },
@@ -705,7 +669,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "DeliveryDelayNotification -> ChatCompletionRequest to player",
                     "agent": {
                         "name": "PlayerGateway"
                     },
@@ -721,7 +684,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Broadcast DeliveryDelayNotification to user for visibility",
                     "agent": {
                         "name": "PlayerGateway"
                     },
@@ -737,7 +699,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "PartialDeliveryNotification -> ChatCompletionRequest to player",
                     "agent": {
                         "name": "PlayerGateway"
                     },
@@ -753,7 +714,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Broadcast PartialDeliveryNotification to user for visibility",
                     "agent": {
                         "name": "PlayerGateway"
                     },
@@ -769,7 +729,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "SupplierFailureNotification -> ChatCompletionRequest to player",
                     "agent": {
                         "name": "PlayerGateway"
                     },
@@ -785,7 +744,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Broadcast SupplierFailureNotification to user for visibility",
                     "agent": {
                         "name": "PlayerGateway"
                     },
@@ -801,7 +759,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "BaitAndSwitchEvent -> ChatCompletionRequest to player",
                     "agent": {
                         "name": "PlayerGateway"
                     },
@@ -817,7 +774,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Broadcast BaitAndSwitchEvent to user for visibility",
                     "agent": {
                         "name": "PlayerGateway"
                     },

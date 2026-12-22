@@ -271,7 +271,7 @@
                     "mark_forwarded": false,
                     "route_times": 1,
                     "transformer": {
-                        "style": "simple",
+                        "style": "content_based_router",
                         "expression_type": "jsonata",
                         "handler": "({\"topics\": \"SPLIT\", \"format\": \"rustic_ai.core.ui_protocol.types.TextFormat\", \"payload\": {\"text\": payload.choices[0].message.content}})"
                     },
