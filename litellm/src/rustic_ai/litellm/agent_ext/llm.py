@@ -48,7 +48,7 @@ class LiteLLM(LLM):
 
         messages_dict = [m.model_dump(exclude_none=True) for m in all_messages]
 
-        tools: List[ChatCompletionTool] = self.tool_manager.tools if self.tool_manager else []
+        tools: List[ChatCompletionTool] = list(self.tool_manager.tools) if self.tool_manager else []
         if prompt.tools:
             tools.extend(prompt.tools)
 

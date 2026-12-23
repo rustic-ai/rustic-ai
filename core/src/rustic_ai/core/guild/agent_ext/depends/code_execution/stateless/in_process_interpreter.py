@@ -1,5 +1,5 @@
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
-import sys
 
 from rustic_ai.core.guild.agent_ext.depends.dependency_resolver import (
     DependencyResolver,
@@ -11,19 +11,15 @@ from .models import CodeBlock, CodeResult
 
 class InProcessCodeInterpreter(CodeRunner):
     def run(self, block: CodeBlock) -> CodeResult:
-        old_stdout = sys.stdout
-        old_stderr = sys.stderr
+        cap_stdout = StringIO()
+        cap_stderr = StringIO()
 
-        sys.stdout = cap_stdout = StringIO()
-        sys.stderr = cap_stderr = StringIO()
-
-        exec(block.code, block.globals, block.locals)
-
-        if "__builtins__" in block.globals:
-            del block.globals["__builtins__"]
-
-        sys.stdout = old_stdout
-        sys.stderr = old_stderr
+        try:
+            with redirect_stdout(cap_stdout), redirect_stderr(cap_stderr):
+                exec(block.code, block.globals, block.locals)
+        finally:
+            # exec adds it
+            block.globals.pop("__builtins__", None)
 
         output = cap_stdout.getvalue()
         error = cap_stderr.getvalue()

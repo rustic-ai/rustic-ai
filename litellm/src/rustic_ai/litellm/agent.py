@@ -111,7 +111,7 @@ class LiteLLMAgent(Agent[LiteLLMConf]):
 
             messages_dict = [m.model_dump(exclude_none=True) for m in all_messages]
 
-            tools: List[ChatCompletionTool] = self.tools_manager.tools if self.tools_manager else []
+            tools: List[ChatCompletionTool] = list(self.tools_manager.tools) if self.tools_manager else []
             if prompt.tools:
                 tools.extend(prompt.tools)
 
