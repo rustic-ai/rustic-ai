@@ -36,6 +36,7 @@ class LiteLLM(LLM):
                 "extract_tool_calls",
                 "skip_chat_response_on_tool_call",
                 "retries_on_tool_parse_error",
+                "stream",  # The whole answer is returned, so streaming it here would gain nothing
             },
         )
 

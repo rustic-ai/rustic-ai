@@ -65,6 +65,7 @@ class LiteLLMAgent(Agent[LiteLLMConf]):
                 "extract_tool_calls",
                 "skip_chat_response_on_tool_call",
                 "retries_on_tool_parse_error",
+                "stream",  # The whole answer is returned, so streaming it here would gain nothing
             },
         )
         self.message_memory_size = self.config.message_memory or 0
