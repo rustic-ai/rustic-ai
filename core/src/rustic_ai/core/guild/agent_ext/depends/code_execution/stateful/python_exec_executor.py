@@ -1,6 +1,8 @@
+import importlib
 import io
 import logging
 import sys
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Set
 
 from rustic_ai.core.guild.agent_ext.depends.dependency_resolver import (
@@ -119,42 +121,50 @@ class PythonExecExecutor(CodeExecutor):
 
         # Import default modules
         if self._default_imports:
-            # Temporarily store original builtins
-            original_builtins = dict(self._restricted_builtins)
-            # Add full import capability just for importing default modules
-            self._restricted_builtins["__import__"] = __import__
-            try:
-                self._import_default_modules()
-            finally:
-                # Restore original restricted builtins
-                self._restricted_builtins = original_builtins
+            self._import_default_modules()
+
+    def _is_whitelisted(self, name: str) -> bool:
+        """Whether the whitelist has the module, or a package it is in."""
+        parts = name.split(".")
+        return any(".".join(parts[: n + 1]) in self._whitelisted_imports for n in range(len(parts)))
 
     def _wrapped_import(self, name: str, globals=None, locals=None, fromlist=(), level=0):
         """Safely handle imports by checking against whitelist"""
-        # For 'from x import y' statements, check the base module
-        module_name = name.split(".")[0]
-        if module_name not in self._whitelisted_imports:
-            raise ImportError(
-                f"Import of '{module_name}' is not allowed. Allowed imports: {sorted(self._whitelisted_imports)}"
-            )
-        return __import__(name, globals, locals, fromlist, level)
+        # The code can call this itself, with anything: an iterator would be read by the check and be empty after it
+        fromlist = tuple(fromlist or ())
+        if any(type(part) is not str for part in (name, *fromlist)):
+            raise TypeError("Import names must be strings")
+        if level:
+            raise ImportError("Relative imports are not allowed")
+
+        top_level = name.partition(".")[0]
+        allowed = f"Allowed imports: {sorted(self._whitelisted_imports)}"
+        if not fromlist:
+            if not self._is_whitelisted(top_level):
+                # `import a.b` gives the code all of a
+                hint = f" Write 'from {name} import ...'." if self._is_whitelisted(name) else ""
+                raise ImportError(f"Import of '{top_level}' is not allowed.{hint} {allowed}")
+        elif not self._is_whitelisted(name):
+            # `from a import b` is an import of a.b
+            if not all(self._is_whitelisted(f"{name}.{item}") for item in fromlist):
+                raise ImportError(f"Import of '{name}' is not allowed. {allowed}")
+            # Only b is allowed, so the code doesn't get a
+            module = __import__(name, globals, locals, fromlist)
+            return SimpleNamespace(**{item: getattr(module, item) for item in fromlist if hasattr(module, item)})
+        return __import__(name, globals, locals, fromlist)
 
     def _import_default_modules(self):
         """Import and initialize default modules in the execution context"""
         for alias, module_path in self._default_imports.items():
             try:
-                module_parts = module_path.split(".")
-                if len(module_parts) > 1:
-                    # Handle submodule imports (e.g., 'numpy.random' as 'np_random')
-                    base_module = __import__(module_parts[0])
-                    module = base_module
-                    for part in module_parts[1:]:
-                        module = getattr(module, part)
-                else:
-                    # Handle simple imports (e.g., 'math' as 'm')
-                    module = __import__(module_path)
-                    module = sys.modules[module_path]  # Get the actual module
-                self._local_vars[alias] = module
+                parts = module_path.split(".")
+                target = importlib.import_module(parts[0])
+                for n, part in enumerate(parts[1:], start=2):
+                    if not hasattr(target, part):
+                        # A submodule that nothing has imported yet
+                        importlib.import_module(".".join(parts[:n]))
+                    target = getattr(target, part)
+                self._local_vars[alias] = target
             except ImportError as e:
                 logging.warning(f"Failed to import default module {module_path}: {e}")
 
@@ -189,8 +199,9 @@ class PythonExecExecutor(CodeExecutor):
             sys.stdout = stdout_buffer
             sys.stderr = stderr_buffer
 
-            # Execute the code with our restricted builtins
-            exec(code.code, {"__builtins__": self._restricted_builtins}, self._local_vars)
+            # Execute the code with our restricted builtins. Its variables are its globals, so functions see them.
+            self._local_vars["__builtins__"] = self._restricted_builtins
+            exec(code.code, self._local_vars)
         except Exception as e:
             exit_code = -1
             exception_obj = ExecutionException.from_exception(e)

@@ -19,8 +19,8 @@ The `PythonExecExecutorResolver` lets agents execute Python code dynamically. It
 
 | Parameter | Type | Description | Default |
 |-----------|------|-------------|---------|
-| `whitelisted_imports` | `Set[str]` | Top-level packages that are allowed to be imported, such as `xml` for `xml.dom` | `None` (all imports blocked) |
-| `default_imports` | `Dict[str, str]` | Maps the names that code can use to the modules they stand for | `None` (no default imports) |
+| `whitelisted_imports` | `Set[str]` | Packages and modules that code can import. `xml` allows all of `xml`; `xml.dom` allows only `from xml.dom import ...` and `from xml import dom` | `None` (all imports blocked) |
+| `default_imports` | `Dict[str, str]` | Maps the names that code can use to what they stand for: a module, such as `xml.dom`, or a name in one, such as `datetime.date`. One that cannot be found is logged as a warning and left out | `None` (no default imports) |
 
 ## Usage
 
