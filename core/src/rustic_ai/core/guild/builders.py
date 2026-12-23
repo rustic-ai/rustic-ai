@@ -92,6 +92,9 @@ def render_json_template(template: str, configuration: dict) -> str:
     )
 
 
+_render_json_template = render_json_template  # The old name, which the store apps' tests import.
+
+
 class OriginFilterKeys(StrEnum):
     ORIGIN_SENDER = "origin_sender"
     ORIGIN_TOPIC = "origin_topic"

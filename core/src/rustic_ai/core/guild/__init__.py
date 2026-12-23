@@ -10,7 +10,6 @@ from .execution import (
 from .guild import Guild
 
 __all__ = [
-    "GuildBuilder",
     "Guild",
     "AgentSpec",
     "GuildSpec",
@@ -22,7 +21,6 @@ __all__ = [
     "SyncAgentWrapper",
     "SyncExecutionEngine",
     "GSKC",
-    "AgentBuilder",
     "GuildTopics",
     "BaseAgentProps",
 ]

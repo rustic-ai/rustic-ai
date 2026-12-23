@@ -7,9 +7,16 @@ For more examples and detailed explanations, check out the [Storybook documentat
 """
 
 from enum import Enum
-from typing import Dict, Literal, Optional, Union
+from typing import Any, Dict, Literal, Optional, Union
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    model_serializer,
+    model_validator,
+)
 from pydantic.alias_generators import to_camel
 
 from rustic_ai.core.agents.commons.media import MediaLink
@@ -35,7 +42,7 @@ class DataFormat(BaseModel):
 class VisualizationFormat(DataFormat):
     """Base class for visual components that need accessibility support.
     Please use the following formats: LocationFormat, ImageFormat, MermaidFormat,
-    PlotlyGraphFormat, VegaLiteFormat, TableFormat.
+    PlotlyGraphFormat, VegaLiteFormat, TableFormat, PerspectiveFormat.
     """
 
     alt: Optional[str] = None
@@ -45,8 +52,7 @@ class TextFormat(DataFormat):
     """Format for displaying plain text messages.
 
     Rustic Studio shows the text as written: markdown is not rendered. To show
-    markdown, such as a model's answer, send the same payload with the format
-    `MarkdownFormat` (a route's `output_format`, or a transformer's `format`).
+    markdown, such as a model's answer, send a `MarkdownFormat`.
     Forge already shows a `ChatCompletionResponse` sent to the chat as markdown.
 
     Example:
@@ -59,6 +65,53 @@ class TextFormat(DataFormat):
     """
 
     text: str
+
+
+class MarkdownFormat(DataFormat):
+    """Format for displaying text written in markdown, such as a model's answer.
+
+    Example:
+        ```python
+        markdown_msg = MarkdownFormat(
+            text="## Results\\n\\n- **North**: up 4%\\n- **South**: down 1%",
+            title="Weekly summary"
+        )
+        ```
+    """
+
+    text: str
+
+
+class TextCarouselFormat(DataFormat):
+    """Format for texts shown one at a time, with buttons to move between them. Each text can use markdown.
+
+    Example:
+        ```python
+        carousel = TextCarouselFormat(
+            title="Options",
+            items=[
+                TextFormat(title="Option 1", text="Expand the **Dallas** plant."),
+                TextFormat(title="Option 2", text="Buy a smaller company.")
+            ]
+        )
+        ```
+    """
+
+    items: list[TextFormat] = Field(min_length=1)
+
+
+class PromptsFormat(DataFormat):
+    """Format for prompts the user can click to send. A title or description isn't shown.
+
+    Example:
+        ```python
+        prompts = PromptsFormat(prompts=["Tell me more", "Show the sources"])
+        ```
+    """
+
+    prompts: list[str]
+    position: Literal["inConversation", "hoverOverInput"] = "hoverOverInput"
+    """Among the chat's messages, or above the input. Above the input, they show only while they are the last message."""
 
 
 class FileData(BaseModel):
@@ -217,7 +270,7 @@ class CalendarEvent(BaseModel):
     title: Optional[str] = None
     description: Optional[str] = None
     is_all_day: Optional[bool] = Field(default=None, alias="isAllDay")
-    model_config = ConfigDict(populate_by_name=True)
+    model_config = ConfigDict(serialize_by_alias=True, validate_by_name=True, validate_by_alias=True)
 
 
 class CalendarFormat(DataFormat):
@@ -484,7 +537,7 @@ class TableHeader(BaseModel):
 
     data_key: str = Field(alias="dataKey")
     label: Optional[str] = None
-    model_config = ConfigDict(serialize_by_alias=True)
+    model_config = ConfigDict(serialize_by_alias=True, validate_by_name=True, validate_by_alias=True)
 
 
 class TableSortOption(str, Enum):
@@ -540,7 +593,20 @@ class FilterOperation(str, Enum):
     CONTAINS = "contains"
 
 
-class TableSort(BaseModel):
+class _TableTuple(BaseModel):
+    """A model the chat reads as a list of its values, in the order of its fields. It's read in either form."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _from_list(cls, value: Any) -> Any:
+        return dict(zip(cls.model_fields, value)) if isinstance(value, (list, tuple)) else value
+
+    @model_serializer
+    def _to_list(self) -> list[Any]:
+        return [getattr(self, name) for name in type(self).model_fields]
+
+
+class TableSort(_TableTuple):
     """Configuration for table column sorting.
 
     Please use the following format: TableFormat.
@@ -550,7 +616,7 @@ class TableSort(BaseModel):
     option: TableSortOption
 
 
-class TableFilter(BaseModel):
+class TableFilter(_TableTuple):
     """Configuration for table data filtering.
 
     Please use the following format: TableFormat.
@@ -574,11 +640,15 @@ class TableConfig(BaseModel):
     sort: Optional[list[TableSort]] = None
     filter: Optional[list[TableFilter]] = None
     expansion_depth: Optional[int] = Field(default=None, alias="expansionDepth")
-    model_config = ConfigDict(populate_by_name=True)
+    date_columns: Optional[list[str]] = Field(default=None, alias="dateColumns")
+    date_style: Optional[Literal["full", "long", "medium", "short", "disabled"]] = Field(
+        default=None, alias="dateStyle"
+    )
+    model_config = ConfigDict(serialize_by_alias=True, validate_by_name=True, validate_by_alias=True)
 
 
 class TableFormat(VisualizationFormat):
-    """Format for displaying Table and PerspectiveViz Components.
+    """Format for displaying a table. `PerspectiveFormat` shows the same data in a table the user can regroup and chart.
     Note: Headers are used in the basic table to set the order of columns and assign labels and can also be used to limit which columns are shown.
 
     Examples:
@@ -624,6 +694,23 @@ class TableFormat(VisualizationFormat):
     data: list[Dict[str, Union[str, int, float]]]
     headers: Optional[list[TableHeader]] = None
     config: Optional[TableConfig] = None
+
+
+class PerspectiveFormat(TableFormat):
+    """Format for displaying a large table that the user can group, filter and turn into a chart.
+
+    Example:
+        ```python
+        sales = PerspectiveFormat(
+            data=[
+                {"region": "North", "state": "CA", "sales": 1000},
+                {"region": "South", "state": "TX", "sales": 600}
+            ],
+            config=TableConfig(columns=["sales"], group_by=["region", "state"]),
+            title="Sales"
+        )
+        ```
+    """
 
 
 class MediaFormat(DataFormat):
@@ -687,7 +774,7 @@ class Weather(BaseModel):
     timestamp: int
     temp: Dict[str, Union[int, float]]
     weather_icon: Dict[str, str] = Field(alias="weatherIcon")
-    model_config = ConfigDict(serialize_by_alias=True)
+    model_config = ConfigDict(serialize_by_alias=True, validate_by_name=True, validate_by_alias=True)
 
 
 class WeatherFormat(DataFormat):

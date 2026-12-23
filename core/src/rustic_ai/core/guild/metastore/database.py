@@ -103,6 +103,13 @@ class Metastore:
             raise ValueError("Engine not initialized")  # pragma: no cover
 
     @classmethod
+    def has_engine(cls) -> bool:
+        """
+        Check if this process uses a database, whether or not `initialize_engine` opened it.
+        """
+        return cls._engine is not None
+
+    @classmethod
     def is_initialized(cls) -> bool:
         """
         Check if the engine is initialized.
