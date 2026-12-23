@@ -1,8 +1,4 @@
-"""What loading and checking a spec does with an author's mistakes, and with what the docs say it accepts.
-
-The strict xfail tests reproduce known issues: when one is fixed its test fails as an unexpected pass, and the marker
-comes off. The tests without a marker are controls, which show that the neighbouring check works.
-"""
+"""What loading and checking a spec does with an author's mistakes, and with what the docs say it accepts."""
 
 import json
 import logging
@@ -18,6 +14,7 @@ from rustic_ai.core.messaging.core.message import (
     Message,
     MessageRoutable,
     RoutingRule,
+    StateTransformer,
 )
 from rustic_ai.core.utils import GemstoneGenerator
 
@@ -103,17 +100,20 @@ class TestBrokenExpressions:
         assert "properties.aggregator.expression (agent A): broken expression" in said
 
 
-def route(transformer: dict, payload: dict) -> MessageRoutable | None:
-    """What a rule with this transformer makes of a message with this payload."""
-    origin = Message(
+def question() -> Message:
+    return Message(
         id_obj=GemstoneGenerator(1).get_id(Priority.NORMAL),
         topics="questions",
         topic_published_to="questions",
         sender=AgentTag(id="user"),
         payload={"text": "why"},
     )
+
+
+def route(transformer: dict, payload: dict) -> MessageRoutable | None:
+    """What a rule with this transformer makes of a message with this payload."""
     routable = MessageRoutable(topics="questions", priority=Priority.NORMAL, payload=payload)
-    return RoutingRule.model_validate(rule(transformer=transformer)).apply(origin, {}, {}, routable, False)
+    return RoutingRule.model_validate(rule(transformer=transformer)).apply(question(), {}, {}, routable, False)
 
 
 class TestCelTransformers:
@@ -155,14 +155,19 @@ class TestRouteHandlerInput:
         )
         assert routed is not None and routed.payload == {"seen": "why"}
 
-    @pytest.mark.xfail(
-        strict=True, raises=AssertionError, reason="'topic' is asked for, but messages have 'topic_published_to'"
-    )
-    def test_the_handler_sees_the_origins_topic(self):
-        handler = '{"payload": {"seen": $exists($.origin.topic) ? $.origin.topic : "missing"}}'
-        routed = route({"style": "content_based_router", "handler": handler}, {"a": 1})
+    @pytest.mark.parametrize("language, topic", [("jsonata", "$.origin.topic"), ("cel", "origin.topic")])
+    def test_the_handler_sees_the_origins_topic(self, language, topic):
+        handler = '{"payload": {"seen": ' + topic + "}}"
+        routed = route({"style": "content_based_router", "expression_type": language, "handler": handler}, {"a": 1})
         assert routed is not None
         assert routed.payload == {"seen": "questions"}
+
+    def test_a_state_update_sees_the_origins_topic(self):
+        routable = MessageRoutable(topics="answers", priority=Priority.NORMAL, payload={"a": 1})
+        update = StateTransformer(state_update='{"asked_on": $.origin.topic}').transform(
+            question(), {}, {}, routable, routable
+        )
+        assert update is not None and update.state_update == {"asked_on": "questions"}
 
 
 @pytest.mark.parametrize(

@@ -192,6 +192,12 @@ def _parsed_at_load(expression: Optional[str], info: ValidationInfo) -> Optional
     return expression
 
 
+def _origin_for_expression(origin: "Message") -> JsonDict:
+    """What a route's expression sees as ``origin``: the message being answered, with the topic it came in on."""
+    seen = origin.model_dump(include={"id", "sender", "recipient_list", "payload", "format"})
+    return seen | {"topic": origin.topic_published_to}
+
+
 class PayloadTransformer(Transformer):
 
     output_format: Optional[str] = Field(default=MessageConstants.RAW_JSON_FORMAT)
@@ -261,9 +267,7 @@ class FunctionalTransformer(Transformer):
             if self.handler:
                 current_dict = routable.model_dump()
                 input = {
-                    "origin": origin.model_dump(
-                        include={"id", "sender", "topic", "recipient_list", "payload", "format"}
-                    ),
+                    "origin": _origin_for_expression(origin),
                     "agent_state": agent_state,
                     "guild_state": guild_state,
                 } | current_dict
@@ -352,9 +356,7 @@ class StateTransformer(BaseModel):
             if self.state_update:
                 current_dict = routed.model_dump()
                 input = {
-                    "origin": origin.model_dump(
-                        include={"id", "sender", "topic", "recipient_list", "payload", "format"}
-                    ),
+                    "origin": _origin_for_expression(origin),
                     "agent_state": agent_state,
                     "guild_state": guild_state,
                     "untransformed": untransformed.model_dump(),
