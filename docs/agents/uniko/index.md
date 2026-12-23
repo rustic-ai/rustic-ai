@@ -33,15 +33,12 @@ The first native operation can take longer while models initialize; the local ex
 
 The published dependency profile selects the CPU `uniko` distribution. Upstream Metal/CUDA wheels are mutually exclusive with that distribution and are not validated Rustic deployment profiles. Local embedding/NLP models need their model assets cached or downloaded; no hosted generation API is required for memory ingestion, structured experience, consolidation, or recall.
 
-Here is a complete local guild example that creates a goal through the real message bus. It uses disposable native storage and releases owned resources through guild shutdown:
+Here is a complete local guild example that creates a goal through the real message bus. It uses disposable native storage, and `run_guild` (from `rusticai-testing`) shuts the guild down at the end, which releases the resources:
 
 ```python
-import time
-
-from rustic_ai.core.agents.testutils import ProbeAgent
 from rustic_ai.core.guild.builders import AgentBuilder, GuildBuilder, RouteBuilder
-from rustic_ai.core.guild.dsl import DependencySpec, GuildTopics
-from rustic_ai.core.utils.basic_class_utils import get_qualified_class_name
+from rustic_ai.core.guild.dsl import DependencySpec
+from rustic_ai.testing.guild import run_guild
 from rustic_ai.uniko_agent import CreateGoalRequest, GoalView, MemoryAgent, MemoryAgentConfig
 
 filesystem = DependencySpec(
@@ -55,7 +52,7 @@ memory_spec = (
     .set_description("Private cognitive memory")
     .listen_to_default_topic(False)
     .add_additional_topic("memory.commands")
-    .set_properties(MemoryAgentConfig(scope_producers=["caller"]))
+    .set_properties(MemoryAgentConfig())
     .set_dependency_map({
         "uniko": DependencySpec(
             class_name="rustic_ai.uniko_agent.UnikoResolver",
@@ -72,45 +69,24 @@ response_route = (
     .set_route_times(-1)
     .build()
 )
-guild = (
+builder = (
     GuildBuilder(guild_id="uniko-docs", guild_name="Uniko docs", guild_description="Typed memory demo")
     .set_dependency_map({"filesystem": filesystem})
+    .add_agent_spec(memory_spec)
     .add_route(response_route)
-    .launch("docs-org")
 )
-try:
-    memory = guild._add_local_agent(memory_spec)
-    caller = guild._add_local_agent(
-        AgentBuilder(ProbeAgent)
-        .set_id("caller")
-        .set_name("Caller")
-        .set_description("Send and observe typed commands")
-        .listen_to_default_topic(False)
-        .add_additional_topic("memory.results")
-        .add_additional_topic(GuildTopics.ERROR_TOPIC)
-        .build_spec()
+with run_guild(builder, listen_to=["memory.results"], launch_timeout=120) as guild:
+    guild.publish(
+        "memory.commands",
+        CreateGoalRequest(
+            title="Research battery recycling", goal_id="goal:recycling", operation_id="create:recycling:1"
+        ),
     )
-    command = CreateGoalRequest(
-        title="Research battery recycling", goal_id="goal:recycling", operation_id="create:recycling:1"
-    )
-    caller.publish_with_guild_route("memory.commands", command)
-    deadline = time.monotonic() + 120
-    while time.monotonic() < deadline:
-        messages = caller.get_messages()
-        if messages:
-            message = messages[0]
-            if message.format != get_qualified_class_name(GoalView):
-                raise RuntimeError(f"Memory operation failed: {message.payload}")
-            print(GoalView.model_validate(message.payload).model_dump(mode="json"))
-            break
-        time.sleep(0.01)
-    else:
-        raise TimeoutError("No memory outcome received")
-finally:
-    guild.shutdown()
+    [goal] = guild.wait_for(GoalView, topic="memory.results", timeout=120)
+    print(GoalView.model_validate(goal.payload).model_dump(mode="json"))
 ```
 
-`GoalView` returns the native goal ID, status, ownership, and operation metadata. Errors arrive as `MemoryAgentError` through `ctx.send_error`. The example uses the probe's publication with the guild routing slip attached; a production caller sending with `ctx.send` needs an output route for each request format. `_add_local_agent` is a local harness API. Runtime wrappers release the native resolver they constructed during guild shutdown. Production deployment uses its managed agent launch path.
+`GoalView` returns the native goal ID, status, ownership, and operation metadata. Errors arrive as `MemoryAgentError` through `ctx.send_error`. The example's `publish` sends the command straight to the memory agent's topic with the guild's routes attached; a production caller sending with `ctx.send` needs an output route for each request format. `run_guild` is for tests and local trials. Runtime wrappers release the native resolver they constructed during guild shutdown. Production deployment uses its managed agent launch path.
 
 For persistent storage and models, see [UnikoResolver](../../dependencies/uniko/index.md). For all message families, see the [protocol reference](protocol.md).
 

@@ -141,7 +141,7 @@ flowchart LR
 from pydantic import BaseModel
 from rustic_ai.core.agents.eip import BasicWiringAgent
 from rustic_ai.core.guild.builders import AgentBuilder, GuildBuilder, RouteBuilder
-from rustic_ai.core.guild.dsl import SimpleRuntimePredicate
+from rustic_ai.core.guild.dsl import JSONataPredicate
 from rustic_ai.core.utils import jx
 from rustic_ai.core.utils.jexpr import JxScript
 from rustic_ai.core.utils.basic_class_utils import get_qualified_class_name
@@ -163,7 +163,7 @@ filtering_agent = (
     .set_description("Filters messages based on payload.filter field")
     .add_predicate(
         BasicWiringAgent.wire_message.__name__,
-        SimpleRuntimePredicate(expression=filter_predicate.serialize())
+        JSONataPredicate(expression=filter_predicate.serialize())
     )
     .build_spec()
 )
@@ -253,7 +253,7 @@ filtering_agent = (
     .set_id("FilterRouter")
     .add_predicate(
         BasicWiringAgent.wire_message.__name__,
-        SimpleRuntimePredicate(expression="message.payload.enabled = true")
+        JSONataPredicate(expression="message.payload.enabled = true")
     )
     .build_spec()
 )

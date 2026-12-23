@@ -115,7 +115,7 @@ The repository follows a consistent structure per module:
 - `redis/`: Redis messaging backend and state management
 - `ray/`: Distributed execution engine
 - `api/`: FastAPI server for guild management
-- `testing/`: Test utilities (`wrap_agent_for_testing`, probe agents)
+- `testing/`: Test utilities (`wrap_agent_for_testing`, `run_guild`, probe agents)
 
 **LLM integrations:**
 - `litellm/`: Unified LLM interface supporting 100+ providers
@@ -200,22 +200,36 @@ Dependency string format: `"<key>"` (agent-scoped), `"<key>:guild"` (guild-scope
 
 ### Testing Agents
 
-Use `wrap_agent_for_testing` from `testing/`:
+To test one agent alone, use `wrap_agent_for_testing`. It returns the agent and the list its sent messages go to:
 
 ```python
-from rustic_ai.testing import wrap_agent_for_testing
+from rustic_ai.testing.helpers import wrap_agent_for_testing
 
-async def test_my_agent():
-    harness = wrap_agent_for_testing(
-        agent_spec=my_agent_spec,
-        guild_spec=guild_spec,
+def test_my_agent(generator):
+    agent, results = wrap_agent_for_testing(my_agent_spec, dependency_map)
+
+    agent._on_message(
+        Message(
+            id_obj=generator.get_id(Priority.NORMAL),
+            topics="default_topic",
+            sender=AgentTag(id="tester", name="tester"),
+            format=get_qualified_class_name(MyRequest),
+            payload=MyRequest(query="test").model_dump(),
+        )
     )
 
-    harness.send_message(MyRequest(query="test"))
+    assert MyResponse.model_validate(results[0].payload)
+```
 
-    messages = harness.get_sent_messages()
-    assert len(messages) == 1
-    assert isinstance(messages[0].payload, MyResponse)
+To test a whole guild, as its user, use `run_guild`:
+
+```python
+from rustic_ai.testing.guild import run_guild
+
+def test_my_guild():
+    with run_guild(guild_builder) as guild:
+        guild.send(MyRequest(query="test"))
+        [answer] = guild.wait_for(MyResponse)
 ```
 
 Test utilities support:

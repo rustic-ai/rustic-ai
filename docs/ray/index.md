@@ -29,17 +29,22 @@ To use the Ray integration, you'll need:
 ### Basic Example
 
 ```python
-from rustic_ai.core.guild.builders import GuildBuilder
-from rustic_ai.ray.execution_engine import RayExecutionEngine
+import ray
 
-# Configure a guild to use Ray for execution
+from rustic_ai.core.guild.builders import GuildBuilder
+
+# Connect to a cluster before the guild starts. ray.init() without an address starts one on this machine.
+ray.init(address="auto")
+
 guild_builder = GuildBuilder(guild_name="DistributedGuild") \
     .set_description("A guild using Ray for distributed execution") \
-    .set_execution_engine("rustic_ai.ray.execution_engine.RayExecutionEngine") \
-    .set_execution_engine_config({
-        "address": "auto",  # Connect to existing Ray cluster
-        "resources_per_agent": {"CPU": 1, "GPU": 0.1}
-    })
+    .set_execution_engine("rustic_ai.ray.RayExecutionEngine") \
+    .set_messaging(
+        # Ray runs agents in their own processes, so they need a messaging backend outside them
+        backend_module="rustic_ai.redis.messaging.backend",
+        backend_class="RedisMessagingBackend",
+        backend_config={"redis_client": {"host": "localhost", "port": 6379}}
+    )
 
 # Add agents and launch
 # ...

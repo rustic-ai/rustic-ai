@@ -5,7 +5,7 @@ The `RecursiveSplitterResolver` provides an advanced text splitting service that
 ## Overview
 
 - **Type**: `DependencyResolver[TextSplitter]`
-- **Provided Dependency**: `RecursiveCharacterTextSplitter`
+- **Provided Dependency**: `RecursiveSplitter`
 - **Package**: `rustic_ai.langchain.agent_ext.text_splitter.recursive_splitter`
 
 ## Features
@@ -14,7 +14,7 @@ The `RecursiveSplitterResolver` provides an advanced text splitting service that
 - **Structure-Aware**: Respects document structure by trying larger semantic units first
 - **Custom Separators**: Configurable separators for different document types
 - **Chunk Control**: Configure size and overlap of text chunks
-- **Language-Specific Presets**: Built-in separator configurations for common languages/formats
+- **Token Counting**: Measure chunks in tokens, with a Hugging Face tokenizer
 
 ## Configuration
 
@@ -77,30 +77,31 @@ guild_builder = (
 
 ```python
 from rustic_ai.core.guild import Agent, agent
-from rustic_ai.langchain.agent_ext.text_splitter.recursive_splitter import RecursiveCharacterTextSplitter
+from rustic_ai.langchain.agent_ext.text_splitter.recursive_splitter import RecursiveSplitter
 from rustic_ai.core.agents.commons.media import Document
 
 class DocumentProcessor(Agent):
     @agent.processor(clz=DocumentRequest, depends_on=["recursive_splitter"])
-    def process_document(self, ctx: agent.ProcessContext, recursive_splitter: RecursiveCharacterTextSplitter):
-        document = Document(
-            id=ctx.payload.doc_id,
-            text=ctx.payload.content,
-            metadata=ctx.payload.metadata
-        )
-        
-        # Split document using recursive logic
-        chunks = recursive_splitter.split_document(document)
+    def process_document(self, ctx: agent.ProcessContext, recursive_splitter: RecursiveSplitter):
+        # Split the text using recursive logic, and make a Document of each chunk
+        chunks = [
+            Document(
+                id=f"{ctx.payload.doc_id}-{index}",
+                content=chunk,
+                metadata={**ctx.payload.metadata, "chunk_index": index}
+            )
+            for index, chunk in enumerate(recursive_splitter.split(ctx.payload.content))
+        ]
         
         # Process the chunks
         ctx.send_dict({
-            "original_id": document.id,
+            "original_id": ctx.payload.doc_id,
             "chunk_count": len(chunks),
             "chunks": [
                 {
                     "id": chunk.id,
-                    "text": chunk.text[:100] + "..." if len(chunk.text) > 100 else chunk.text,
-                    "size": len(chunk.text),
+                    "text": chunk.content[:100] + "..." if len(chunk.content) > 100 else chunk.content,
+                    "size": len(chunk.content),
                     "metadata": chunk.metadata
                 }
                 for chunk in chunks
@@ -178,43 +179,52 @@ This approach results in more natural splits that respect document structure.
 
 ## API Reference
 
-The `RecursiveCharacterTextSplitter` class provides these primary methods:
+The `RecursiveSplitter` class provides this method:
 
 | Method | Description |
 |--------|-------------|
-| `split_text(text: str) -> List[str]` | Split a single text string into chunks |
-| `split_documents(documents: List[Document]) -> List[Document]` | Split multiple Document objects |
-| `split_document(document: Document) -> List[Document]` | Split a single Document object |
-| `create_documents(texts: List[str], metadatas: List[Dict] = None) -> List[Document]` | Create Document objects from texts |
+| `split(text: str) -> List[str]` | Split text into chunks |
+
+It takes and returns plain text. Make a `Document` of each chunk to store it in a vector store, with the metadata you need.
 
 ## Example: Processing Code Files for Embedding
 
+LangChain knows good separators for many programming languages. Give them to the resolver:
+
+```python
+from langchain_text_splitters import Language, RecursiveCharacterTextSplitter
+
+DependencySpec(
+    class_name="rustic_ai.langchain.agent_ext.text_splitter.recursive_splitter.RecursiveSplitterResolver",
+    properties={
+        "conf": {
+            "separators": RecursiveCharacterTextSplitter.get_separators_for_language(Language.PYTHON),
+            "is_separator_regex": True,
+            "chunk_size": 1000,
+            "chunk_overlap": 200,
+        }
+    }
+)
+```
+
+The agent then splits code like any other text:
+
 ```python
 @agent.processor(clz=CodeProcessingRequest, depends_on=["recursive_splitter", "vectorstore"])
-def process_code(self, ctx: agent.ProcessContext, recursive_splitter: RecursiveCharacterTextSplitter, vectorstore: VectorStore):
-    code_text = ctx.payload.code
-    language = ctx.payload.language
-    
-    # Use language-specific splitter
-    language_specific_splitter = RecursiveCharacterTextSplitter.from_language(
-        language=language,
-        chunk_size=1000,
-        chunk_overlap=200
-    )
-    
-    # Create document
-    document = Document(
-        id=f"code-{uuid.uuid4()}",
-        text=code_text,
-        metadata={
-            "filename": ctx.payload.filename,
-            "language": language,
-            "repository": ctx.payload.repository
-        }
-    )
-    
+def process_code(self, ctx: agent.ProcessContext, recursive_splitter: RecursiveSplitter, vectorstore: VectorStore):
     # Split code into semantically meaningful chunks
-    chunks = language_specific_splitter.split_document(document)
+    code_id = f"code-{uuid.uuid4()}"
+    chunks = [
+        Document(
+            id=f"{code_id}-{index}",
+            content=chunk,
+            metadata={
+                "filename": ctx.payload.filename,
+                "repository": ctx.payload.repository
+            }
+        )
+        for index, chunk in enumerate(recursive_splitter.split(ctx.payload.code))
+    ]
     
     # Store in vector database
     result = vectorstore.upsert(chunks)

@@ -5,7 +5,7 @@ The `ChromaResolver` provides a vector database for storing, retrieving, and sea
 ## Overview
 
 - **Type**: `DependencyResolver[VectorStore]`
-- **Provided Dependency**: `ChromaVectorStore`
+- **Provided Dependency**: `Chroma`, a `VectorStore`
 - **Package**: `rustic_ai.chroma.agent_ext.vectorstore`
 
 ## Features
@@ -14,18 +14,14 @@ The `ChromaResolver` provides a vector database for storing, retrieving, and sea
 - **Semantic Search**: Find semantically similar documents based on vector similarity
 - **Metadata Filtering**: Filter search results based on metadata
 - **Document Management**: Add, update, delete, and retrieve documents
-- **Multiple Distance Metrics**: Cosine similarity, dot product, and Euclidean distance
 
 ## Configuration
 
 | Parameter | Type | Description | Default |
 |-----------|------|-------------|---------|
-| `collection_name` | `str` | Name of the Chroma collection | Required |
-| `embedding_function` | `str` | Fully qualified class name of the embedding function | Required |
-| `persist_directory` | `str` | Directory for persisting the database | `None` (in-memory) |
-| `client_settings` | `Dict[str, Any]` | Settings for the Chroma client | `{}` |
-| `collection_metadata` | `Dict[str, Any]` | Metadata for the collection | `{}` |
-| `distance_function` | `str` | Distance function for similarity (`"cosine"`, `"l2"`, `"ip"`) | `"cosine"` |
+| `chroma_settings` | `Dict[str, Any]` | Chroma's own client settings, such as `persist_directory` | `{}` |
+
+It also needs an `embeddings` dependency, which turns text into vectors. Each agent gets a collection of its own.
 
 ## Usage
 
@@ -41,23 +37,14 @@ guild_builder = (
         "vectorstore",
         DependencySpec(
             class_name="rustic_ai.chroma.agent_ext.vectorstore.ChromaResolver",
-            properties={
-                "collection_name": "my_documents",
-                "embedding_function": "rustic_ai.langchain.agent_ext.embeddings.openai.OpenAIEmbeddings",
-                "persist_directory": "/path/to/chroma_db",
-                "distance_function": "cosine"
-            }
+            properties={"chroma_settings": {"persist_directory": "/path/to/chroma_db"}}
         )
     )
-    # Note: You also need to configure the embedding function dependency
     .add_dependency_resolver(
         "embeddings",
         DependencySpec(
             class_name="rustic_ai.langchain.agent_ext.embeddings.openai.OpenAIEmbeddingsResolver",
-            properties={
-                "model": "text-embedding-ada-002",
-                "dimensions": 1536
-            }
+            properties={"model_name": "text-embedding-3-small"}
         )
     )
 )
@@ -67,22 +54,22 @@ guild_builder = (
 
 ```python
 from rustic_ai.core.guild import Agent, agent
-from rustic_ai.chroma.agent_ext.vectorstore import ChromaVectorStore
+from rustic_ai.core.guild.agent_ext.depends.vectorstore import VectorStore
 from rustic_ai.core.agents.commons.media import Document
 
 class VectorSearchAgent(Agent):
     @agent.processor(clz=DocumentUpsertRequest, depends_on=["vectorstore"])
-    def add_documents(self, ctx: agent.ProcessContext, vectorstore: ChromaVectorStore):
+    def add_documents(self, ctx: agent.ProcessContext, vectorstore: VectorStore):
         # Create documents
         documents = [
             Document(
                 id="doc1",
-                text="Artificial intelligence is transforming industries worldwide.",
+                content="Artificial intelligence is transforming industries worldwide.",
                 metadata={"source": "article", "category": "technology"}
             ),
             Document(
                 id="doc2",
-                text="Machine learning models require large amounts of training data.",
+                content="Machine learning models require large amounts of training data.",
                 metadata={"source": "textbook", "category": "technology"}
             )
         ]
@@ -96,7 +83,7 @@ class VectorSearchAgent(Agent):
         })
     
     @agent.processor(clz=SearchRequest, depends_on=["vectorstore"])
-    def search_documents(self, ctx: agent.ProcessContext, vectorstore: ChromaVectorStore):
+    def search_documents(self, ctx: agent.ProcessContext, vectorstore: VectorStore):
         query = ctx.payload.query
         
         # Perform semantic search
@@ -111,11 +98,11 @@ class VectorSearchAgent(Agent):
             "query": query,
             "results": [
                 {
-                    "text": doc.text,
-                    "metadata": doc.metadata,
-                    "score": score
+                    "text": result.document.content,
+                    "metadata": result.document.metadata,
+                    "score": result.score
                 }
-                for doc, score in zip(results.documents, results.scores)
+                for result in results.results
             ]
         })
 ```
@@ -125,13 +112,13 @@ class VectorSearchAgent(Agent):
 Documents in the vector store have these components:
 
 - **ID**: Unique identifier for the document
-- **Text**: The document content
+- **Content**: The document's text
 - **Metadata**: Key-value pairs of additional information about the document
 - **Embedding**: Vector representation of the document (generated automatically)
 
 ## API Reference
 
-The `ChromaVectorStore` class provides these primary methods:
+The `Chroma` class provides these primary methods:
 
 | Method | Description |
 |--------|-------------|
@@ -144,23 +131,22 @@ The `ChromaVectorStore` class provides these primary methods:
 
 ```python
 @agent.processor(clz=RAGRequest, depends_on=["vectorstore", "llm"])
-def answer_with_rag(self, ctx: agent.ProcessContext, vectorstore: ChromaVectorStore, llm: LLM):
+def answer_with_rag(self, ctx: agent.ProcessContext, vectorstore: VectorStore, llm: LLM):
     query = ctx.payload.query
     
     # Step 1: Retrieve relevant documents
     search_results = vectorstore.similarity_search(query, k=3)
     
     # Step 2: Build context from retrieved documents
-    context = "\n\n".join([doc.text for doc in search_results.documents])
+    context = "\n\n".join([result.document.content for result in search_results.results])
     
     # Step 3: Generate answer using LLM with context
     request = ChatCompletionRequest(
         messages=[
-            ChatMessage(
-                role=ChatMessageRole.SYSTEM, 
+            SystemMessage(
                 content=f"Answer the question based on the following context:\n\n{context}"
             ),
-            ChatMessage(role=ChatMessageRole.USER, content=query)
+            UserMessage(content=query)
         ]
     )
     
@@ -170,36 +156,27 @@ def answer_with_rag(self, ctx: agent.ProcessContext, vectorstore: ChromaVectorSt
     ctx.send_dict({
         "answer": response.choices[0].message.content,
         "sources": [
-            {"text": doc.text, "metadata": doc.metadata}
-            for doc in search_results.documents
+            {"text": result.document.content, "metadata": result.document.metadata}
+            for result in search_results.results
         ]
     })
 ```
 
-## Persistence Modes
+## Persistence
 
-ChromaResolver supports two modes of operation:
+The database is saved to disk, in `persist_directory`. Without one, it goes to a `chroma` folder in the directory the process runs in.
 
-1. **In-memory**: When `persist_directory` is `None`, data is kept only in memory
-2. **Persistent**: When `persist_directory` is specified, data is saved to disk
+For production use, always specify a `persist_directory` so that data is kept where you expect it.
 
-For production use, always specify a `persist_directory` to ensure data is not lost on restart.
+## Embeddings
 
-## Embedding Functions
-
-The `embedding_function` parameter is crucial - it determines how text documents are converted to vector embeddings. You must provide the fully qualified class name of a compatible embedding function.
-
-Common choices include:
-- `rustic_ai.langchain.agent_ext.embeddings.openai.OpenAIEmbeddings`
-- `rustic_ai.langchain.agent_ext.embeddings.huggingface.HuggingFaceEmbeddings`
-- Other custom embedding functions that implement the required interface
+The `embeddings` dependency decides how text becomes vectors. `rustic_ai.langchain.agent_ext.embeddings.openai.OpenAIEmbeddingsResolver` uses OpenAI's models, and `rustic_ai.vertexai.agent_ext.embeddings.VertexAIEmbeddingsResolver` uses Google's.
 
 ## Performance Considerations
 
 - **Document Size**: Keep documents reasonably sized (chunking large documents is recommended)
 - **Collection Size**: Very large collections may require more resources
 - **Query Frequency**: High-volume search may require scaling the Chroma backend
-- **Persistence**: Disk-based persistence has lower performance than in-memory
 
 ## Related Resolvers
 

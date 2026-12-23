@@ -8,7 +8,7 @@ The MCP module provides:
 
 - **MCPAgent**: An agent that connects to a single MCP server and exposes its tools
 - **MCPClient**: A client for managing connections to MCP servers
-- **Support for STDIO and SSE transports**: Connect to local or remote MCP servers
+- **Support for STDIO and HTTP transports**: Connect to local or remote MCP servers
 
 ## Installation
 
@@ -40,12 +40,13 @@ Rustic AI's MCP integration allows agents to call tools exposed by any MCP-compa
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `type` | `MCPClientType` | `STDIO` | Connection type: `STDIO` or `SSE` |
+| `type` | `MCPClientType` | `STDIO` | Connection type: `STDIO` or `HTTP` (Streamable HTTP) |
 | `command` | `str` | `None` | Command to execute (STDIO only) |
 | `args` | `List[str]` | `[]` | Command arguments (STDIO only) |
 | `env` | `Dict[str, str]` | `{}` | Environment variables (STDIO only) |
-| `url` | `str` | `None` | Server URL (SSE only) |
-| `headers` | `Dict[str, str]` | `{}` | HTTP headers (SSE only) |
+| `url` | `str` | `None` | Server URL (HTTP only) |
+| `headers` | `Dict[str, str]` | `{}` | Additional HTTP headers, other than the authorization one (HTTP only) |
+| `auth_header` | `str` | `Authorization` | Header that carries the `MCP_TOKEN` environment variable (HTTP only) |
 
 ### Basic Example
 
@@ -57,7 +58,6 @@ from rustic_ai.mcp.models import MCPAgentConfig, MCPServerConfig, MCPClientType
 # Configure the MCP server connection
 config = MCPAgentConfig(
     server=MCPServerConfig(
-        name="filesystem",
         type=MCPClientType.STDIO,
         command="npx",
         args=["-y", "@modelcontextprotocol/server-filesystem", "/path/to/allowed/directory"]
@@ -95,7 +95,6 @@ agents:
       - mcp_requests
     properties:
       server:
-        name: filesystem
         type: stdio
         command: npx
         args:
@@ -119,16 +118,15 @@ MCPServerConfig(
 )
 ```
 
-### SSE (Remote Servers)
+### HTTP (Remote Servers)
 
-SSE (Server-Sent Events) connections communicate with remote MCP servers over HTTP.
+HTTP connections communicate with remote MCP servers over the Streamable HTTP transport. If the server requires a token, set the `MCP_TOKEN` environment variable where the agent runs: it is sent as `Authorization: Bearer <MCP_TOKEN>`.
 
 ```python
 MCPServerConfig(
-    name="remote-server",
-    type=MCPClientType.SSE,
-    url="https://mcp.example.com/sse",
-    headers={"Authorization": "Bearer token123"}
+    type=MCPClientType.HTTP,
+    url="https://mcp.example.com/mcp",
+    headers={"X-Workspace": "docs"}  # Optional additional headers
 )
 ```
 
@@ -173,24 +171,19 @@ Individual result from a tool call.
 
 ## Complete Example: Playwright MCP
 
-This example demonstrates using the Playwright MCP server for web automation.
+This example uses the Playwright MCP server for web automation. `run_guild` (from `rusticai-testing`) runs the guild and stops it at the end.
 
 ```python
-import asyncio
 from rustic_ai.core.guild.builders import AgentBuilder, GuildBuilder
-from rustic_ai.core.guild.metastore import Metastore
-from rustic_ai.core.agents.testutils import ProbeAgent
 from rustic_ai.mcp.agent import MCPAgent
 from rustic_ai.mcp.models import (
-    MCPAgentConfig,
-    MCPServerConfig,
-    MCPClientType,
     CallToolRequest,
+    CallToolResponse,
+    MCPAgentConfig,
+    MCPClientType,
+    MCPServerConfig,
 )
-
-# Initialize database
-Metastore.initialize_engine("sqlite:///mcp_demo.db")
-Metastore.create_db()
+from rustic_ai.testing.guild import run_guild
 
 # Configure Playwright MCP server
 playwright_config = MCPAgentConfig(
@@ -212,46 +205,23 @@ playwright_spec = (
     .build_spec()
 )
 
-# Build and launch guild
-guild = (
+builder = (
     GuildBuilder("playwright_guild", "Playwright Demo", "Web automation demo")
     .add_agent_spec(playwright_spec)
-    .bootstrap("sqlite:///mcp_demo.db", "myorg")
 )
 
-# Add probe agent for testing
-probe_spec = (
-    AgentBuilder(ProbeAgent)
-    .set_id("probe")
-    .set_name("Probe")
-    .add_additional_topic("mcp_requests")
-    .build_spec()
-)
-probe = guild._add_local_agent(probe_spec)
+with run_guild(builder, listen_to=["mcp_requests"]) as guild:
+    # Send a navigation request. The agent connects to the server on the first one.
+    guild.publish(
+        "mcp_requests",
+        CallToolRequest(tool_name="browser_navigate", arguments={"url": "https://example.com"}),
+    )
 
-# Wait for MCP connection to establish
-asyncio.get_event_loop().run_until_complete(asyncio.sleep(3))
-
-# Send a navigation request
-navigate_request = CallToolRequest(
-    tool_name="browser_navigate",
-    arguments={"url": "https://example.com"}
-)
-
-probe.publish_with_guild_route(
-    topic="mcp_requests",
-    payload=navigate_request
-)
-
-# Wait for response
-asyncio.get_event_loop().run_until_complete(asyncio.sleep(5))
-
-# Check results
-messages = probe.get_messages()
-for msg in messages:
-    if hasattr(msg.payload, 'results'):
-        for result in msg.payload.results:
-            print(f"Result ({result.type}): {result.content[:200]}...")
+    # Wait for the response
+    [message] = guild.wait_for(CallToolResponse, topic="mcp_requests", timeout=60)
+    response = CallToolResponse.model_validate(message.payload)
+    for result in response.results:
+        print(f"Result ({result.type}): {str(result.content)[:200]}...")
 ```
 
 ## Popular MCP Servers
@@ -272,7 +242,6 @@ Example configurations:
 ```python
 # Filesystem server
 MCPServerConfig(
-    name="filesystem",
     type=MCPClientType.STDIO,
     command="npx",
     args=["-y", "@modelcontextprotocol/server-filesystem", "/allowed/path"]
@@ -280,16 +249,14 @@ MCPServerConfig(
 
 # GitHub server
 MCPServerConfig(
-    name="github",
     type=MCPClientType.STDIO,
     command="npx",
     args=["-y", "@modelcontextprotocol/server-github"],
-    env={"GITHUB_TOKEN": "ghp_xxxx"}
+    env={"GITHUB_PERSONAL_ACCESS_TOKEN": "ghp_xxxx"}
 )
 
 # Brave Search server
 MCPServerConfig(
-    name="brave-search",
     type=MCPClientType.STDIO,
     command="npx",
     args=["-y", "@modelcontextprotocol/server-brave-search"],
@@ -310,7 +277,7 @@ flowchart LR
     User --> ReAct[ReActAgent]
     ReAct -->|CallToolRequest| MCP[MCPAgent]
     MCP -->|CallToolResponse| ReAct
-    MCP <-->|STDIO/SSE| Server[MCP Server]
+    MCP <-->|STDIO/HTTP| Server[MCP Server]
 ```
 
 ## Error Handling
@@ -336,7 +303,7 @@ All errors are sent via `ctx.send_error()` as `ErrorMessage` payloads.
 | `CallToolRequest` | Request to call a tool |
 | `CallToolResponse` | Response from a tool call |
 | `ToolResult` | Individual tool result |
-| `MCPClientType` | Enum: `STDIO`, `SSE` |
+| `MCPClientType` | Enum: `STDIO`, `HTTP` |
 
 ### Imports
 

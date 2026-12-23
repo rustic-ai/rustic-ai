@@ -16,8 +16,8 @@ The `GuildBuilder` provides a fluent interface for constructing guild specificat
 
 ```python
 from rustic_ai.core.guild.builders import GuildBuilder, AgentBuilder
-from rustic_ai.agents.utils.user_proxy_agent import UserProxyAgent
-from rustic_ai.agents.llm.litellm.litellm_agent import LiteLLMAgent
+from rustic_ai.core.agents.utils.user_proxy_agent import UserProxyAgent
+from rustic_ai.litellm.agent import LiteLLMAgent
 
 # Create a guild builder
 guild_builder = GuildBuilder(guild_name="MyGuild") \
@@ -34,6 +34,7 @@ user_agent_spec = AgentBuilder(UserProxyAgent) \
     .set_id("user_agent") \
     .set_name("User Interface") \
     .set_description("Handles user interactions") \
+    .set_properties({"user_id": "user_1"}) \
     .build_spec()
 
 llm_agent_spec = AgentBuilder(LiteLLMAgent) \
@@ -41,8 +42,7 @@ llm_agent_spec = AgentBuilder(LiteLLMAgent) \
     .set_name("Language Model") \
     .set_description("Processes language tasks") \
     .set_properties({
-        "model": "gpt-3.5-turbo",
-        "temperature": 0.7
+        "model": "gpt-3.5-turbo"
     }) \
     .build_spec()
 
@@ -72,15 +72,15 @@ agents:
   - id: "user_agent"
     name: "User Interface"
     description: "Handles user interactions"
-    class_name: "rustic_ai.agents.utils.user_proxy_agent.UserProxyAgent"
-    properties: {}
+    class_name: "rustic_ai.core.agents.utils.user_proxy_agent.UserProxyAgent"
+    properties:
+      user_id: "user_1"
   - id: "llm_agent"
     name: "Language Model"
     description: "Processes language tasks"
-    class_name: "rustic_ai.agents.llm.litellm.litellm_agent.LiteLLMAgent"
+    class_name: "rustic_ai.litellm.agent.LiteLLMAgent"
     properties:
       model: "gpt-3.5-turbo"
-      temperature: 0.7
 ```
 
 Then load it in your code:
@@ -94,7 +94,7 @@ with open("my_guild.yaml", "r") as f:
     guild_data = yaml.safe_load(f)
 
 # Parse into a GuildSpec
-guild_spec = GuildSpec.parse_obj(guild_data)
+guild_spec = GuildSpec.model_validate(guild_data)
 ```
 
 ## Modular Guild Specifications (recommended)
@@ -133,6 +133,8 @@ routes: !include routes.yaml
 ### Agent with external prompt
 ```yaml
 id: research_llm
+name: Research LLM
+description: Answers research questions
 class_name: rustic_ai.llm_agent.llm_agent.LLMAgent
 properties:
     model: gpt-4o
@@ -143,10 +145,10 @@ properties:
 ```yaml
 steps:
     - agent:
-            name: Orchestrator
-        transformer:
-            style: content_based_router
-            handler: !code routes/decision.jsonata
+          name: Orchestrator
+      transformer:
+          style: content_based_router
+          handler: !code routes/decision.jsonata
 ```
 
 ### Loading a modular spec
@@ -154,7 +156,7 @@ steps:
 from rustic_ai.core.guild.builders import GuildBuilder
 
 builder = GuildBuilder.from_yaml_file("guilds/research/guild.yaml")
-guild = builder.launch(org_id="myorg")
+guild = builder.launch(organization_id="myorg")
 ```
 
 **Tips**
@@ -216,7 +218,7 @@ You can save and load guild specifications:
 
 ```python
 # Save to JSON
-guild_spec_json = guild_spec.json(indent=2)
+guild_spec_json = guild_spec.model_dump_json(indent=2)
 with open("guild_spec.json", "w") as f:
     f.write(guild_spec_json)
 
@@ -227,7 +229,7 @@ import json
 with open("guild_spec.json", "r") as f:
     loaded_spec_data = json.load(f)
 
-loaded_guild_spec = GuildSpec.parse_obj(loaded_spec_data)
+loaded_guild_spec = GuildSpec.model_validate(loaded_spec_data)
 ```
 
 ## Best Practices

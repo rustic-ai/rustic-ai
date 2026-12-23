@@ -14,8 +14,8 @@ Before you begin, make sure you have:
 Rustic AI provides a robust state management system that allows agents to:
 - Maintain their own state across message processing
 - Access the shared guild state
-- Persist state using state backends
-- Update state safely with concurrency control
+- Keep state in memory, on disk, in Redis or in NATS
+- Apply changes one at a time, in the order they arrive
 
 ## Types of State
 
@@ -45,8 +45,7 @@ A state acknowledgment confirms the owner’s update. It does not guarantee ever
 from rustic_ai.core.state.models import StateUpdateFormat
 
 class MyStatefulAgent(Agent[BaseAgentProps]):
-    def __init__(self, agent_spec: AgentSpec[BaseAgentProps]):
-        super().__init__(agent_spec)
+    def __init__(self):
         self.counter = 0  # Local instance variable (not persisted)
 
     @agent.processor(clz=IncrementRequest)
@@ -63,14 +62,14 @@ class MyStatefulAgent(Agent[BaseAgentProps]):
         # Update state using StateRefresherMixin methods
         self.update_state(
             ctx=ctx,
-            update_format=StateUpdateFormat.MERGE_DICT,
+            update_format=StateUpdateFormat.JSON_MERGE_PATCH,
             update={"count": new_count, "last_updated": time.time()}
         )
 
         # Similarly, you can update guild state
         self.update_guild_state(
             ctx=ctx,
-            update_format=StateUpdateFormat.MERGE_DICT,
+            update_format=StateUpdateFormat.JSON_MERGE_PATCH,
             update={"last_action": f"Increment by {ctx.payload.amount}"}
         )
 
@@ -82,18 +81,17 @@ class MyStatefulAgent(Agent[BaseAgentProps]):
 
 Rustic AI supports several formats for updating state:
 
-1. **`MERGE_DICT`**: Merges the update dictionary with the existing state
-2. **`REPLACE_DICT`**: Completely replaces the state with the new dictionary
-3. **`JMESPATH_UPDATE`**: Uses JMESPath expressions for more targeted updates
+1. **`JSON_MERGE_PATCH`** ([RFC 7386](https://datatracker.ietf.org/doc/html/rfc7386)): Merges the update with the state. A key set to `None` is removed. This is the default
+2. **`JSON_PATCH`** ([RFC 6902](https://datatracker.ietf.org/doc/html/rfc6902)): Applies a list of operations. The paths they change must already exist
 
-Example of JMESPATH_UPDATE:
+Example of `JSON_PATCH`:
 
 ```python
 # Update a nested value
 self.update_state(
     ctx=ctx,
-    update_format=StateUpdateFormat.JMESPATH_UPDATE,
-    update={"users[0].visits": self._state["users"][0]["visits"] + 1}
+    update_format=StateUpdateFormat.JSON_PATCH,
+    update={"operations": [{"op": "replace", "path": "/users/0/visits", "value": 5}]}
 )
 ```
 
@@ -119,9 +117,11 @@ def handle_state_request(self, ctx: agent.ProcessContext[StateRequest]):
 States in Rustic AI are managed by a `StateManager` which handles:
 
 1. **Persistence**: Storing state in a chosen backend
-2. **Versioning**: Maintaining version history of state changes
-3. **Concurrency**: Handling concurrent updates to the same state
-4. **Distribution**: Managing state across distributed agents
+2. **Versioning**: Numbering each change. Only the latest state is kept
+3. **Concurrency**: Applying changes to the same state one at a time
+4. **Distribution**: Telling the guild's agents about each change
+
+The guild manager runs it, so a guild has state when it is started with `GuildBuilder.bootstrap`. A guild started with `launch` has no manager: its agents' updates have no effect.
 
 The state lifecycle flows as follows:
 
@@ -156,8 +156,7 @@ class CounterResponse(BaseModel):
 class CounterAgent(Agent[BaseAgentProps]):
     """An agent that maintains a counter in its state."""
 
-    def __init__(self, agent_spec: AgentSpec[BaseAgentProps]):
-        super().__init__(agent_spec)
+    def __init__(self):
         print(f"CounterAgent initialized with ID: {self.id}")
 
     @agent.processor(clz=CounterRequest)
@@ -188,14 +187,14 @@ class CounterAgent(Agent[BaseAgentProps]):
         # Update the state
         self.update_state(
             ctx=ctx,
-            update_format=StateUpdateFormat.MERGE_DICT,
+            update_format=StateUpdateFormat.JSON_MERGE_PATCH,
             update={"count": new_count}
         )
 
         # Also update guild state to track the last operation
         self.update_guild_state(
             ctx=ctx,
-            update_format=StateUpdateFormat.MERGE_DICT,
+            update_format=StateUpdateFormat.JSON_MERGE_PATCH,
             update={"last_counter_operation": operation}
         )
 
@@ -205,52 +204,41 @@ class CounterAgent(Agent[BaseAgentProps]):
 
 ## Using This Agent in a Guild
 
+`run_guild`, from `rusticai-testing`, starts the guild with its manager and talks to it as a user:
+
 ```python
-import asyncio
 from rustic_ai.core.guild.builders import AgentBuilder, GuildBuilder
-from rustic_ai.core.agents.testutils.probe_agent import ProbeAgent
+from rustic_ai.core.messaging.core.message import RoutingRule
+from rustic_ai.testing.guild import run_guild
 
-async def main():
-    # Create and launch a guild
-    guild = GuildBuilder("counter_guild", "Counter Guild", "A guild with a stateful counter agent") \
-        .launch(organization_id="myawesomeorgid", add_probe=True)
+counter_agent_spec = AgentBuilder(CounterAgent) \
+    .set_name("Counter") \
+    .set_description("A stateful counter agent") \
+    .build_spec()
 
-    # Get the probe agent
-    probe_agent: ProbeAgent = guild._add_local_agent(probe_spec)  # type: ignore
+# Send the agent's answers to the chat
+to_chat = RoutingRule.model_validate({
+    "agent": {"name": "Counter"},
+    "destination": {"topics": "user_message_broadcast"},
+    "route_times": -1
+})
 
-    # Create and launch the counter agent
-    counter_agent_spec = AgentBuilder(CounterAgent) \
-        .set_name("Counter") \
-        .set_description("A stateful counter agent") \
-        .build_spec()
+builder = GuildBuilder("counter_guild", "Counter Guild", "A guild with a stateful counter agent") \
+    .add_agent_spec(counter_agent_spec) \
+    .add_route(to_chat)
 
-    guild.launch_agent(counter_agent_spec)
+operations = [
+    CounterRequest(action="increment", amount=5),
+    CounterRequest(action="increment", amount=3),
+    CounterRequest(action="decrement", amount=2),
+    CounterRequest(action="get")
+]
 
-    # Test the counter operations
-    operations = [
-        CounterRequest(action="increment", amount=5),
-        CounterRequest(action="increment", amount=3),
-        CounterRequest(action="decrement", amount=2),
-        CounterRequest(action="get")
-    ]
-
-    for op in operations:
-        print(f"\nSending {op.action} request...")
-        probe_agent.publish("default_topic", op)
-        await asyncio.sleep(0.5)  # Allow time for processing
-
-        # Get and clear messages
-        messages = probe_agent.get_messages()
-        for msg in messages:
-            if hasattr(msg.payload, "count"):
-                print(f"Count: {msg.payload.count}, Operation: {msg.payload.operation}")
-        probe_agent.clear_messages()
-
-    # Shutdown the guild
-    guild.shutdown()
-
-if __name__ == "__main__":
-    asyncio.run(main())
+with run_guild(builder) as guild:
+    for number, op in enumerate(operations, start=1):
+        guild.send(op)
+        answer = guild.wait_for(CounterResponse, count=number)[-1]
+        print(f"Count: {answer.payload['count']}, Operation: {answer.payload['operation']}")
 ```
 
 ## Best Practices for State Management
@@ -271,34 +259,24 @@ if __name__ == "__main__":
 
 ### Custom State Backends
 
-Rustic AI supports various state backends such as:
-- In-memory (default)
+Rustic AI has these state managers:
+- In memory (default)
+- Disk
 - Redis
-- SQLite
-- Custom backends
+- NATS
 
-To configure a custom state backend, you would typically do this at the guild level:
+Choose one in the guild's properties:
 
 ```python
 from rustic_ai.core.guild.builders import GuildBuilder
-from rustic_ai.core.state.manager import SQLiteStateManager
+from rustic_ai.core.guild.metastore.database import Metastore
 
-# Create a guild with a custom state manager
-guild = GuildBuilder("my_guild", "My Guild", "A guild with custom state management") \
-    .set_state_manager(SQLiteStateManager(db_path="my_guild_state.db")) \
-    .launch(organization_id="myawesomeorgid")
-```
+Metastore.initialize_engine("sqlite:///my_guilds.db")
 
-### State Snapshots and Version Control
-
-You can manage state versions:
-
-```python
-# Get a specific version of state
-self.request_state(ctx, version=5)
-
-# Get state at a specific timestamp
-self.request_state(ctx, timestamp=1610000000000)
+guild = GuildBuilder("my_guild", "My Guild", "A guild that keeps its state on disk") \
+    .set_property("state_manager", "rustic_ai.core.state.manager.diskcache_state_manager.DiskCacheStateManager") \
+    .set_property("state_manager_config", {"cache_dir": "my_guild_state"}) \
+    .bootstrap("sqlite:///my_guilds.db", organization_id="myawesomeorgid")
 ```
 
 ## Next Steps

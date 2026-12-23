@@ -1,6 +1,6 @@
 # PythonExecExecutorResolver
 
-The `PythonExecExecutorResolver` provides a secure way for agents to execute Python code dynamically. It includes safeguards like import whitelisting to prevent potentially harmful operations.
+The `PythonExecExecutorResolver` lets agents execute Python code dynamically. It has safeguards like import whitelisting, but it runs the code with `exec()` in the agent's own process: it is not safe for untrusted code.
 
 ## Overview
 
@@ -13,14 +13,14 @@ The `PythonExecExecutorResolver` provides a secure way for agents to execute Pyt
 - **Import Whitelisting**: Only pre-approved modules can be imported
 - **Agent Isolation**: Each agent gets its own execution environment
 - **Default Imports**: Common, safe packages can be pre-imported
-- **No File System Access**: By default, file system access is restricted
+- **Limited Built-ins**: Only some built-in functions are available; `open`, for example, is not
 
 ## Configuration
 
 | Parameter | Type | Description | Default |
 |-----------|------|-------------|---------|
-| `whitelisted_imports` | `Set[str]` | Set of package names that are allowed to be imported | `None` (all imports blocked) |
-| `default_imports` | `Dict[str, str]` | Dictionary mapping import names to their module paths | `None` (no default imports) |
+| `whitelisted_imports` | `Set[str]` | Top-level packages that are allowed to be imported, such as `xml` for `xml.dom` | `None` (all imports blocked) |
+| `default_imports` | `Dict[str, str]` | Maps the names that code can use to the modules they stand for | `None` (no default imports) |
 
 ## Usage
 
@@ -37,11 +37,10 @@ guild_builder = (
         DependencySpec(
             class_name="rustic_ai.core.guild.agent_ext.depends.code_execution.stateful.python_exec_executor.PythonExecExecutorResolver",
             properties={
-                "whitelisted_imports": ["numpy", "pandas", "matplotlib.pyplot"],
+                "whitelisted_imports": ["numpy", "pandas"],
                 "default_imports": {
                     "np": "numpy",
-                    "pd": "pandas",
-                    "plt": "matplotlib.pyplot"
+                    "pd": "pandas"
                 }
             }
         )
@@ -53,39 +52,36 @@ guild_builder = (
 
 ```python
 from rustic_ai.core.guild import Agent, agent
+from rustic_ai.core.guild.agent_ext.depends.code_execution.stateful.models import CodeSnippet
 from rustic_ai.core.guild.agent_ext.depends.code_execution.stateful.python_exec_executor import PythonExecExecutor
 
 class CodeExecutionAgent(Agent):
     @agent.processor(clz=CodeRequest, depends_on=["code_executor"])
     def execute_code(self, ctx: agent.ProcessContext, code_executor: PythonExecExecutor):
-        code = ctx.payload.code
-        input_data = ctx.payload.input_data
+        # Pass the input data in the code. repr() writes it as Python.
+        code = f"input_data = {ctx.payload.input_data!r}\n{ctx.payload.code}"
         
-        # Execute the code with the provided input data
-        result = code_executor.execute(
-            code=code,
-            globals_dict={"input_data": input_data},
-            return_globals=["output"]
-        )
+        result = code_executor.run(CodeSnippet(language="python", code=code))
         
-        if result.success:
-            output = result.globals.get("output", "No output variable defined")
-            ctx.send_dict({"status": "success", "output": output})
+        # What the code prints is its output
+        if result.exception is None:
+            ctx.send_dict({"status": "success", "output": result.stdout})
         else:
-            ctx.send_dict({"status": "error", "error": result.error})
+            ctx.send_dict({"status": "error", "error": result.exception.message})
 ```
 
 ## Execution Results
 
-The `execute()` method returns an `ExecutionResult` object with the following fields:
+The `run()` method returns an `ExecutionResult` object. Its main fields are:
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `success` | `bool` | Whether the execution was successful |
-| `error` | `str` | Error message if `success` is `False` |
+| `exit_code` | `int` | `0` if the code ran, `-1` if it raised an exception |
+| `exception` | `Optional[ExecutionException]` | The exception's `type`, `message` and `traceback`, if there was one |
 | `stdout` | `str` | Captured standard output |
 | `stderr` | `str` | Captured standard error |
-| `globals` | `Dict[str, Any]` | Global variables after execution (if `return_globals` specified) |
+
+`run()` raises a `ValidationError` for a language other than `python`.
 
 ## State Management
 
@@ -103,41 +99,24 @@ To prevent security issues:
 - Never whitelist system modules that can execute shell commands (`os`, `subprocess`, etc.)
 - Use input validation before passing user-generated code to the executor
 - Monitor resource usage to prevent runaway computations
-- Consider using timeouts for code execution
+- `run()` ignores `timeout_seconds`. `await run_async(...)` stops waiting after it, but the code runs on
 
 ## Example: Data Analysis Agent
 
 ```python
+import json
+
 @agent.processor(clz=AnalysisRequest, depends_on=["code_executor"])
 def run_analysis(self, ctx: agent.ProcessContext, code_executor: PythonExecExecutor):
-    # Let's assume we have pandas whitelisted
-    code = """
-    import pandas as pd
+    # pd is one of the default imports. The code puts the input data in a table, and prints the result.
+    code = f"df = pd.DataFrame({ctx.payload.data!r})\nprint(df.corr().to_json())"
     
-    # Process the input data
-    df = pd.DataFrame(input_data)
+    result = code_executor.run(CodeSnippet(language="python", code=code))
     
-    # Perform some analysis
-    summary = df.describe()
-    correlation = df.corr()
-    
-    # Set output variable to be returned
-    output = {
-        "summary": summary.to_dict(),
-        "correlation": correlation.to_dict()
-    }
-    """
-    
-    result = code_executor.execute(
-        code=code,
-        globals_dict={"input_data": ctx.payload.data},
-        return_globals=["output"]
-    )
-    
-    if result.success:
-        ctx.send_dict({"analysis_results": result.globals["output"]})
+    if result.exception is None:
+        ctx.send_dict({"correlation": json.loads(result.stdout)})
     else:
-        ctx.send_dict({"error": result.error})
+        ctx.send_dict({"error": result.exception.message})
 ```
 
 ## Related Resolvers

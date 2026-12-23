@@ -189,7 +189,7 @@ This store has no additional configuration parameters.
 ### Python Example
 
 ```python
-from rustic_ai.llm_agent.memories import GuildStateBackedMemoriesStore
+from rustic_ai.llm_agent.memories.guild_state_memories_store import GuildStateBackedMemoriesStore
 
 memory_store = GuildStateBackedMemoriesStore()
 ```

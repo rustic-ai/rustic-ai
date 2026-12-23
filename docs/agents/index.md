@@ -42,7 +42,6 @@ Rustic AI includes several specialized agents for various tasks:
 
 ### NLP Agents
 - [SquadAgent](huggingface/squad_agent.md) - Question answering using the SQuAD model
-- [MarvinAgent](marvin/marvin_agent.md) - Classification and data extraction
 
 ### Cognitive Memory
 

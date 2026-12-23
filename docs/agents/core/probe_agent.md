@@ -34,11 +34,14 @@ The `ProbeAgent` provides several key capabilities:
 All messages sent to the probe agent are stored and can be retrieved for inspection:
 
 ```python
+from rustic_ai.core.utils.basic_class_utils import get_qualified_class_name
+
 # Get all messages received by the probe
 messages = probe_agent.get_messages()
 
 # Get messages of a specific format
-chat_messages = probe_agent.get_messages_of_format(SimpleChatMessage)
+chat_format = get_qualified_class_name(SimpleChatMessage)
+chat_messages = [message for message in messages if message.format == chat_format]
 ```
 
 ### 2. Message Publishing
@@ -68,55 +71,35 @@ probe_agent.clear_messages()
 
 ## Sample Usage in Tests
 
+Add the probe to the guild as any other agent, and start the guild with `run_guild`:
+
 ```python
-import pytest
-import time
+from rustic_ai.core.agents.llm.simple_llm_agent import SimpleChatMessage
+from rustic_ai.core.agents.testutils import EchoAgent, ProbeAgent
+from rustic_ai.core.guild.builders import AgentBuilder, GuildBuilder
+from rustic_ai.testing.guild import run_guild
 
-from rustic_ai.core.guild.builders import GuildBuilder, AgentBuilder
-from rustic_ai.core.agents.testutils.probe_agent import ProbeAgent
-from rustic_ai.core.agents.llm.simple_llm_agent import SimpleLLMAgent, SimpleChatMessage
-
-@pytest.fixture
-def test_guild():
-    # Create a guild for testing with a probe agent
-    guild = GuildBuilder("test_guild", "Test Guild", "Guild for testing").launch(add_probe=True)
-    
-    # Add test agent
-    agent_spec = AgentBuilder(SimpleLLMAgent).set_name("ChatAgent").build_spec()
-    guild.launch_agent(agent_spec)
-    
-    # Get the probe agent for testing
-    probe_agent: ProbeAgent = guild._add_local_agent(probe_spec)  # type: ignore
-    
-    # Return guild and probe for test use
-    try:
-        yield guild, probe_agent
-    finally:
-        # Clean up
-        guild.shutdown()
-
-def test_chat_agent_response(test_guild):
-    guild, probe_agent = test_guild
-    
-    # Send a test message through the probe
-    probe_agent.publish_dict(
-        guild.DEFAULT_TOPIC,
-        {"content": "Hello, how are you?"},
-        format=SimpleChatMessage
+def test_echo_agent_response():
+    echo = AgentBuilder(EchoAgent).set_id("echo").set_name("Echo").set_description("Repeats messages").build_spec()
+    probe_spec = AgentBuilder(ProbeAgent).set_id("probe").set_name("Probe").set_description("Records messages").build_spec()
+    builder = (
+        GuildBuilder("test_guild", "Test Guild", "Guild for testing")
+        .add_agent_spec(echo)
+        .add_agent_spec(probe_spec)
     )
-    
-    # Wait for processing
-    time.sleep(0.01)
-    
-    # Get all messages captured by the probe
-    messages = probe_agent.get_messages()
-    
-    # Verify a response was received
-    assert len(messages) >= 1
-    
-    # Check the response content
-    response = messages[0]
-    assert "I'm doing well" in response.payload["content"]
+
+    with run_guild(builder) as guild:
+        probe_agent = guild.agent("probe")
+        assert isinstance(probe_agent, ProbeAgent)
+
+        # Send a test message through the probe
+        probe_agent.publish("default_topic", SimpleChatMessage(content="Hello, how are you?"))
+
+        # Wait for the answer, and check it
+        guild.wait_until(probe_agent.get_messages)
+        [response] = probe_agent.get_messages()
+        assert response.sender.id == "echo"
+        assert response.payload["content"] == "Hello, how are you?"
 ```
 
 ## Probe Agent Variants
@@ -125,23 +108,23 @@ def test_chat_agent_response(test_guild):
 
 The `EssentialProbeAgent` is a variant that automatically subscribes to the essential topics in the guild, making it useful for monitoring system-level messages.
 
-## Integration with Guild Builder
+## Testing Without Your Own Probe
 
-The `GuildBuilder` class provides a convenient method to add a probe agent when launching a guild:
+`run_guild` has a probe of its own, so most tests don't need to add one. Name the topics to read in `listen_to`:
 
 ```python
-# Create a guild with a probe agent
-guild = GuildBuilder("my_guild", "My Guild", "Description").launch(add_probe=True)
-
-# Access the probe agent
-probe_agent: ProbeAgent = guild._add_local_agent(probe_spec)  # type: ignore
+with run_guild(builder, listen_to=["default_topic"]) as guild:
+    guild.publish("default_topic", SimpleChatMessage(content="Hello"))
+    messages = guild.wait_for(SimpleChatMessage, topic="default_topic")
 ```
+
+See [Testing Agents](../../howto/testing_agents.md) for more.
 
 ## Best Practices
 
 1. **Use in Test Fixtures**: Create a fixture that sets up a guild with a probe agent and tears it down after tests.
 
-2. **Wait for Asynchronous Processing**: Use `time.sleep()` or better asynchronous waiting patterns to allow time for messages to be processed.
+2. **Wait for Asynchronous Processing**: Use `guild.wait_until()` or `guild.wait_for()` rather than `time.sleep()`.
 
 3. **Clear Messages Between Tests**: Use `probe_agent.clear_messages()` between test cases to ensure clean testing state.
 

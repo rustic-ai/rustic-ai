@@ -36,8 +36,8 @@ Channels for message delivery with automatic namespace prefixing:
 
 ### Clients
 Agents interact with the messaging system via client interfaces:
-- **MessageTrackingClient**: Default client with message ordering and tracking
-- **SimpleClient**: Basic client for simple use cases
+- **MessageTrackingClient**: Client with message ordering and tracking
+- **SimpleClient**: The default, a basic client for simple use cases
 - **Specialized Clients**: Pipeline, filtering, throttling, and other decorators
 
 ### Backends
@@ -298,26 +298,25 @@ messaging_interface.publish(client_a, message)
 
 ```python
 # Process 1: Setup Redis messaging backend with MultiProcessExecutionEngine
+from rustic_ai.core.guild.builders import GuildBuilder
 from rustic_ai.core.guild.execution.multiprocess import MultiProcessExecutionEngine
 
-# Create messaging config for cross-process communication
-messaging_config = MessagingConfig(
-    backend_module="rustic_ai.redis.messaging.backend",
-    backend_class="RedisMessagingBackend",
-    backend_config={
-        "redis_client": {
-            "host": "localhost",
-            "port": 6379,
-            "ssl": False
+# Create guild with multiprocess execution and messaging that crosses processes
+guild = (
+    GuildBuilder("distributed-guild", "Distributed Guild", "Runs each agent in its own process")
+    .set_execution_engine(MultiProcessExecutionEngine.get_qualified_class_name())
+    .set_messaging(
+        backend_module="rustic_ai.redis.messaging.backend",
+        backend_class="RedisMessagingBackend",
+        backend_config={
+            "redis_client": {
+                "host": "localhost",
+                "port": 6379,
+                "ssl": False
+            }
         }
-    }
-)
-
-# Create guild with multiprocess execution
-guild = Guild(
-    guild_id="distributed-guild",
-    execution_engine=MultiProcessExecutionEngine(guild_id="distributed-guild"),
-    messaging_config=messaging_config
+    )
+    .launch(organization_id="my-org")
 )
 
 # Launch agents in separate processes
@@ -332,7 +331,7 @@ for i in range(3):
 
 ## Client Types
 
-### MessageTrackingClient (Default)
+### MessageTrackingClient
 
 ```python
 class MessageTrackingClient(Client):
@@ -343,7 +342,7 @@ class MessageTrackingClient(Client):
 - **Tracking**: Tracks last processed message ID
 - **Threading**: Uses events and heaps for efficient processing
 
-### SimpleClient
+### SimpleClient (Default)
 ```python
 class SimpleClient(Client):
     """Basic client for simple messaging needs"""
@@ -377,23 +376,27 @@ Different execution engines work optimally with different messaging backends:
 - **Isolation**: Each agent gets its own messaging client
 
 ### Agent Wrapper Integration
+What `AgentWrapper.initialize_agent()` does, simplified:
+
 ```python
-class AgentWrapper:
-    def initialize_agent(self):
-        # Create MessagingInterface from config
-        self.messaging = MessagingInterface(self.agent.guild_id, self.messaging_config)
-        
-        # Create and register client
-        client = self.client_type(
-            id=self.agent.id,
-            name=self.agent.name,
-            message_handler=self.agent._on_message
-        )
-        self.messaging.register_client(client)
-        
-        # Subscribe to agent's topics
-        for topic in self.agent.subscribed_topics:
-            self.messaging.subscribe(topic, client)
+from rustic_ai.core.guild.execution.utils import build_agent_from_spec, subscribe_agent_with_messaging
+
+# Create MessagingInterface from config
+messaging = MessagingInterface(guild_spec.id, messaging_config)
+
+# Create the agent, with its own messaging client
+agent = build_agent_from_spec(
+    agent_spec=agent_spec,
+    guild_spec=guild_spec,
+    dependencies=guild_spec.dependency_map | agent_spec.dependency_map,
+    client_class=client_type,
+    client_props=client_properties,
+    machine_id=machine_id,
+    organization_id=organization_id
+)
+
+# Register the client and subscribe it to the agent's topics
+subscribe_agent_with_messaging(agent, messaging, organization_id)
 ```
 
 ## Performance Characteristics

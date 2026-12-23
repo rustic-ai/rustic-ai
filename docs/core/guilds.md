@@ -82,7 +82,7 @@ The `agents` field in `GuildSpec` is a list of `AgentSpec` objects. Each `AgentS
 -   `id` (str): Unique ID for the agent.
 -   `name` (str): Human-readable name.
 -   `description` (str): Agent's purpose.
--   `class_name` (str): Fully qualified class name of the agent (e.g., `"rustic_ai.agents.llm.litellm.litellm_agent.LiteLLMAgent"`).
+-   `class_name` (str): Fully qualified class name of the agent (e.g., `"rustic_ai.litellm.agent.LiteLLMAgent"`).
 -   `additional_topics` (List[str]): Specific message topics the agent subscribes to.
 -   `properties` (Dict[str, Any]): Agent-specific configuration (e.g., LLM model, API keys).
 -   `listen_to_default_topic` (bool): Whether the agent listens to the guild's default topic.
@@ -98,9 +98,9 @@ Refer to the [Agents documentation](agents.md) for a complete overview of `Agent
     "id": "research_manager",
     "name": "Research Manager",
     "description": "A manager for the research process",
-    "class_name": "rustic_ai.agents.laira.research_manager.ResearchManager",
+    "class_name": "rustic_ai.research_manager.agent.ResearchManager",
     "properties": {
-        "llm_model": "gpt-4o"
+        "serp_results": 5
     },
     "listen_to_default_topic": true
 }
@@ -139,31 +139,31 @@ Each `RoutingRule` defines how a message, upon matching certain criteria, should
 
 -   **`agent`** (AgentTag) or **`agent_type`** (str):
     -   `agent`: Specifies a particular agent instance by its `id` or `name` (e.g., `{"name": "echo_agent_1"}`). This rule applies to messages *produced by* this specific agent.
-    -   `agent_type`: Specifies an agent class (e.g., `"rustic_ai.agents.utils.user_proxy_agent.UserProxyAgent"`). This rule applies to messages *produced by any agent of* this type.
+    -   `agent_type`: Specifies an agent class (e.g., `"rustic_ai.core.agents.utils.user_proxy_agent.UserProxyAgent"`). This rule applies to messages *produced by any agent of* this type.
 -   **`method_name`** (str, optional): The name of the method on the source agent that produced the message. If specified, the rule only applies to messages from this method.
 -   **`origin_filter`** (Dict, optional): Further filters messages based on their origin:
     -   `origin_sender` (AgentTag): The original sender of the message.
     -   `origin_topic` (str): The topic the original message was on.
     -   `origin_message_format` (str): The Pydantic model type of the original message.
--   **`message_format`** (str, optional): The Pydantic model type (fully qualified name) of the incoming message payload this rule should match (e.g., `"rustic_ai.ui_protocol.types.TextFormat"`).
+-   **`message_format`** (str, optional): The Pydantic model type (fully qualified name) of the incoming message payload this rule should match (e.g., `"rustic_ai.core.ui_protocol.types.TextFormat"`).
 -   **`transformer`** (Dict, optional): Defines how to transform the incoming message payload before sending it to the destination.
-        -   `expression_type` (str): The type of expression language to use. Supported values: `JSONATA` and `CEL` (Common Expression Language).
-        -   `expression` (str): A JSONata or CEL expression to apply to the incoming message payload.
-        -   `output_format` (str): The Pydantic model type (fully qualified name) of the transformed payload (e.g., `"rustic_ai.agents.laira.research_manager.UserQuery"`).
+        -   `expression_type` (str): The type of expression language to use. Supported values: `jsonata` (the default) and `cel` (Common Expression Language).
+        -   `expression` (str): A JSONata or CEL expression to apply to the incoming message payload. It sees the payload's fields as variables, and must make an object.
+        -   `output_format` (str): The Pydantic model type (fully qualified name) of the transformed payload (e.g., `"rustic_ai.research_manager.agent.UserQuery"`).
         Example (CEL):
         ```json
         {
-            "expression_type": "CEL",
-            "expression": "payload.value > 10 ? 'high' : 'low'",
-            "output_format": "rustic_ai.agents.laira.research_manager.UserQuery"
+            "expression_type": "cel",
+            "expression": "{'query': value > 10 ? 'high' : 'low'}",
+            "output_format": "rustic_ai.research_manager.agent.UserQuery"
         }
         ```
-        Example (JSONATA):
+        Example (JSONata):
         ```json
         {
-            "expression_type": "JSONATA",
+            "expression_type": "jsonata",
             "expression": "{\"query\": text}",
-            "output_format": "rustic_ai.agents.laira.research_manager.UserQuery"
+            "output_format": "rustic_ai.research_manager.agent.UserQuery"
         }
         ```
 -   **`destination`** (Dict, optional): Specifies where the (transformed) message should be sent. If `null`, the message is typically sent back to the original sender or follows routing slip logic from the incoming message.
@@ -180,13 +180,13 @@ This rule takes a `TextFormat` message from a `UserProxyAgent`, transforms its `
 **JSONata Example:**
 ```json
 {
-    "agent_type": "rustic_ai.agents.utils.user_proxy_agent.UserProxyAgent",
+    "agent_type": "rustic_ai.core.agents.utils.user_proxy_agent.UserProxyAgent",
     "method_name": "unwrap_and_forward_message",
-    "message_format": "rustic_ai.ui_protocol.types.TextFormat",
+    "message_format": "rustic_ai.core.ui_protocol.types.TextFormat",
     "transformer": {
-        "expression_type": "JSONATA",
+        "expression_type": "jsonata",
         "expression": "{\"query\": text}",
-        "output_format": "rustic_ai.agents.laira.research_manager.UserQuery"
+        "output_format": "rustic_ai.research_manager.agent.UserQuery"
     },
     "destination": {
         "topics": "default_topic"
@@ -198,13 +198,13 @@ This rule takes a `TextFormat` message from a `UserProxyAgent`, transforms its `
 **CEL Example:**
 ```json
 {
-    "agent_type": "rustic_ai.agents.utils.user_proxy_agent.UserProxyAgent",
+    "agent_type": "rustic_ai.core.agents.utils.user_proxy_agent.UserProxyAgent",
     "method_name": "unwrap_and_forward_message",
-    "message_format": "rustic_ai.ui_protocol.types.TextFormat",
+    "message_format": "rustic_ai.core.ui_protocol.types.TextFormat",
     "transformer": {
-        "expression_type": "CEL",
-        "expression": "payload.text.size() > 0 ? {query: payload.text} : {query: \"empty\"}",
-        "output_format": "rustic_ai.agents.laira.research_manager.UserQuery"
+        "expression_type": "cel",
+        "expression": "{'query': text.size() > 0 ? text : 'empty'}",
+        "output_format": "rustic_ai.research_manager.agent.UserQuery"
     },
     "destination": {
         "topics": "default_topic"
@@ -228,11 +228,11 @@ Managing the lifecycle of a Guild involves defining its structure, instantiating
 ```python
     # Basic programmatic GuildSpec construction
     from rustic_ai.core.guild.builders import GuildBuilder, AgentBuilder, RouteBuilder
-    from rustic_ai.core.guild.dsl import GuildSpec, AgentSpec, RoutingSlip, RoutingRule
-    from rustic_ai.core.messaging.core.message import AgentTag
+    from rustic_ai.core.guild.dsl import GuildSpec, AgentSpec
+    from rustic_ai.core.messaging.core.message import AgentTag, RoutingRule, RoutingSlip
     # Assuming EchoAgent and UserProxyAgent are defined/imported
     # from rustic_ai.core.agents.testutils import EchoAgent
-    # from rustic_ai.core.agents.utils import UserProxyAgent 
+    # from rustic_ai.core.agents.utils.user_proxy_agent import UserProxyAgent
 
     # Define an AgentSpec
     echo_agent_spec = AgentBuilder(EchoAgent) \
@@ -245,7 +245,7 @@ Managing the lifecycle of a Guild involves defining its structure, instantiating
     # Define a Route
     route1 = RouteBuilder(from_agent=UserProxyAgent) \
         .from_method("unwrap_and_forward_message") \
-        .on_message_format("rustic_ai.ui_protocol.types.TextFormat") \
+        .on_message_format("rustic_ai.core.ui_protocol.types.TextFormat") \
         .set_destination_topics("echo_topic") \
         .set_route_times(1) \
         .build()
@@ -283,13 +283,13 @@ There are two main approaches to instantiate a `Guild` from a `GuildSpec` and la
         *   **Use Case:** Best suited for local development, running examples, and automated tests where immediate, self-contained execution is desired.
         ```python
         # Assuming guild_builder is configured as above
-        # development_guild = guild_builder.launch(org_id="myawesomeorgid")
+        # development_guild = guild_builder.launch(organization_id="myawesomeorgid")
         # print(f"Guild '{development_guild.name}' launched with {development_guild.get_agent_count()} agent(s).")
         # # ... interact with the guild ...
         # development_guild.shutdown()
         ```
 
-    *   **`guild_builder.bootstrap(metastore_database_url: str, org_id: str = "myawesomeorgid")` - For Production:**
+    *   **`guild_builder.bootstrap(metastore_database_url: str, organization_id: str)` - For Production:**
         *   **How it works:** This method is designed for more robust, production-like deployments.
             1. It also starts by creating a "shallow" `Guild` instance from the `GuildSpec`.
             2. However, instead of directly launching the agents from the `GuildSpec`, it instantiates and launches a special system agent called `GuildManagerAgent`.
@@ -300,7 +300,7 @@ There are two main approaches to instantiate a `Guild` from a `GuildSpec` and la
         ```python
         # Assuming guild_builder is configured as above
         # METASTORE_URL = "sqlite:///./rusticai_metastore.db" # Example
-        # production_guild = guild_builder.bootstrap(metastore_database_url=METASTORE_URL, org_id="myawesomeorgid")
+        # production_guild = guild_builder.bootstrap(metastore_database_url=METASTORE_URL, organization_id="myawesomeorgid")
         # print(f"Guild '{production_guild.name}' bootstrapped. GuildManagerAgent is running.")
         # # Agents defined in guild_spec will be launched by GuildManagerAgent
         # # ... (Guild operates, likely in a separate process or managed environment) ...
@@ -325,7 +325,7 @@ There are two main approaches to instantiate a `Guild` from a `GuildSpec` and la
 
 ## Guild Object API
 
-Once a `Guild` object is instantiated (e.g., via `GuildBuilder().launch(org_id="myawesomeorgid")` or `GuildBuilder().load()`), it provides several methods for interaction and introspection:
+Once a `Guild` object is instantiated (e.g., via `GuildBuilder().launch(organization_id="myawesomeorgid")` or `GuildBuilder().load()`), it provides several methods for interaction and introspection:
 
 -   `guild.id`, `guild.name`, `guild.description`: Access basic properties.
 -   `guild.register_agent(agent_spec: AgentSpec)`: Registers an agent spec with the guild. Does not run the agent.

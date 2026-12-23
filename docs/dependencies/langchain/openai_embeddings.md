@@ -12,7 +12,6 @@ The `OpenAIEmbeddingsResolver` provides access to OpenAI's embedding models for 
 
 - **High-Quality Embeddings**: Generate state-of-the-art text embeddings using OpenAI models
 - **Batch Processing**: Efficiently embed multiple texts in a single API call
-- **Dimensionality Control**: Specify the number of dimensions for embeddings
 - **Dynamic Sizing**: Automatically handle texts of different lengths
 - **API Key Management**: Flexible API key configuration
 
@@ -98,10 +97,10 @@ class EmbeddingAgent(Agent):
         texts = ctx.payload.texts
         
         # Generate embeddings for all texts
-        embedding_vectors = embeddings.embed_documents(texts)
+        embedding_vectors = embeddings.embed(texts)
         
         # Generate embedding for a single text
-        query_vector = embeddings.embed_query(ctx.payload.query)
+        [query_vector] = embeddings.embed([ctx.payload.query])
         
         # Calculate similarities
         similarities = []
@@ -124,12 +123,11 @@ class EmbeddingAgent(Agent):
 
 ## API Reference
 
-The `OpenAIEmbeddings` class provides these primary methods:
+The `OpenAIEmbeddings` class provides this method:
 
 | Method | Description |
 |--------|-------------|
-| `embed_documents(texts: List[str]) -> List[List[float]]` | Generate embeddings for multiple texts |
-| `embed_query(text: str) -> List[float]` | Generate an embedding for a single text |
+| `embed(text: List[str]) -> List[List[float]]` | Generate an embedding for each text |
 
 ## Supported Models
 
@@ -157,10 +155,10 @@ def semantic_search(self, ctx: agent.ProcessContext, embeddings: OpenAIEmbedding
     documents = self._get_documents()  # Method to retrieve documents
     
     # Embed the query
-    query_embedding = embeddings.embed_query(query)
+    [query_embedding] = embeddings.embed([query])
     
     # Embed all documents (in a real implementation, you'd likely cache these)
-    document_embeddings = embeddings.embed_documents([doc["text"] for doc in documents])
+    document_embeddings = embeddings.embed([doc["text"] for doc in documents])
     
     # Calculate similarity scores
     search_results = []
@@ -192,12 +190,12 @@ def semantic_search(self, ctx: agent.ProcessContext, embeddings: OpenAIEmbedding
 OpenAIEmbeddings works seamlessly with vector databases:
 
 ```python
-@agent.processor(clz=PopulateVectorDBRequest, depends_on=["embeddings", "vectorstore"])
-def populate_vector_db(self, ctx: agent.ProcessContext, embeddings: OpenAIEmbeddings, vectorstore: VectorStore):
+@agent.processor(clz=PopulateVectorDBRequest, depends_on=["vectorstore"])
+def populate_vector_db(self, ctx: agent.ProcessContext, vectorstore: VectorStore):
     documents = [
         Document(
             id=f"doc{i}",
-            text=text,
+            content=text,
             metadata={"source": "example"}
         )
         for i, text in enumerate(ctx.payload.documents)
@@ -216,9 +214,8 @@ def populate_vector_db(self, ctx: agent.ProcessContext, embeddings: OpenAIEmbedd
 
 To authenticate with OpenAI, you can:
 
-1. Pass the API key directly in the resolver properties
+1. Pass the API key in the resolver's `model_conf`, as `openai_api_key`
 2. Set the `OPENAI_API_KEY` environment variable
-3. Use a secure secret manager via the `EnvSecretProviderDependencyResolver`
 
 For security best practices, avoid hardcoding API keys and use environment variables or a secret management service.
 

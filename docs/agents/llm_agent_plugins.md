@@ -42,7 +42,7 @@ class LoggingPreprocessor(RequestPreprocessor):
     depends_on: List[str] = ["logger"]
 
     def preprocess(self, agent, ctx, request: ChatCompletionRequest, llm):
-        logger = self.get_dep(agent, "logger")
+        logger = self.get_dep(agent, "logger", agent.get_organization(), agent.guild_id, agent.id)
         logger.info(f"Processing request with {len(request.messages)} messages")
         return request
 ```
@@ -64,11 +64,11 @@ class AuditWrapper(LLMCallWrapper):
     depends_on: List[str] = ["audit_log"]
 
     def preprocess(self, agent, ctx, request, llm):
-        self.get_dep(agent, "audit_log").log_request(request)
+        self.get_dep(agent, "audit_log", agent.get_organization(), agent.guild_id, agent.id).log_request(request)
         return request
 
     def postprocess(self, agent, ctx, final_prompt, llm_response, llm):
-        self.get_dep(agent, "audit_log").log_response(llm_response)
+        self.get_dep(agent, "audit_log", agent.get_organization(), agent.guild_id, agent.id).log_response(llm_response)
         return None  # No additional messages to send
 ```
 
@@ -89,7 +89,7 @@ class MetricsPostprocessor(ResponsePostprocessor):
     depends_on: List[str] = ["metrics"]
 
     def postprocess(self, agent, ctx, final_prompt, llm_response, llm):
-        metrics = self.get_dep(agent, "metrics")
+        metrics = self.get_dep(agent, "metrics", agent.get_organization(), agent.guild_id, agent.id)
         metrics.record_tokens(llm_response.usage.total_tokens)
         return None  # No additional messages
 ```
@@ -194,37 +194,37 @@ Declare dependencies using the `depends_on` field:
 
 ```python
 class MyPlugin(LLMCallWrapper):
-    depends_on: List[str] = ["logger", "config:guild"]
+    depends_on: List[str] = ["logger", "config"]
 ```
 
 ### Resolving Dependencies
 
-Use `self.get_dep(agent, name)` to retrieve resolved dependencies:
+Use `self.get_dep(agent, name, org_id, guild_id, agent_id)` to retrieve resolved dependencies:
 
 ```python
 def preprocess(self, agent, ctx, request, llm):
-    logger = self.get_dep(agent, "logger")
-    config = self.get_dep(agent, "config:guild")
+    logger = self.get_dep(agent, "logger", agent.get_organization(), agent.guild_id, agent.id)
+    config = self.get_dep(agent, "config", agent.get_organization(), agent.guild_id)  # Guild-scoped
     logger.info(f"Using config: {config.name}")
     return request
 ```
 
 ### Dependency Scoping
 
-Dependencies can be scoped at different levels:
+The IDs you pass to `get_dep` set the scope. The name is always the plain key, without a `:guild` or `:org` suffix:
 
-| Scope | Syntax | Description |
-|-------|--------|-------------|
-| Agent | `"name"` | Per-agent instance |
-| Guild | `"name:guild"` | Shared across agents in guild |
-| Organization | `"name:org"` | Shared across guilds in org |
+| Scope | IDs to pass | Resolved for |
+|-------|-------------|-------------|
+| Agent | `org_id, guild_id, agent_id` | The agent |
+| Guild | `org_id, guild_id` | The guild |
+| Organization | `org_id` | The organization |
 
 ### Agent Configuration
 
 Dependencies must be:
 
 1. Defined in the guild or agent `dependency_map`
-2. Listed in the agent's `additional_dependencies` (for guild/org scoped deps)
+2. Listed in the agent's `additional_dependencies`, unless the agent already uses them itself (as `LLMAgent` does `llm`)
 
 ```yaml
 # Guild-level dependency
@@ -233,20 +233,19 @@ dependency_map:
     class_name: mypackage.resolvers.AuditLogResolver
     properties:
       log_level: INFO
-    scope: guild
 
 # Agent spec
 agents:
   - id: my_agent
     class_name: rustic_ai.llm_agent.LLMAgent
     additional_dependencies:
-      - audit_log:guild
+      - audit_log
     properties:
       model: gpt-4
       llm_request_wrappers:
         - kind: mypackage.plugins.AuditWrapper
           depends_on:
-            - audit_log:guild
+            - audit_log
 ```
 
 ## Creating Custom Plugins
@@ -281,7 +280,7 @@ class MyCustomWrapper(LLMCallWrapper):
 
     def preprocess(self, agent, ctx, request, llm):
         """Modify request before LLM call."""
-        service = self.get_dep(agent, "my_service")
+        service = self.get_dep(agent, "my_service", agent.get_organization(), agent.guild_id, agent.id)
         # ... modification logic
         return request
 
@@ -299,7 +298,7 @@ llm_request_wrappers:
     my_setting: custom_value
     threshold: 200
     depends_on:
-      - my_service:guild
+      - my_service
 ```
 
 ## Built-in Plugins

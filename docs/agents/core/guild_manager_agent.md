@@ -8,178 +8,88 @@ This agent acts as a central coordinator for a Rustic AI guild, providing admini
 
 ## When to Use
 
-The `GuildManagerAgent` is automatically added to every guild by default and should not typically be manually added. It's used internally by the guild system to:
+A guild started with `GuildBuilder.bootstrap` gets a `GuildManagerAgent` automatically; don't add one yourself. A guild started with `GuildBuilder.launch` has none. The manager:
 
-- Manage agent lifecycle (creation, deletion)
-- Maintain guild-level state
-- Respond to system events
-- Monitor guild health
-- Provide guild introspection capabilities
+- Launches the guild's agents, and adds and removes agents on request
+- Adds and removes routing rules on request
+- Holds the state of the guild and its agents
+- Tracks and reports the agents' health and activity
+- Answers questions about the guild's agents
 
 ## Configuration
 
-The `GuildManagerAgent` is configured through the `GuildManagerAgentProps` class, which has these properties:
+`bootstrap` sets the manager's properties, from its own arguments:
 
 ```python
 class GuildManagerAgentProps(BaseAgentProps):
-    guild_id: str  # ID of the guild this agent manages
-    enable_agent_management: bool = True  # Whether agent lifecycle management is enabled
-    auto_restart_agents: bool = False  # Whether to auto-restart failed agents
-    health_check_interval: Optional[int] = None  # Seconds between health checks
+    database_url: str  # The metastore the guild is stored in
+    organization_id: str  # The organization the guild runs for
 ```
+
+There is no way to replace the manager or to give it other properties.
 
 ## Message Types
 
-### Input Messages
+Send requests to the `system_topic` (`GuildTopics.SYSTEM_TOPIC`). The manager doesn't listen to the default topic. The models are in `rustic_ai.core.agents.system.models`.
 
-#### UserAgentCreationRequest
+| Request | Fields | Response |
+|---------|--------|----------|
+| `AgentLaunchRequest` | `agent_spec`, `dependency_selections` | `AgentLaunchResponse` |
+| `RemoveAgentRequest` | `agent_id` | `AgentRemovalResponse` |
+| `AgentListRequest` | `guild_id` | `AgentListResponse` |
+| `RunningAgentListRequest` | `guild_id` | `AgentListResponse` |
+| `AgentGetRequest` | `guild_id`, `agent_id` | `AgentInfoResponse` |
+| `UserAgentCreationRequest` | `user_id`, `user_name` | `UserAgentCreationResponse` |
+| `UserAgentGetRequest` | `user_id` | `AgentInfoResponse` |
+| `AddRoutingRuleRequest` | `routing_rule` | `RoutingRuleUpdateResponse` |
+| `RemoveRoutingRuleRequest` | `rule_hashid` | `RoutingRuleUpdateResponse` |
+| `StopGuildRequest` | `guild_id`, `user_id` | `StopGuildResponse` |
 
-A request to create a new user agent:
+A request for an unknown guild, agent or user gets a `BadInputResponse`. A second proxy for a user whose proxy is running gets a `ConflictResponse`. Removing an unknown agent or rule, or a user proxy that can't start, gets an `ErrorMessage`.
 
-```python
-class UserAgentCreationRequest(BaseModel):
-    user_id: str  # ID of the user to create an agent for
-    default_target: Optional[str] = None  # Default target agent for user messages
-```
-
-#### GuildStateRequest
-
-A request for the current state of the guild:
-
-```python
-class GuildStateRequest(BaseModel):
-    include_agents: bool = True  # Whether to include agent information
-    include_topics: bool = True  # Whether to include topic information
-```
-
-#### AgentLifecycleRequest
-
-A request to manage agent lifecycle:
-
-```python
-class AgentLifecycleRequest(BaseModel):
-    operation: AgentLifecycleOperation  # Operation to perform (CREATE, DELETE, RESTART)
-    agent_spec: Optional[AgentSpec] = None  # Agent specification for creation
-    agent_id: Optional[str] = None  # Agent ID for operations on existing agents
-```
-
-### Output Messages
-
-#### UserAgentCreationResponse
-
-Response to a user agent creation request:
-
-```python
-class UserAgentCreationResponse(BaseModel):
-    status: ResponseStatus  # Status of the operation
-    user_id: str  # ID of the user
-    agent_id: Optional[str] = None  # ID of the created agent
-    message: Optional[str] = None  # Additional information
-```
-
-#### GuildStateResponse
-
-Response with guild state information:
-
-```python
-class GuildStateResponse(BaseModel):
-    guild_id: str  # ID of the guild
-    agents: Optional[List[AgentInfo]] = None  # Information about guild agents
-    topics: Optional[List[str]] = None  # Topics in the guild
-```
-
-#### AgentLifecycleResponse
-
-Response to an agent lifecycle request:
-
-```python
-class AgentLifecycleResponse(BaseModel):
-    operation: AgentLifecycleOperation  # The operation that was performed
-    status: ResponseStatus  # Status of the operation
-    agent_id: Optional[str] = None  # ID of the affected agent
-    message: Optional[str] = None  # Additional information
-```
+The manager also handles state requests on the `state_topic` (see [State Management](../../core/state_management.md)) and health checks on the `heartbeat` topic.
 
 ## Behavior
 
 ### Agent Management
 
-1. The agent receives agent lifecycle requests (create, delete, restart)
-2. It validates the request against guild policies
-3. It performs the requested operation
-4. It returns a response indicating success or failure
+1. The manager receives a request to launch or remove an agent
+2. It launches or stops the agent, and updates the guild in the metastore
+3. It sends the response. For a launch, that means the launch was requested, not that the agent is ready
+4. It announces the changed guild to all agents with a `GuildUpdatedAnnouncement`
 
 ### User Agent Creation
 
-1. The agent receives a request to create a user proxy agent
-2. It generates a unique ID for the new agent
-3. It creates and launches a UserProxyAgent with the specified parameters
-4. It returns the ID of the created agent
-
-### Guild State Reporting
-
-1. The agent receives a guild state request
-2. It collects information about the guild's agents and topics
-3. It returns the compiled information in a structured format
+1. The manager receives a request to create a user's proxy agent
+2. It launches a `UserProxyAgent` for the user, or relaunches one that isn't running
+3. It returns the proxy's ID and the topic to send the user's messages to
 
 ### Health Monitoring
 
-1. Periodically (if configured), the agent performs health checks on all agents
-2. Agents that fail health checks may be restarted (if auto_restart is enabled)
-3. Health status is published to the guild
+1. Every 60 seconds the manager asks all agents for a heartbeat
+2. It records each agent's health in the guild's state, and publishes a report on the `guild_status_topic` when it changes
+3. It doesn't restart failed agents by itself. A `RetryAgentLaunchRequest` (in `rustic_ai.core.agents.system.launch`) relaunches them
 
 ## Sample Usage
 
-Since the `GuildManagerAgent` is automatically included in guilds, you typically interact with it through messages:
+This test asks the manager which agents the guild has. `run_guild` starts the guild with a manager:
 
 ```python
-from rustic_ai.core.agents.system.models import UserAgentCreationRequest
-
-# Create a request to create a user proxy agent
-request = UserAgentCreationRequest(
-    user_id="user-123",
-    default_target="llm_agent"
-)
-
-# Send to the guild manager agent
-client.publish(
-    "default_topic", 
-    request, 
-    recipient=GuildTopics.GUILD_MANAGER
-)
-```
-
-## Customizing the Guild Manager
-
-If you need to customize the GuildManagerAgent, you can replace the default instance when creating a guild:
-
-```python
+from rustic_ai.core.agents.system.models import AgentListRequest, AgentListResponse
+from rustic_ai.core.agents.testutils import EchoAgent
 from rustic_ai.core.guild.builders import AgentBuilder, GuildBuilder
-from rustic_ai.core.agents.system.guild_manager_agent import GuildManagerAgent, GuildManagerAgentProps
+from rustic_ai.core.guild.dsl import GuildTopics
+from rustic_ai.testing.guild import run_guild
 
-# Create a custom guild manager specification
-custom_manager_spec = (
-    AgentBuilder(GuildManagerAgent)
-    .set_id(GuildTopics.GUILD_MANAGER)
-    .set_name("Custom Guild Manager")
-    .set_description("Guild manager with custom configuration")
-    .set_properties(
-        GuildManagerAgentProps(
-            guild_id="my_guild",
-            enable_agent_management=True,
-            auto_restart_agents=True,
-            health_check_interval=60  # Check health every minute
-        )
-    )
-    .build_spec()
-)
+echo = AgentBuilder(EchoAgent).set_id("echo").set_name("Echo").set_description("Repeats messages").build_spec()
+builder = GuildBuilder("my_guild", "My Guild", "A guild with a manager").add_agent_spec(echo)
 
-# Create a guild with the custom manager
-guild = (
-    GuildBuilder("my_guild", "My Guild", "A guild with custom manager")
-    .set_guild_manager_spec(custom_manager_spec)
-    .launch(org_id="myawesomeorgid")
-)
+with run_guild(builder, listen_to=[GuildTopics.SYSTEM_TOPIC]) as guild:
+    guild.publish(GuildTopics.SYSTEM_TOPIC, AgentListRequest(guild_id=guild.id))
+    [answer] = guild.wait_for(AgentListResponse, topic=GuildTopics.SYSTEM_TOPIC)
+
+agents = AgentListResponse.model_validate(answer.payload).agents
+assert "echo" in [agent.id for agent in agents]
 ```
 
 ## Security Considerations
@@ -187,13 +97,11 @@ guild = (
 The `GuildManagerAgent` has privileged access to guild operations. In production environments:
 
 1. Ensure that access to the guild manager is properly authenticated
-2. Restrict which agents can send lifecycle management requests
-3. Consider disabling agent management if not needed
-4. Monitor guild manager activity for security events
+2. Restrict which agents can send to the `system_topic`
+3. Monitor guild manager activity for security events
 
 ## Notes and Limitations
 
-- The GuildManagerAgent is essential for guild operation and should not be removed
+- A bootstrapped guild can't launch its agents or keep state without its manager, so don't remove it
 - Direct agent manipulation outside the guild manager may cause inconsistencies
-- For production systems, consider how agent lifecycles intersect with your application's security model
-- The default GuildManagerAgent does not persist agent configurations across restarts 
+- Agents and routes added through the manager are stored in the metastore, so they are there when the guild is bootstrapped from it again

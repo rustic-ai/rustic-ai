@@ -40,6 +40,7 @@ from rustic_ai.core.guild import Agent, agent
 from rustic_ai.core.guild.dsl import AgentSpec, BaseAgentProps
 from rustic_ai.core.guild.builders import AgentBuilder
 from rustic_ai.core.messaging.core.message import Message, AgentTag
+from rustic_ai.core.utils.basic_class_utils import get_qualified_class_name
 from rustic_ai.core.utils.priority import Priority
 from rustic_ai.core.utils.gemstone_id import GemstoneGenerator
 from rustic_ai.testing.helpers import wrap_agent_for_testing
@@ -53,9 +54,6 @@ class GreetResponse(BaseModel):
 
 # Define the agent to test
 class GreeterAgent(Agent[BaseAgentProps]):
-    def __init__(self, agent_spec: AgentSpec[BaseAgentProps]):
-        super().__init__(agent_spec)
-    
     @agent.processor(clz=GreetRequest)
     def greet(self, ctx: agent.ProcessContext[GreetRequest]):
         name = ctx.payload.name
@@ -67,12 +65,13 @@ def greeter_agent():
     # Create the agent instance
     agent_spec = AgentBuilder(GreeterAgent)\
         .set_name("TestGreeter")\
+        .set_description("A greeter to test")\
         .build_spec()
     
     # Set up for testing
     test_agent, results = wrap_agent_for_testing(agent_spec)
     
-    return test_agent, results, id_generator
+    return test_agent, results, GemstoneGenerator(machine_id=1)
 
 # Test function
 def test_greeter_agent(greeter_agent):
@@ -84,7 +83,7 @@ def test_greeter_agent(greeter_agent):
         topics=["test_topic"],
         sender=AgentTag(id="test_sender", name="Test User"),
         payload=GreetRequest(name="Alice").model_dump(),
-        format=GreetRequest.model_json_schema()["$id"],
+        format=get_qualified_class_name(GreetRequest),
     )
     
     # Deliver message to the agent
@@ -118,27 +117,28 @@ class MockDatabaseService:
 
 # Mock database resolver
 class MockDatabaseResolver(DependencyResolver):
-    def resolve(self, guild_id, agent_id=None):
+    def resolve(self, org_id, guild_id, agent_id):
         return MockDatabaseService()
 
 # Test for an agent with dependencies
 def test_agent_with_database():
-    # Create the agent instance
-    agent = AgentBuilder(DatabaseAgent)\
+    # Create the agent's specification
+    agent_spec = AgentBuilder(DatabaseAgent)\
         .set_name("TestDatabaseAgent")\
+        .set_description("A database agent to test")\
         .build_spec()
     
     # Set up testing with mock dependencies
     dependencies = {
         "database": DependencySpec(
-            class_name="__main__.MockDatabaseResolver",
+            class_name=MockDatabaseResolver.get_qualified_class_name(),
             properties={}
         )
     }
     
     test_agent, results = wrap_agent_for_testing(
-        agent,
-        dependencies=dependencies
+        agent_spec,
+        dependency_map=dependencies
     )
     
     # Create and send test messages...
@@ -147,52 +147,40 @@ def test_agent_with_database():
 
 ## Testing Stateful Agents
 
-When testing agents that maintain state, you need to consider how state updates are processed:
+The guild manager keeps the state, and `wrap_agent_for_testing` has none: an agent's updates have no effect there. Run the agent in a guild instead, with `run_guild` (see [below](#integration-testing-with-multiple-agents)):
 
 ```python
+from rustic_ai.core.guild.builders import GuildBuilder
+from rustic_ai.testing.guild import run_guild
+
 def test_stateful_counter_agent():
-    # Create and wrap the agent for testing
-    agent = AgentBuilder(CounterAgent)\
+    counter_spec = AgentBuilder(CounterAgent)\
+        .set_id("counter")\
         .set_name("TestCounter")\
+        .set_description("A counter to test")\
         .build_spec()
+    guild_builder = GuildBuilder("counter_guild", "Counter Guild", "Tests the counter")\
+        .add_agent_spec(counter_spec)
     
-    test_agent, results = wrap_agent_for_testing(agent)
-    
-    # The agent's _state is directly accessible in tests
-    assert test_agent._state.get("count", 0) == 0
-    
-    # Send increment message
-    msg = Message(
-        id_obj=id_generator.get_id(Priority.NORMAL),
-        topics=["test_topic"],
-        sender=AgentTag(id="test_sender", name="Test User"),
-        payload=IncrementRequest(amount=5).model_dump(),
-        format=IncrementRequest.model_json_schema()["$id"],
-    )
-    
-    test_agent._on_message(msg)
-    
-    # In testing, StateRefresherMixin will update _state directly
-    # So we can check it after processing
-    assert test_agent._state.get("count", 0) == 5
-    
-    # Also verify the response message
-    assert len(results) == 1
-    response = CounterResponse.model_validate(results[0].payload)
-    assert response.count == 5
+    # The agent answers on the default topic, so listen to it
+    with run_guild(guild_builder, listen_to=["default_topic"]) as guild:
+        guild.send(IncrementRequest(amount=5))
+        
+        # Verify the response message
+        [response] = guild.wait_for(CounterResponse, topic="default_topic")
+        assert response.payload["count"] == 5
+        
+        # The state is updated after the manager answers, so wait for it
+        counter = guild.agent("counter")
+        guild.wait_until(lambda: counter.get_agent_state().get("count") == 5)
 ```
 
 ## Testing Asynchronous Handlers
 
-If your agent has asynchronous handlers, you'll need to use pytest-asyncio:
+Asynchronous handlers need nothing special. `_on_message` returns when the handler is done, so the results are there:
 
 ```python
-import pytest
-import asyncio
-
-# Decorate the test function with pytest.mark.asyncio
-@pytest.mark.asyncio
-async def test_async_agent():
+def test_async_agent():
     # Set up agent for testing
     agent, results, id_generator = setup_async_agent_for_testing()
     
@@ -200,60 +188,42 @@ async def test_async_agent():
     test_message = create_test_message(id_generator)
     agent._on_message(test_message)
     
-    # Allow time for async operations to complete
-    await asyncio.sleep(0.1)
-    
-    # Now check the results
+    # Check the results
     assert len(results) == 1
     # ... more assertions ...
 ```
 
 ## Integration Testing with Multiple Agents
 
-To test interactions between multiple agents, you can set up a test guild:
+To test agents together, run their guild with `run_guild` and talk to it as its user does. It starts the guild with its manager and routes, as in production, and stops it at the end:
 
 ```python
-@pytest.fixture
-def test_guild():
-    # Create a test guild with required agents
-    guild = GuildBuilder("test_guild", "Test Guild", "Guild for testing")\
-        .launch(add_probe=True)
-    
-    # Create and launch test agents
-    agent1_spec = AgentBuilder(Agent1Class)\
-        .set_name("Agent1")\
-        .build_spec()
-    
-    agent2_spec = AgentBuilder(Agent2Class)\
-        .set_name("Agent2")\
-        .build_spec()
-    
-    guild.launch_agent(agent1_spec)
-    guild.launch_agent(agent2_spec)
-    
-    # Return the guild and its probe agent
-    probe_agent: ProbeAgent = guild._add_local_agent(probe_spec)  # type: ignore
-    yield guild, probe_agent
-    
-    # Cleanup after tests
-    guild.shutdown()
+from rustic_ai.core.guild.builders import GuildBuilder
+from rustic_ai.testing.guild import run_guild
 
-def test_agent_interaction(test_guild):
-    guild, probe_agent = test_guild
-    
-    # Send a message that should trigger a chain of agent interactions
-    probe_agent.publish("default_topic", StartMessage(data="test"))
-    
-    # Allow time for message processing
-    time.sleep(0.5)
-    
-    # Get messages captured by the probe
-    messages = probe_agent.get_messages()
-    
-    # Verify the expected interaction happened
-    assert len(messages) >= 2
-    # ... detailed assertions about the messages ...
+def test_agent_interaction():
+    with run_guild(GuildBuilder.from_yaml_file("guild.yaml")) as guild:
+        # Send a message to the chat. Text goes as the ChatCompletionRequest that a chat sends.
+        guild.send(StartMessage(data="test"))
+
+        # Wait for the answer, instead of sleeping. If it doesn't come, the test fails with what did.
+        [answer] = guild.wait_for(FinalResult)
+        assert answer.payload["status"] == "done"
+
+        # No agent failed on the way
+        assert guild.errors() == []
 ```
+
+`guild` also has:
+
+- `messages(format)`: what the chat got so far
+- `publish(topic, message)`: sends a message straight to a topic, to test one part of the guild
+- `agent(agent_id)`: a running agent, to look at its state
+- `wait_until(condition)`: waits for anything else
+
+To read other topics, name them: `run_guild(guild, listen_to=["work"])`, then `guild.messages(topic="work")`.
+
+`run_guild` needs the agents to run in the test's own process, as they do with the default execution engine.
 
 ## Using Mocks for External Services
 
@@ -285,29 +255,34 @@ def test_agent_with_external_service():
 
 ## Testing Error Handling
 
-It's important to test how your agents handle errors:
+It's important to test how your agents handle errors. When a handler raises an exception, the agent sends an `ErrorMessage`:
 
 ```python
+from rustic_ai.core.agents.commons.message_formats import ErrorMessage
+
 def test_agent_error_handling():
     agent, results, id_generator = setup_agent_for_testing()
     
     # Send a message that should trigger an error
-    error_message = Message(
+    bad_message = Message(
         id_obj=id_generator.get_id(Priority.NORMAL),
         topics=["test_topic"],
         sender=AgentTag(id="test_sender", name="Test User"),
-        payload=InvalidRequest().model_dump(),
-        format=InvalidRequest.model_json_schema()["$id"],
+        payload=InvalidRequest(amount=-1).model_dump(),
+        format=get_qualified_class_name(InvalidRequest),
     )
     
     # The agent should handle the error and send an error message
-    agent._on_message(error_message)
+    agent._on_message(bad_message)
     
     # Verify error response
     assert len(results) == 1
     assert results[0].is_error_message
-    assert "error" in results[0].payload
+    error = ErrorMessage.model_validate(results[0].payload)
+    assert error.error_type == "UNHANDLED_EXCEPTION"
 ```
+
+An agent can also send an error of its own, with `ctx.send_error`. See the [complete test suite](#example-a-complete-test-suite).
 
 ## Performance Testing
 
@@ -343,7 +318,7 @@ When tests fail, here are some debugging strategies:
 
 2. **Inspect Test Messages**: Print the contents of `results` to see what messages the agent is actually sending.
 
-3. **Check State**: For stateful agents, examine `_state` during test execution to verify it's being updated correctly.
+3. **Check State**: For stateful agents in a guild, look at `guild.agent(agent_id).get_agent_state()` to verify it's being updated correctly.
 
 4. **Step Through Execution**: Use a debugger to step through the agent's message processing flow.
 
@@ -378,6 +353,7 @@ from rustic_ai.core.guild import Agent, agent
 from rustic_ai.core.guild.dsl import AgentSpec, BaseAgentProps
 from rustic_ai.core.guild.builders import AgentBuilder
 from rustic_ai.core.messaging.core.message import Message, AgentTag
+from rustic_ai.core.utils.basic_class_utils import get_qualified_class_name
 from rustic_ai.core.utils.priority import Priority
 from rustic_ai.core.utils.gemstone_id import GemstoneGenerator
 from rustic_ai.testing.helpers import wrap_agent_for_testing
@@ -392,11 +368,11 @@ class CalculationResponse(BaseModel):
     result: float
     operation: str
 
+class CalculationError(BaseModel):
+    error: str
+
 # Agent implementation
 class CalculatorAgent(Agent[BaseAgentProps]):
-    def __init__(self, agent_spec: AgentSpec[BaseAgentProps]):
-        super().__init__(agent_spec)
-    
     @agent.processor(clz=CalculationRequest)
     def calculate(self, ctx: agent.ProcessContext[CalculationRequest]):
         req = ctx.payload
@@ -410,11 +386,11 @@ class CalculatorAgent(Agent[BaseAgentProps]):
             result = req.a * req.b
         elif req.operation == "divide":
             if req.b == 0:
-                ctx.send_error({"error": "Division by zero"})
+                ctx.send_error(CalculationError(error="Division by zero"))
                 return
             result = req.a / req.b
         else:
-            ctx.send_error({"error": f"Unknown operation: {req.operation}"})
+            ctx.send_error(CalculationError(error=f"Unknown operation: {req.operation}"))
             return
         
         ctx.send(CalculationResponse(
@@ -425,15 +401,16 @@ class CalculatorAgent(Agent[BaseAgentProps]):
 # Test fixtures
 @pytest.fixture
 def calculator_setup():
-    # Create agent
-    agent = AgentBuilder(CalculatorAgent)\
+    # Create the agent's specification
+    agent_spec = AgentBuilder(CalculatorAgent)\
         .set_name("TestCalculator")\
+        .set_description("A calculator to test")\
         .build_spec()
     
     # Wrap for testing
-    test_agent, results = wrap_agent_for_testing(agent)
+    test_agent, results = wrap_agent_for_testing(agent_spec)
     
-    return test_agent, results, id_generator
+    return test_agent, results, GemstoneGenerator(machine_id=1)
 
 # Helper function to create test messages
 def create_calc_message(id_generator, operation, a, b):
@@ -442,7 +419,7 @@ def create_calc_message(id_generator, operation, a, b):
         topics=["test_topic"],
         sender=AgentTag(id="test_sender", name="Test User"),
         payload=CalculationRequest(operation=operation, a=a, b=b).model_dump(),
-        format=CalculationRequest.model_json_schema()["$id"],
+        format=get_qualified_class_name(CalculationRequest),
     )
 
 # Test functions

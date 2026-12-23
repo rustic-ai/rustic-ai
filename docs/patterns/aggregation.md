@@ -37,8 +37,8 @@ flowchart LR
 |-----------|-------|---------|
 | Scatter Agent | `BasicWiringAgent` | Routes request to multiple destinations |
 | Aggregator | `AggregatingAgent` | Collects and correlates responses |
-| Collector | `DictCollector`, `ListCollector` | Deduplication strategy |
-| Aggregation Strategy | `CountingAggregator`, `TimeoutAggregator` | Completion criteria |
+| Collector | `DictCollector`, `ListCollector`, `TypeCollector` | Deduplication strategy |
+| Aggregation Strategy | `CountingAggregator`, `JsonataAggregator`, `FormatCountAggregator` | Completion criteria |
 
 ### Implementation
 
@@ -165,6 +165,7 @@ guild = (
 | `correlation_id_path` | `str` | JSONPath to correlation ID |
 | `collector` | `Collector` | Deduplication strategy |
 | `aggregator` | `Aggregator` | Completion strategy |
+| `deadline_seconds` | `float` | How long to wait for the rest of a request's results. Off by default |
 
 **Correlation Location:**
 
@@ -174,8 +175,8 @@ from rustic_ai.core.agents.eip.aggregating_agent import CorrelationLocation
 # Extract from payload
 CorrelationLocation.PAYLOAD  # Uses correlation_id_path
 
-# Extract from message metadata
-CorrelationLocation.MESSAGE  # Uses in_response_to or thread
+# Extract from the session state
+CorrelationLocation.SESSION  # Uses correlation_id_path
 ```
 
 **Collectors:**
@@ -184,8 +185,11 @@ CorrelationLocation.MESSAGE  # Uses in_response_to or thread
 # Deduplicate by a key field (dict-based)
 DictCollector(key_field="analysis_type")
 
-# Keep all responses (list-based)
+# Keep all responses, in the order they arrive (the default)
 ListCollector()
+
+# Keep all responses, grouped by message format
+TypeCollector()
 ```
 
 **Aggregation Strategies:**
@@ -194,9 +198,29 @@ ListCollector()
 # Wait for exact count
 CountingAggregator(count=3)
 
-# Wait for timeout (future)
-TimeoutAggregator(timeout_ms=5000)
+# Wait for a JSONata condition
+JsonataAggregator(expression="count >= 2")
+
+# Wait for a number of messages of each format
+FormatCountAggregator(formats=[FormatWithCount(format="mypackage.AnalysisResult", count=3)])
 ```
+
+**Deadline:**
+
+Without a deadline, a request waits until its condition is met, however long that takes. With `deadline_seconds`, the
+clock starts at the request's first result. When it passes, the agent sends the results it has with `complete` set to
+false, and drops any that come later. A route or an agent decides what to do with an incomplete result:
+
+```yaml
+- agent: {name: Result Aggregator}
+  transformer:
+    style: content_based_router
+    handler: '{"topics": payload.complete ? "report" : "retry"}'
+```
+
+The deadline survives a restart if the guild's state manager keeps its data. A request that was open before the restart
+waits at least five seconds after it, for results that queued up meanwhile. If no result arrives at all, the agent
+never learns of the request, so no clock starts.
 
 ### Aggregated Output
 
@@ -205,7 +229,8 @@ The `AggregatingAgent` emits `AggregatedMessages`:
 ```python
 class AggregatedMessages(BaseModel):
     correlation_id: str
-    messages: List[dict]  # Collected message payloads
+    messages: List[PayloadWithFormat]  # Each message's type (its format), data and sender
+    complete: bool = True  # False when the deadline passed first
 ```
 
 ### YAML Configuration
@@ -228,11 +253,12 @@ agents:
       correlation_location: payload
       correlation_id_path: correlation_id
       collector:
-        type: dict
+        collector_type: dict
         key_field: analysis_type
       aggregator:
-        type: counting
+        aggregation_check: count
         count: 3
+      deadline_seconds: 60
 
 routes:
   steps:
@@ -371,7 +397,7 @@ FixedFormatSelector(
 # Each output can have different format
 ListFormatSelector(
     strategy="list",
-    formats=["mypackage.TypeA", "mypackage.TypeB"]
+    format_list=["mypackage.TypeA", "mypackage.TypeB"]
 )
 ```
 

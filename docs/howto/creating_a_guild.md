@@ -29,7 +29,8 @@ Before coding, it's helpful to plan your multi-agent system:
 For this example, we'll create a simple system with:
 - A `GreeterAgent` that responds to greeting requests
 - A `ProcessorAgent` that processes data
-- A `ProbeAgent` for monitoring message traffic
+
+We'll talk to them as a user of the guild, with `run_guild` from the `rusticai-testing` package.
 
 ## Step 2: Define Message Models
 
@@ -72,8 +73,7 @@ import time
 class GreeterAgent(Agent[BaseAgentProps]):
     """An agent that responds to greeting requests."""
 
-    def __init__(self, agent_spec: AgentSpec[BaseAgentProps]):
-        super().__init__(agent_spec)
+    def __init__(self):
         print(f"GreeterAgent initialized with ID: {self.id}")
 
     @agent.processor(clz=GreetRequest)
@@ -94,8 +94,7 @@ class GreeterAgent(Agent[BaseAgentProps]):
 class ProcessorAgent(Agent[BaseAgentProps]):
     """An agent that processes data requests."""
 
-    def __init__(self, agent_spec: AgentSpec[BaseAgentProps]):
-        super().__init__(agent_spec)
+    def __init__(self):
         print(f"ProcessorAgent initialized with ID: {self.id}")
 
     @agent.processor(clz=ProcessRequest)
@@ -135,83 +134,67 @@ class ProcessorAgent(Agent[BaseAgentProps]):
 Now, let's create a guild and add our agents to it:
 
 ```python
-import asyncio
 from rustic_ai.core.guild.builders import AgentBuilder, GuildBuilder
-from rustic_ai.core.agents.testutils.probe_agent import ProbeAgent
 
-async def main():
-    # Create and launch a guild
-    guild = GuildBuilder("demo_guild", "Demo Guild", "A demonstration guild with multiple agents") \
-        .launch(organization_id="myawesomeorgid", add_probe=True)  # The add_probe=True adds a ProbeAgent for monitoring
+# Create agent specs
+greeter_agent_spec = AgentBuilder(GreeterAgent) \
+    .set_name("Greeter") \
+    .set_description("An agent that responds to greeting requests") \
+    .build_spec()
 
-    # Get the probe agent for monitoring messages
-    probe_agent: ProbeAgent = guild._add_local_agent(probe_spec)  # type: ignore
-    print(f"Created guild with ID: {guild.id}")
+processor_agent_spec = AgentBuilder(ProcessorAgent) \
+    .set_name("Processor") \
+    .set_description("An agent that processes data requests") \
+    .build_spec()
 
-    # Create agent specs
-    greeter_agent_spec = AgentBuilder(GreeterAgent) \
-        .set_name("Greeter") \
-        .set_description("An agent that responds to greeting requests") \
-        .build_spec()
+# Create a guild with the agents
+guild_builder = GuildBuilder("demo_guild", "Demo Guild", "A demonstration guild with multiple agents") \
+    .add_agent_spec(greeter_agent_spec) \
+    .add_agent_spec(processor_agent_spec)
+```
 
-    processor_agent_spec = AgentBuilder(ProcessorAgent) \
-        .set_name("Processor") \
-        .set_description("An agent that processes data requests") \
-        .build_spec()
+To try it, use `run_guild`. It starts the guild with a user in its chat, and stops it at the end:
 
-    # Launch the agents
-    guild.launch_agent(greeter_agent_spec)
-    guild.launch_agent(processor_agent_spec)
+```python
+from rustic_ai.testing.guild import run_guild
 
-    print("\nAgents in the guild:")
-    for agent_spec in guild.list_agents():
-        print(f"- {agent_spec.name} (ID: {agent_spec.id}, Type: {agent_spec.class_name})")
-
-    # Test the agents
+# The agents answer on the default topic, so listen to it
+with run_guild(guild_builder, listen_to=["default_topic"]) as guild:
     print("\nTesting the Greeter Agent...")
-    probe_agent.publish("default_topic", GreetRequest(name="World"))
+    guild.send(GreetRequest(name="World"))
+    [greeting] = guild.wait_for(GreetResponse, topic="default_topic")
+    print(f"{greeting.sender.name}: {greeting.payload['greeting']}")
 
     print("\nTesting the Processor Agent...")
-    probe_agent.publish("default_topic", ProcessRequest(
-        data={"a": 1, "b": 2, "c": 3},
-        operation="sum"
-    ))
-
-    # Wait for messages to be processed
-    await asyncio.sleep(1)
-
-    # Print all messages captured by the probe
-    messages = probe_agent.get_messages()
-    print(f"\nCaptured {len(messages)} messages:")
-    for i, msg in enumerate(messages, 1):
-        print(f"\nMessage {i} from {msg.sender.name}:")
-        print(f"Format: {msg.format}")
-        print(f"Payload: {msg.payload}")
-
-    # Shutdown the guild
-    guild.shutdown()
-    print("\nGuild shutdown complete")
-
-if __name__ == "__main__":
-    asyncio.run(main())
+    guild.send(ProcessRequest(data={"a": 1, "b": 2, "c": 3}, operation="sum"))
+    [processed] = guild.wait_for(ProcessResponse, topic="default_topic")
+    print(f"{processed.sender.name}: {processed.payload['result']}")
 ```
 
 ## Step 5: Adding Custom Routing
 
-You can customize message routing within your guild to create more complex interaction patterns:
+So far the user doesn't see the answers: they stay on the default topic. A route tells the guild where an agent's messages go. Send the greeter's answers to the topic that all users of the guild get:
 
 ```python
-# Create a guild with custom routes
-guild = GuildBuilder("demo_guild", "Demo Guild", "A demonstration guild with multiple agents")
+from rustic_ai.core.agents.utils.user_proxy_agent import UserProxyAgent
+from rustic_ai.core.guild.builders import RouteBuilder
 
-# Define a route
-route = RouteBuilder() \
-    .add_recipients(AgentTag("greeter_agent")) \
+# Define a route for the greeter's answers
+route = RouteBuilder(greeter_agent_spec) \
+    .on_message_format(GreetResponse) \
+    .set_destination_topics(UserProxyAgent.BROADCAST_TOPIC) \
+    .set_route_times(-1) \
     .build()
 
-# Add a custom route for greeting messages
-guild.add_route(route)
+# Add the route to the guild
+guild_builder.add_route(route)
+
+with run_guild(guild_builder) as guild:
+    guild.send(GreetRequest(name="World"))
+    [greeting] = guild.wait_for(GreetResponse)  # Now it's in the chat
 ```
+
+`set_route_times(-1)` applies the route every time. By default, a route applies once per request.
 
 ## Step 6: Using Guild Specifications
 
@@ -219,7 +202,7 @@ For more complex guilds, it's often easier to define them in a JSON specificatio
 
 ```json
 {
-  "guild_id": "demo_guild",
+  "id": "demo_guild",
   "name": "Demo Guild",
   "description": "A demonstration guild with multiple agents",
   "agents": [
@@ -242,37 +225,30 @@ For more complex guilds, it's often easier to define them in a JSON specificatio
       "listen_to_default_topic": true
     }
   ],
-  "default_topic": "default_topic",
-  "routes": [
-    {
-      "route_id": "greeting_route",
-      "match_expression": "$exists(payload.name)",
-      "to_recipient": "greeter_agent",
-      "mark_forwarded": true,
-      "description": "Route greeting messages to the greeter agent"
-    },
-    {
-      "route_id": "processing_route",
-      "match_expression": "$exists(payload.operation)",
-      "to_recipient": "processor_agent",
-      "mark_forwarded": true,
-      "description": "Route processing messages to the processor agent"
-    }
-  ]
+  "routes": {
+    "steps": [
+      {
+        "agent": {"name": "Greeter Agent"},
+        "destination": {"topics": "user_message_broadcast"},
+        "route_times": -1
+      },
+      {
+        "agent": {"name": "Processor Agent"},
+        "destination": {"topics": "user_message_broadcast"},
+        "route_times": -1
+      }
+    ]
+  }
 }
 ```
 
 You can load this specification using:
 
 ```python
-from rustic_ai.core.guild.builders import load_guild_from_spec
+from rustic_ai.core.guild.builders import GuildBuilder
 
-# Load the guild specification from a file
-with open("demo_guild_spec.json", "r") as f:
-    guild_spec_json = f.read()
-
-# Create and launch the guild
-guild = load_guild_from_spec(guild_spec_json).launch(organization_id="myawesomeorgid")
+# Load the guild specification from a file, and launch the guild
+guild = GuildBuilder.from_json_file("demo_guild_spec.json").launch(organization_id="myawesomeorgid")
 ```
 
 ## Advanced Guild Features
@@ -288,9 +264,9 @@ from rustic_ai.core.guild.dsl import DependencySpec
 guild = GuildBuilder("demo_guild", "Demo Guild", "A demonstration guild")
 
 # Add a shared dependency
-guild.add_dependency(
-    key="database",
-    dependency=DependencySpec(
+guild.add_dependency_resolver(
+    "database",
+    DependencySpec(
         class_name="path.to.DatabaseResolver",
         properties={"connection_string": "sqlite:///guild.db"}
     )
@@ -302,22 +278,27 @@ guild = guild.launch(organization_id="myawesomeorgid")
 
 ### Custom Topics
 
-You can create custom topics for message routing:
+You can create custom topics for message routing. Here, the user's greeting requests go to a topic that only the greeter listens to:
 
 ```python
-# Create agents with custom topics
+# Create an agent that listens to a custom topic, and not to the default one
 greeter_agent_spec = AgentBuilder(GreeterAgent) \
     .set_name("Greeter") \
     .set_description("An agent that responds to greeting requests") \
-    .set_additional_topics(["greeting_topic"]) \
+    .add_additional_topic("greeting_topic") \
+    .listen_to_default_topic(False) \
     .build_spec()
 
-# Create a route to the custom topic
-guild.add_route(
-    route_id="greeting_route",
-    match_expression="$exists(payload.name)",
-    to_topic="greeting_topic",
-    description="Route greeting messages to the greeting topic"
+guild_builder = GuildBuilder("demo_guild", "Demo Guild", "A demonstration guild") \
+    .add_agent_spec(greeter_agent_spec)
+
+# Route the user's greeting requests to the custom topic
+guild_builder.add_route(
+    RouteBuilder(UserProxyAgent)
+    .on_message_format(GreetRequest)
+    .set_destination_topics("greeting_topic")
+    .set_route_times(-1)
+    .build()
 )
 ```
 
@@ -329,4 +310,3 @@ Now that you've created a guild with multiple agents, you might want to:
 - Explore [dependency injection](dependency_injection.md) for more complex agent configurations
 - Understand how to [debug and test](testing_agents.md) multi-agent systems
 
-For a complete example, see the **Hello World Guild** - `examples/hello_world/hello_world_guild.py` in the examples directory. 

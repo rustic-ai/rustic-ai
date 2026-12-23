@@ -39,8 +39,8 @@ from rustic_ai.core.guild import AgentType
 
 # Usage:
 class MyAgent(Agent[BaseAgentProps]):
-    def __init__(self, agent_spec: AgentSpec[BaseAgentProps]):
-        super().__init__(agent_spec, agent_type=AgentType.BOT)  # Default is BOT
+    def __init__(self):
+        self.type = AgentType.BOT  # Default is BOT
 ```
 
 | Value | Description |
@@ -57,8 +57,8 @@ from rustic_ai.core.guild import AgentMode
 
 # Usage:
 class MyAgent(Agent[BaseAgentProps]):
-    def __init__(self, agent_spec: AgentSpec[BaseAgentProps]):
-        super().__init__(agent_spec, agent_mode=AgentMode.LOCAL)  # Default is LOCAL
+    def __init__(self):
+        self.mode = AgentMode.LOCAL  # Default is LOCAL
 ```
 
 | Value | Description |
@@ -94,8 +94,7 @@ class MyGreeterAgentProps(BaseAgentProps):
 
 # 2. Define the Agent Class
 class GreeterAgent(Agent[MyGreeterAgentProps]): # Generic type specifies the props model
-    def __init__(self, agent_spec: AgentSpec[MyGreeterAgentProps]):
-        super().__init__(agent_spec)
+    def __init__(self):
         # Access configured properties:
         self.greeting_prefix = self.get_spec().props.greeting_prefix
         self.default_name = self.get_spec().props.default_name
@@ -121,8 +120,8 @@ class GreeterAgent(Agent[MyGreeterAgentProps]): # Generic type specifies the pro
 #     .build_spec()
 ```
 - The agent class is generic: `Agent[MyAgentPropsType]`. This tells the system about the expected structure of its `properties`.
-- The `__init__` method must call `super().__init__(agent_spec)`.
-- The `agent_spec` (an instance of `AgentSpec[MyAgentPropsType]`) provides access to configured properties via `self.get_spec().props`.
+- An `__init__` method is optional. It takes no arguments and doesn't call `super().__init__()`: the agent is already set up when it runs.
+- `self.config` holds the configured properties, an instance of `MyAgentPropsType`.
 
 ## Agent Specification (`AgentSpec`)
 
@@ -354,8 +353,7 @@ class LoggableEvent(BaseModel):
     event_data: str
 
 class FixtureDemoAgent(Agent[BaseAgentProps]):
-    def __init__(self, agent_spec):
-        super().__init__(agent_spec)
+    def __init__(self):
         self.processed_count = 0
         self.sent_count = 0
 
@@ -455,7 +453,7 @@ Agents are often stateful. Rustic AI provides mechanisms for managing agent stat
 ```python
 # Conceptual example of an agent requesting a state update
 # (Actual implementation details may vary based on system setup)
-from rustic_ai.core.state.models import StateOwner, StateUpdateRequest
+from rustic_ai.core.state.models import StateOwner, StateUpdateFormat, StateUpdateRequest
 
 # Inside a handler:
 # new_state_values = {"last_processed_id": ctx.message.id, "item_count": self.item_count + 1}
@@ -463,7 +461,7 @@ from rustic_ai.core.state.models import StateOwner, StateUpdateRequest
 #     state_owner=StateOwner.AGENT,
 #     guild_id=self.guild_id,
 #     agent_id=self.id,
-#     update_format="MERGE_DICT", # or "REPLACE_DICT", "JMESPATH_UPDATE"
+#     update_format=StateUpdateFormat.JSON_MERGE_PATCH, # or JSON_PATCH
 #     state_update=new_state_values 
 # )
 # # Send this request, typically to a system topic
@@ -550,57 +548,60 @@ Robust agents need to handle errors gracefully.
         5.  The `ErrorMessage` is then published, often to a designated error topic or back to the sender based on routing.
         6.  The original exception might also be logged and potentially bubbled up to the `ExecutionEngine`, which could have policies for restarting the agent.
 
-2.  **Custom Typed Errors (`AgentError`)**:
-    *   For business logic errors or expected fault conditions, it's good practice to define custom exception classes inheriting from `rustic_ai.core.guild.AgentError` (or a more specific base error if available).
-    *   Raise these custom errors from your handlers.
-    *   Other agents can then have `@processor` methods specifically for these custom error types, allowing for targeted error handling workflows.
+2.  **Custom Typed Errors**:
+    *   For business logic errors or expected fault conditions, define your own message models, and send them with `ctx.send_error(...)`. The message is marked as an error.
+    *   Without a route for it, an error goes only to `error_topic`.
+    *   An agent that listens to `error_topic` can handle a type of error with its own `@processor`. The topic is one of the essential ones, so the processor needs `handle_essential=True`.
+    *   An exception you raise instead reaches others only as an `ErrorMessage`, with the exception's name and text.
 
 ```python
-# Create your own error class to support domain-specific error handling
-from rustic_ai.core.guild import Agent, agent
-from rustic_ai.core.guild.agent import ProcessContext
 from pydantic import BaseModel
 
-# Define a custom error class based on exception or a framework base
-class AgentError(Exception):
-    """Base class for agent-specific exceptions"""
-    pass
+from rustic_ai.core.guild import Agent, agent
+from rustic_ai.core.guild.agent import ProcessContext
+from rustic_ai.core.guild.builders import AgentBuilder
+from rustic_ai.core.guild.dsl import GuildTopics
 
-class InsufficientStockError(AgentError):
+class InsufficientStockError(BaseModel):
     item_id: str
     requested_qty: int
     available_qty: int
 
-    def __init__(self, item_id: str, requested_qty: int, available_qty: int, message: str = "Insufficient stock"):
-        super().__init__(message)
-        self.item_id = item_id
-        self.requested_qty = requested_qty
-        self.available_qty = available_qty
-
 class OrderRequest(BaseModel):
     item_id: str
     quantity: int
-    
-class StockCheckerAgent(Agent[BaseAgentProps]):
+
+class StockCheckerAgent(Agent):
     @agent.processor(OrderRequest)
     def check_stock(self, ctx: ProcessContext[OrderRequest]):
-        # ... logic to check stock ...
-        available = 5 # simplified
+        available = 5  # simplified
         if ctx.payload.quantity > available:
-            raise InsufficientStockError(
-                item_id=ctx.payload.item_id, 
-                requested_qty=ctx.payload.quantity, 
-                available_qty=available
+            ctx.send_error(
+                InsufficientStockError(
+                    item_id=ctx.payload.item_id,
+                    requested_qty=ctx.payload.quantity,
+                    available_qty=available,
+                )
             )
+            return
         # ... proceed with order ...
         ctx.send_dict({"status": "stock_ok"})
 
-class ErrorHandlerAgent(Agent[BaseAgentProps]):
-    @agent.processor(InsufficientStockError) # Handles the specific typed error
+class ErrorHandlerAgent(Agent):
+    @agent.processor(InsufficientStockError, handle_essential=True)
     def handle_stock_error(self, ctx: ProcessContext[InsufficientStockError]):
-        error_data = ctx.payload # error_data is an InsufficientStockError instance
-        print(f"Stock error: Item {error_data.item_id}, wanted {error_data.requested_qty}, have {error_data.available_qty}")
+        error = ctx.payload
+        print(f"Stock error: Item {error.item_id}, wanted {error.requested_qty}, have {error.available_qty}")
         # ... notify user, log, etc. ...
+
+error_handler_spec = (
+    AgentBuilder(ErrorHandlerAgent)
+    .set_id("error_handler")
+    .set_name("Error Handler")
+    .set_description("Handles stock errors")
+    .add_additional_topic(GuildTopics.ERROR_TOPIC)
+    .build_spec()
+)
 ```
 
 ## Testing Agents in Isolation
@@ -610,7 +611,6 @@ Rustic AI promotes robust unit and integration testing of agents. The framework 
 The `wrap_agent_for_testing` helper typically handles:
 -   **Agent Spec**: Taking an agent spec (usually created via `AgentBuilder(...).build_spec()`).
 -   **Dependency Setup**: Allowing you to provide `DependencySpec`s for the agent's dependencies, enabling the use of mock resolvers or test-specific configurations.
--   **Message ID Generation**: Often takes a `generator` (e.g., a `GemstoneGenerator` instance) for creating unique message IDs during the test.
 -   **Outgoing Message Capture**: It returns the configured agent instance and a `results` list, which automatically collects all messages sent by the agent under test.
 
 ### Unit Testing with `wrap_agent_for_testing`
@@ -641,30 +641,31 @@ from rustic_ai.testing.helpers import wrap_agent_for_testing # The real helper f
 class GreeterAgentProps(BaseAgentProps):
     greeting: str = "Hello"
 
+class GreetRequest(BaseModel):
+    name: str = "World"
+
 class GreetingResponse(BaseModel):
     message: str
 
 class GreeterAgent(Agent[GreeterAgentProps]):
-    def __init__(self, agent_spec: AgentSpec[GreeterAgentProps]):
-        super().__init__(agent_spec)
-        
-    @agent.processor(clz=str)
-    def greet(self, ctx: ProcessContext[str]):
-        name = ctx.payload or "World"
+    @agent.processor(clz=GreetRequest)
+    def greet(self, ctx: ProcessContext[GreetRequest]):
+        name = ctx.payload.name
         ctx.send(GreetingResponse(message=f"{self.get_spec().props.greeting}, {name}!"))
 
 # Test fixture
 @pytest.fixture
 def greeter_test_setup():
-    # Create agent instance
-    agent_instance = AgentBuilder(GreeterAgent)\
+    # Create the agent's spec
+    agent_spec = AgentBuilder(GreeterAgent)\
         .set_name("TestGreeter")\
+        .set_description("Greets people")\
         .set_properties(GreeterAgentProps(greeting="Greetings"))\
         .build_spec()
     
-    test_agent, results = wrap_agent_for_testing(agent_instance)
+    test_agent, results = wrap_agent_for_testing(agent_spec)
     
-    return test_agent, results, id_generator
+    return test_agent, results, GemstoneGenerator(1)
 
 # Actual test
 def test_greeter(greeter_test_setup):
@@ -675,26 +676,26 @@ def test_greeter(greeter_test_setup):
         id_obj=id_generator.get_id(Priority.NORMAL),
         topics=["test_topic"],
         sender=AgentTag(id="test_sender", name="Tester"),
-        payload="Friend",
-        format="str"  # Matches @agent.processor(clz=str)
+        payload=GreetRequest(name="Friend").model_dump(),
+        format=get_qualified_class_name(GreetRequest)  # Matches @agent.processor(clz=GreetRequest)
     )
     
     # Deliver message
     agent._on_message(msg)
     
-         # Verify response
-     assert len(results) == 1
-     response = GreetingResponse.model_validate(results[0].payload)
-     assert response.message == "Greetings, Friend!"
+    # Verify response
+    assert len(results) == 1
+    response = GreetingResponse.model_validate(results[0].payload)
+    assert response.message == "Greetings, Friend!"
 ```
 
 ### Key Aspects of Testing with `wrap_agent_for_testing`
 
-- **Agent Spec**: Pass an *Spec* for your agent (usually from `AgentBuilder(...).build_spec()`) to `wrap_agent_for_testing`.
+- **Agent Spec**: Pass the *spec* of your agent (usually from `AgentBuilder(...).build_spec()`) to `wrap_agent_for_testing`.
 - **Dependency Management**:
-  - Provide a `dependencies` dictionary to `wrap_agent_for_testing`. The keys are dependency names (as used in `@agent.processor(depends_on=[...])`) and values are `DependencySpec` objects.
+  - Provide a `dependency_map` dictionary to `wrap_agent_for_testing`. The keys are dependency names (as used in `@agent.processor(depends_on=[...])`) and values are `DependencySpec` objects.
   - Your `DependencySpec` in the test should point to a mock resolver or a real resolver configured for a test environment. The mock resolver's `resolve()` method should return the mock object/function your agent expects.
-- **Simulating Input**: Craft `Message` objects with appropriate `payload`, `format`, `sender`, `id_obj` (using the provided `id_generator`), etc., to correctly trigger your target handler.
+- **Simulating Input**: Craft `Message` objects with appropriate `payload`, `format`, `sender`, `id_obj` (from a `GemstoneGenerator` you create), etc., to correctly trigger your target handler.
 - **Invoking Handler**: Call `agent_instance._on_message(input_message)` to simulate message arrival. The `AgentMetaclass` and base `Agent` logic will then find and invoke the correct `@processor`.
 - **Capturing & Asserting Output**: The `results` list returned by `wrap_agent_for_testing` collects all `Message` objects sent by the agent. Assert their `payload`, `format`, `recipient_list`, `in_response_to` field, etc.
 - **Activity**: The agent's activity (Working, Waiting for you, Idle) never joins `results`; read it with `get_recorded_activity(agent)` ([Activity](#activity-working-idle-and-waiting-for-you)).
@@ -745,7 +746,7 @@ If your agent's `@processor` methods are `async def`:
 -   **Variety**: Test with different valid and invalid input message payloads and formats to ensure robustness.
 -   **Error Conditions**: Simulate errors from dependencies (e.g., make mock services raise exceptions or return error indicators) and verify your agent's error handling logic.
 -   **State Changes**: If your agent is stateful, assert that its internal state is updated correctly after message processing. For persistent state, you might need more integrated tests involving a test `StateManager`.
--   **Agent-to-Agent Interactions**: For testing how multiple agents interact within a workflow, consider setting up a minimal test `Guild` (e.g., using `GuildBuilder().launch(add_probe=True)` or by manually adding a `ProbeAgent`) to capture messages on relevant topics or observe interactions.
+-   **Agent-to-Agent Interactions**: For testing how multiple agents interact within a workflow, run the whole guild with `run_guild` from `rustic_ai.testing.guild` (see [Testing Agents](../howto/testing_agents.md)).
 
 ## Agent Mixins: Behind-the-Scenes Support
 
@@ -764,18 +765,18 @@ The primary default mixins include:
     # Update state persistently
     self.update_state(
         ctx,
-        update_format=StateUpdateFormat.MERGE_DICT,  # or REPLACE_DICT, JMESPATH_UPDATE
+        update_format=StateUpdateFormat.JSON_MERGE_PATCH,  # or JSON_PATCH
         update={"counter": self.counter}  # New state values
     )
     
     self.update_guild_state(
         ctx,
-        update_format=StateUpdateFormat.MERGE_DICT,
+        update_format=StateUpdateFormat.JSON_MERGE_PATCH,
         update={"last_active_agent": self.id}
     )
     ```
 
--   **`HealthMixin`**: This mixin provides a basic health check capability. It defines a handler for a system "ping" message (`Heartbeat`), allowing the execution environment or guild management services to verify that the agent is alive and responsive. The default implementation responds with `HeartbeatResponse` and status "OK".
+-   **`HealthMixin`**: This mixin provides a basic health check capability. It defines a handler for a `HealthCheckRequest`, allowing the execution environment or guild management services to verify that the agent is alive and responsive. It answers with a `Heartbeat`, whose status is normally "OK".
 
 -   **`TelemetryMixin`**: This mixin integrates the agent with the broader observability infrastructure. It helps in propagating tracing contexts across messages and emitting standard metrics, which are invaluable for monitoring and debugging distributed multi-agent interactions. It automatically adds tracing information to outgoing messages and captures spans for message processing.
 
