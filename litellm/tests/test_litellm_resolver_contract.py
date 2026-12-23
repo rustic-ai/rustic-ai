@@ -3,8 +3,6 @@
 import inspect
 from typing import get_args, get_origin
 
-import pytest
-
 from rustic_ai.core.guild.agent_ext.depends import DependencyResolver
 from rustic_ai.core.guild.agent_ext.depends.llm import LLM
 from rustic_ai.litellm.agent_ext.llm import LiteLLMResolver
@@ -18,15 +16,13 @@ def test_litellm_resolver_declares_llm_contract():
     raise AssertionError("LiteLLMResolver does not declare DependencyResolver[T]")
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="The constructor writes the model into the caller's dict")
 def test_litellm_resolver_leaves_the_callers_conf_alone():
     conf = {"temperature": 0.5}
-    LiteLLMResolver(model="gpt-4o", conf=conf)
+    resolver = LiteLLMResolver(model="gpt-4o", conf=conf)
     assert conf == {"temperature": 0.5}
+    assert resolver.props.model == "gpt-4o"
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="The default conf is one dict shared by every resolver")
-def test_litellm_resolver_leaves_its_default_conf_alone():
+def test_litellm_resolver_has_no_default_conf_to_share():
     LiteLLMResolver(model="gpt-4o")
-    default = inspect.signature(LiteLLMResolver.__init__).parameters["conf"].default
-    assert not default
+    assert not inspect.signature(LiteLLMResolver.__init__).parameters["conf"].default

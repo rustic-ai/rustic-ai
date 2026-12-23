@@ -106,10 +106,9 @@ class LiteLLM(LLM):
 class LiteLLMResolver(DependencyResolver[LLM]):
     memoize_resolution: bool = False
 
-    def __init__(self, model: str, conf: dict = {}):
+    def __init__(self, model: str, conf: Optional[dict] = None):
         super().__init__()
-        conf["model"] = model
-        self.props = LiteLLMConf.model_validate(conf)
+        self.props = LiteLLMConf.model_validate({**(conf or {}), "model": model})
         self.LiteLLM = LiteLLM(self.props)
 
     def resolve(self, org_id: str, guild_id: str, agent_id: str) -> LLM:
