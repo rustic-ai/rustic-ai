@@ -158,6 +158,14 @@ class TestRouting:
         assert heard.on("user") == [] and heard.errors() == ["ROUTE_FAILED"]
         assert SECRET not in str([m.payload for m in heard.on(GuildTopics.ERROR_TOPIC)])
 
+    def test_a_failure_inside_a_cel_object_reaches_the_guilds_routes(self, start):
+        """CEL puts the error into the object it makes, instead of failing."""
+        transformer = {"expression_type": "cel", "expression": '{"a": text.missing}'}
+        heard = start([ANSWERER], route(transformer=transformer), ERROR_ROUTE)
+        heard.ask()
+        assert wait_until(lambda: heard.errors() and heard.errors("user"))
+        assert heard.errors() == ["ROUTE_FAILED"]
+
     def test_a_failure_before_a_send_that_raises_is_not_told_of_a_later_one(self, start, monkeypatch):
         """The agent handles the exception and answers another way; that answer has not failed."""
         prepare = agent.ProcessContext._prepare_and_send_message

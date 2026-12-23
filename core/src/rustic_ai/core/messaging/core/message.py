@@ -23,6 +23,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    ValidationInfo,
     computed_field,
     field_serializer,
     field_validator,
@@ -181,6 +182,16 @@ class Transformer(BaseModel, ABC):
         pass
 
 
+def _parsed_at_load(expression: Optional[str], info: ValidationInfo) -> Optional[str]:
+    """Refuses a broken JSONata expression. A CEL one is left to the authoring check: loading has never refused
+    CEL for being broken CEL, and a guild that lives with one must still open."""
+    if expression is not None and info.data.get("expression_type") != ExpressionType.CEL:
+        errors = Jsonata(expression).errors
+        if errors:
+            raise ValueError(f"Invalid expression: {expression} with errors: {errors}")
+    return expression
+
+
 class PayloadTransformer(Transformer):
 
     output_format: Optional[str] = Field(default=MessageConstants.RAW_JSON_FORMAT)
@@ -189,12 +200,8 @@ class PayloadTransformer(Transformer):
 
     @field_validator("expression")
     @classmethod
-    def validate_expression(cls, v):
-        if v is not None:
-            expr = Jsonata(v)
-            if expr.errors:
-                raise ValueError(f"Invalid expression: {v} with errors: {expr.errors}")
-        return v
+    def validate_expression(cls, v, info: ValidationInfo):
+        return _parsed_at_load(v, info)
 
     def transform(
         self, origin: "Message", agent_state: JsonDict, guild_state: JsonDict, routable: "MessageRoutable"
@@ -239,12 +246,8 @@ class FunctionalTransformer(Transformer):
 
     @field_validator("handler")
     @classmethod
-    def validate_handler(cls, v):
-        if v is not None:
-            expr = Jsonata(v)
-            if expr.errors:
-                raise ValueError(f"Invalid expression: {v} with errors: {expr.errors}")
-        return v
+    def validate_handler(cls, v, info: ValidationInfo):
+        return _parsed_at_load(v, info)
 
     def transform(
         self, origin: "Message", agent_state: JsonDict, guild_state: JsonDict, routable: "MessageRoutable"
@@ -615,7 +618,7 @@ class RoutingRule(BaseModel):
         if routing_destination.topics:
             routable.topics = routing_destination.topics
 
-        if routing_destination.priority:
+        if routing_destination.priority is not None:
             routable.priority = routing_destination.priority
 
         if routing_destination.recipient_list:

@@ -138,21 +138,14 @@ class TestAggregatingAgentRaceCondition:
         # Verify the correlation is now tracked
         assert "new_correlation" in agent._processed_correlations
 
-        # Cleanup removes the completed entry, and the turn kept for it, from their parent maps using an
-        # idempotent merge patch instead of treating "/" as a root pointer.
-        assert agent.update_state.call_count == 2
-        agent.update_state.assert_any_call(
+        # Cleanup removes the completed entry, and the turn kept for it, from their parent maps in one idempotent
+        # merge patch instead of treating "/" as a root pointer. Without a deadline nothing else is kept.
+        agent.update_state.assert_called_once_with(
             mock_ctx,
             update_format=StateUpdateFormat.JSON_MERGE_PATCH,
-            update={"new_correlation": None},
-            update_path="aggregations",
+            update={"aggregations": {"new_correlation": None}, AggregatingAgent.TURNS_KEY: {"new_correlation": None}},
         )
-        agent.update_state.assert_any_call(
-            mock_ctx,
-            update_format=StateUpdateFormat.JSON_MERGE_PATCH,
-            update={"new_correlation": None},
-            update_path=AggregatingAgent.TURNS_KEY,
-        )
+        assert mock_ctx.send.call_args.kwargs["payload"].complete is True
 
     def test_cleanup_patch_is_idempotent_and_preserves_other_correlations(self):
         state = {
@@ -295,10 +288,11 @@ class TestCollectorStrategies:
         """Test ListCollector generates correct JSON Patch operations."""
         collector = ListCollector()
         payload = PayloadWithFormat(type="test", data={"value": 1})
-        operations = collector.get_state_operations("corr_123", payload)
+        operations = collector.get_state_operations("corr_123", payload, 42)
         assert len(operations) == 1
         assert operations[0]["op"] == "add"
-        assert operations[0]["path"] == "/-"
+        # Never "/-": that appends only to a list, and a correlation's state starts as an object.
+        assert operations[0]["path"] == "/42"
 
     def test_dict_collector_get_messages(self):
         """Test DictCollector.get_messages extracts values from dict."""
@@ -311,29 +305,35 @@ class TestCollectorStrategies:
         """Test DictCollector generates correct JSON Patch operations with key extraction."""
         collector = DictCollector(key_field="id")
         payload = PayloadWithFormat(type="test", data={"id": "item_123", "value": 1})
-        operations = collector.get_state_operations("corr_123", payload)
+        operations = collector.get_state_operations("corr_123", payload, 42)
         assert len(operations) == 1
         assert operations[0]["op"] == "add"
         assert operations[0]["path"] == "/item_123"
 
+    def test_dict_collector_escapes_the_key(self):
+        """A key with a slash is one key, not a path."""
+        payload = PayloadWithFormat(type="test", data={"id": "a/b~c"})
+        [operation] = DictCollector(key_field="id").get_state_operations("corr_123", payload, 42)
+        assert operation["path"] == "/a~1b~0c"
+
     def test_type_collector_get_messages(self):
-        """Test TypeCollector.get_messages flattens type-grouped messages."""
+        """Test TypeCollector.get_messages groups messages by type."""
         collector = TypeCollector()
         state = {
-            "type_a": [{"type": "a", "data": {"v": 1}}, {"type": "a", "data": {"v": 2}}],
-            "type_b": [{"type": "b", "data": {"v": 3}}],
+            "k1": {"type": "a", "data": {"v": 1}},
+            "k2": {"type": "b", "data": {"v": 2}},
+            "k3": {"type": "a", "data": {"v": 3}},
         }
-        messages = collector.get_messages(state)
-        assert len(messages) == 3
+        assert [m["data"]["v"] for m in collector.get_messages(state)] == [1, 3, 2]
 
     def test_type_collector_get_state_operations(self):
-        """Test TypeCollector generates correct JSON Patch operations grouped by type."""
+        """Test TypeCollector stores each message under its id."""
         collector = TypeCollector()
         payload = PayloadWithFormat(type="my_type", data={"value": 1})
-        operations = collector.get_state_operations("corr_123", payload)
+        operations = collector.get_state_operations("corr_123", payload, 42)
         assert len(operations) == 1
         assert operations[0]["op"] == "add"
-        assert operations[0]["path"] == "/my_type/-"
+        assert operations[0]["path"] == "/42"
 
 
 class TestAggregatorStrategies:
@@ -378,9 +378,9 @@ class TestAggregatorStrategies:
             ]
         )
         messages = [
-            {"format": "type_a", "data": {}},
-            {"format": "type_a", "data": {}},
-            {"format": "type_b", "data": {}},
+            {"type": "type_a", "data": {}},
+            {"type": "type_a", "data": {}},
+            {"type": "type_b", "data": {}},
         ]
         assert aggregator.evaluate("corr", messages) is True
 
@@ -393,8 +393,8 @@ class TestAggregatorStrategies:
             ]
         )
         messages = [
-            {"format": "type_a", "data": {}},  # Only 1 of type_a, needs 2
-            {"format": "type_b", "data": {}},
+            {"type": "type_a", "data": {}},  # Only 1 of type_a, needs 2
+            {"type": "type_b", "data": {}},
         ]
         assert aggregator.evaluate("corr", messages) is False
 

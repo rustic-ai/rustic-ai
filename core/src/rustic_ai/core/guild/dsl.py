@@ -162,10 +162,10 @@ class CelPredicate(RuntimePredicate):
 class TypeEqualsPredicate(RuntimePredicate):
     predicate_type: Literal["type_equals"] = "type_equals"
     expected_type: str
+    """The message's format, such as a payload model's qualified class name."""
 
     def evaluate(self, message: JsonDict, agent_state: JsonDict, guild_state: JsonDict) -> bool:
-        actual_type = message.get("type")
-        return actual_type == self.expected_type
+        return message.get("format") == self.expected_type
 
 
 def predicate_type_discriminator(value: Any) -> str:

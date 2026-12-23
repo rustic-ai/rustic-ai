@@ -1,5 +1,9 @@
+import json
+
+import celpy
 import pytest
 
+from rustic_ai.core.messaging.core.message import Priority
 from rustic_ai.core.utils.cel_expr import CelExpressionEvaluator
 
 
@@ -107,3 +111,66 @@ class TestCelExpressionEvaluator:
             {"payload": {"orders": [{"items": [{"id": "item-1", "quantity": 2}, {"id": "item-2", "quantity": 5}]}]}},
         )
         assert result == 5
+
+    @pytest.mark.parametrize("number", [2**63 - 1, 2**63, 2**64 - 1, -(2**63), Priority.LOW])
+    def test_a_64_bit_integer_is_kept(self, number):
+        """Message ids are unsigned 64-bit, and a priority is an enum."""
+        assert self.evaluator.eval("m.id", {"m": {"id": number}}) == number
+
+    @pytest.mark.parametrize(
+        "expression",
+        [
+            "m.normal == m.thread[0]",
+            "m.normal != m.urgent",
+            "m.urgent < m.normal",
+            "m.normal != 5",
+            "m.normal in m.thread",
+        ],
+    )
+    def test_message_ids_compare_whatever_their_priority(self, expression):
+        """The priority is in the id's top bits, so only some ids fit CEL's signed integer."""
+        ids = {"m": {"urgent": 2**62, "normal": 2**63 + 1, "thread": [2**63 + 1, 2**62]}}
+        assert self.evaluator.eval(expression, ids) is True
+
+    @pytest.mark.parametrize(
+        "expression",
+        [
+            "n > 2.5",
+            "n * 1.5 == 6.0",
+            "n < price",
+            "whole != 10",
+            "n != null",
+            "n != 'x'",
+            "big != 5",
+            "ok ? true : n > 9",
+        ],
+    )
+    def test_a_variable_mixes_with_other_types(self, expression):
+        variables = {"n": 4, "price": 10.5, "whole": 10.5, "big": 2**63 + 1, "ok": True}
+        assert self.evaluator.eval(expression, variables) is True
+
+    @pytest.mark.parametrize("expression", ['{"r": m.missing}', '{"r": [1, m.missing]}', '{"r": {"s": m.n > "x"}}'])
+    def test_a_failure_inside_the_result_is_raised(self, expression):
+        with pytest.raises(celpy.CELEvalError):
+            self.evaluator.eval(expression, {"m": {"n": 1}})
+
+    def test_a_dotted_variable(self):
+        assert self.evaluator.eval("a.b", {"a.b": 4}) == 4
+
+    def test_a_custom_functions_boolean_stays_one(self):
+        self.evaluator.add_function("yes", lambda: True)
+        assert self.evaluator.eval('{"r": yes()}') == {"r": True}
+        assert self.evaluator.eval('{"r": yes()}')["r"] is True
+
+    def test_the_result_is_plain_python(self):
+        result = self.evaluator.eval('{"yes": a, "list": [false, 1, 2.5, null, "x"]}', {"a": True})
+        assert json.dumps(result) == '{"yes": true, "list": [false, 1, 2.5, null, "x"]}'
+        assert type(result) is dict and type(result["list"]) is list
+
+    @pytest.mark.parametrize("written", ["2026-01-01T00:00:00Z", "60s"])
+    def test_a_time_becomes_text(self, written):
+        kind = "duration" if written == "60s" else "timestamp"
+        assert self.evaluator.eval(f'{{"at": {kind}("{written}")}}') == {"at": written}
+
+    def test_a_variable_that_is_not_an_identifier_is_ignored(self):
+        assert self.evaluator.eval("a", {"a": 1, "my-key": 2}) == 1

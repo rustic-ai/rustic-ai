@@ -1,3 +1,4 @@
+import jsonpatch
 import pytest
 
 from rustic_ai.core.messaging import JsonDict
@@ -24,3 +25,7 @@ class TestJsonPatchUpdater:
 
     def test_apply_update(self, state: JsonDict, update: JsonDict, updated_state: JsonDict):
         assert JsonPatchUpdater.apply_update(state, update) == updated_state
+
+    def test_a_missing_value_is_not_a_null(self, state: JsonDict):
+        with pytest.raises(jsonpatch.InvalidJsonPatch):
+            JsonPatchUpdater.apply_update(state, {"operations": [{"op": "add", "path": "/age"}]})

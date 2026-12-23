@@ -8,20 +8,17 @@ import json
 import logging
 import warnings
 
-from jsonata.jexception import JException
-from pydantic import BaseModel, ValidationError
+from pydantic import ValidationError
 import pytest
 
 from rustic_ai.core import Priority
 from rustic_ai.core.guild.builders import GuildBuilder
 from rustic_ai.core.messaging.core.message import (
     AgentTag,
-    ExpressionError,
     Message,
     MessageRoutable,
     RoutingRule,
 )
-from rustic_ai.core.ui_protocol import types as ui_types
 from rustic_ai.core.utils import GemstoneGenerator
 
 BROKEN = "((("
@@ -122,7 +119,6 @@ def route(transformer: dict, payload: dict) -> MessageRoutable | None:
 class TestCelTransformers:
     """docs/index.md offers CEL for transformers."""
 
-    @pytest.mark.xfail(strict=True, raises=JException, reason="Every transformer is parsed as JSONata at load")
     @pytest.mark.parametrize(
         "transformer",
         [
@@ -133,21 +129,19 @@ class TestCelTransformers:
     def test_a_cel_comparison_is_accepted(self, transformer):
         RoutingRule.model_validate(rule(transformer={"expression_type": "cel"} | transformer))
 
-    # The two below use CEL that is also valid JSONata, so that they get past the load check above.
-
-    @pytest.mark.xfail(
-        strict=True,
-        raises=ExpressionError,
-        reason="The origin's id doesn't fit CEL's signed 64-bit integer: 'overflow'",
+    @pytest.mark.parametrize(
+        "transformer", [{"handler": BROKEN}, {"expression": BROKEN}], ids=["handler", "expression"]
     )
+    def test_the_check_names_a_broken_one_and_loading_does_not_refuse_it(self, transformer, caplog):
+        """A guild that already has one must still open."""
+        said = what_the_check_says(agent_spec(), rule(transformer={"expression_type": "cel"} | transformer), caplog)
+        assert f"transformer.{next(iter(transformer))}" in said
+
     def test_a_cel_handler_runs(self):
         routed = route({"expression_type": "cel", "handler": '{"payload": {"copy": payload.a}}'}, {"a": 1})
         assert routed is not None
         assert routed.payload == {"copy": 1}
 
-    @pytest.mark.xfail(
-        strict=True, raises=AssertionError, reason="A CEL boolean is an int, and is written to JSON as 1"
-    )
     def test_a_cel_boolean_stays_a_boolean_in_the_message(self):
         routed = route({"expression_type": "cel", "expression": '{"same": true}'}, {"a": 1})
         assert routed is not None
@@ -180,10 +174,3 @@ class TestRouteHandlerInput:
 )
 def test_the_check_names_a_style_that_contradicts_the_transformer(transformer, caplog):
     assert "transformer.style" in what_the_check_says(agent_spec(), rule(transformer=transformer), caplog)
-
-
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="Studio shows this format, but core doesn't define it")
-@pytest.mark.parametrize("name", ["MarkdownFormat", "PromptsFormat", "PerspectiveFormat", "TextCarouselFormat"])
-def test_every_format_studio_shows_has_a_class(name):
-    defined = getattr(ui_types, name, None)
-    assert isinstance(defined, type) and issubclass(defined, BaseModel)

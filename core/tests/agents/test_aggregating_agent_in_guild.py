@@ -127,25 +127,14 @@ class TestBarrierCompletes:
             pytest.param(
                 {"collector": ListCollector(), "aggregator": CountingAggregator(count=2)},
                 id="list",
-                marks=pytest.mark.xfail(
-                    strict=True,
-                    raises=AssertionError,
-                    reason="Appending at '/-' to state that starts as an object stores {'-': latest}, not a list",
-                ),
             ),
             pytest.param(
                 {"aggregator": CountingAggregator(count=2)},
                 id="default_collector",
-                marks=pytest.mark.xfail(
-                    strict=True, raises=AssertionError, reason="The default collector is ListCollector, as above"
-                ),
             ),
             pytest.param(
                 {"collector": TypeCollector(), "aggregator": CountingAggregator(count=2)},
                 id="type",
-                marks=pytest.mark.xfail(
-                    strict=True, raises=AssertionError, reason="TypeCollector appends at '/<type>/-', as ListCollector"
-                ),
             ),
             pytest.param(
                 {
@@ -153,11 +142,6 @@ class TestBarrierCompletes:
                     "aggregator": FormatCountAggregator(formats=[FormatWithCount(format=RESULT_FORMAT, count=2)]),
                 },
                 id="format_count",
-                marks=pytest.mark.xfail(
-                    strict=True,
-                    raises=AssertionError,
-                    reason="FormatCountAggregator reads 'format', but collected messages hold their format as 'type'",
-                ),
             ),
         ],
     )
@@ -177,8 +161,7 @@ class TestBarrierCompletes:
 
 def test_barrier_stays_silent_when_a_branch_never_reports(start_guild):
     """
-    Today's behaviour, not the wanted one: there is no timeout, and nothing tells the guild that a branch is missing.
-    Once a barrier can have a deadline, add a test for it beside this one.
+    A barrier without a deadline waits for as long as it takes. test_aggregating_agent_deadline.py has those with one.
     """
     probe = start_guild(
         [
