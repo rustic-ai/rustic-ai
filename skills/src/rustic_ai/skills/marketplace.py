@@ -7,9 +7,11 @@ Supports:
 - Git URLs
 """
 
+import contextlib
 import logging
 from pathlib import Path
 import shutil
+import stat
 import tempfile
 from typing import List, Optional
 
@@ -242,6 +244,12 @@ class SkillMarketplace:
 
         return repo_path
 
+    def _install_location(self, skill_name: str) -> Path:
+        """Where a skill of this name is installed: always a folder directly in the install path."""
+        if skill_name in ("", ".", "..") or Path(skill_name).name != skill_name:
+            raise MarketplaceError(f"Not a skill name: '{skill_name}'")
+        return self.install_path / skill_name
+
     def install(
         self,
         skill_name: str,
@@ -259,6 +267,8 @@ class SkillMarketplace:
         Returns:
             Path to the installed skill
         """
+        dest_path = self._install_location(skill_name)
+
         # Find the skill
         skill_path = self.registry.get_skill_path(skill_name)
         if not skill_path:
@@ -269,17 +279,28 @@ class SkillMarketplace:
         if not skill_path:
             raise MarketplaceError(f"Skill not found: {skill_name}")
 
-        # Install to local directory
-        dest_path = self.install_path / skill_name
+        if dest_path.exists() and not force:
+            raise MarketplaceError(f"Skill already installed: {skill_name}. Use force=True to overwrite.")
 
-        if dest_path.exists():
-            if not force:
-                raise MarketplaceError(f"Skill already installed: {skill_name}. Use force=True to overwrite.")
-            shutil.rmtree(dest_path)
-
-        # Copy skill folder
+        # Copy the skill folder beside its place, then move it in whole: another process may be looking for it.
         self.install_path.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(skill_path, dest_path)
+        with tempfile.TemporaryDirectory(dir=self.install_path, prefix=".installing-") as staging:
+            staged_path = Path(staging) / "new"
+            replaced_path = Path(staging) / "replaced"
+            shutil.copytree(skill_path, staged_path)
+            # A folder copied from a read-only one can't be moved
+            staged_path.chmod(staged_path.stat().st_mode | stat.S_IRWXU)
+            if force:
+                with contextlib.suppress(FileNotFoundError):
+                    dest_path.rename(replaced_path)
+            try:
+                staged_path.rename(dest_path)
+            except OSError:
+                if self.get_installed_skill_path(skill_name) is None:
+                    if replaced_path.exists():
+                        replaced_path.rename(dest_path)
+                    raise
+                logger.info(f"Skill {skill_name} was installed by another process meanwhile")
 
         logger.info(f"Installed skill: {skill_name} to {dest_path}")
         return dest_path
@@ -291,7 +312,7 @@ class SkillMarketplace:
         Args:
             skill_name: Name of the skill to uninstall
         """
-        skill_path = self.install_path / skill_name
+        skill_path = self._install_location(skill_name)
 
         if not skill_path.exists():
             raise MarketplaceError(f"Skill not installed: {skill_name}")
@@ -311,7 +332,8 @@ class SkillMarketplace:
 
         installed = []
         for skill_path in self.install_path.iterdir():
-            if not skill_path.is_dir():
+            # Also passes over what MarketplaceSkillToolset keeps here: a folder of skills for each source
+            if not (skill_path / "SKILL.md").exists():
                 continue
 
             try:
@@ -332,7 +354,7 @@ class SkillMarketplace:
         Returns:
             Path to the skill if installed, None otherwise
         """
-        skill_path = self.install_path / skill_name
+        skill_path = self._install_location(skill_name)
         if skill_path.exists() and (skill_path / "SKILL.md").exists():
             return skill_path
         return None

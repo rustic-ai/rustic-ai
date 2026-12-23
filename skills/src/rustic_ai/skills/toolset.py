@@ -517,7 +517,7 @@ class MarketplaceSkillToolset(ReActToolset):
         """Install skills from marketplace and create inner toolset."""
         if self._inner_toolset is None:
             # Import here to avoid circular imports
-            from .marketplace import SkillMarketplace
+            from .marketplace import MarketplaceError, SkillMarketplace
 
             # Configure marketplace
             marketplace_kwargs = {}
@@ -528,11 +528,26 @@ class MarketplaceSkillToolset(ReActToolset):
 
             marketplace = SkillMarketplace(**marketplace_kwargs)
 
-            # Install each skill
+            known_sources = [source.name for source in marketplace.list_sources()]
+            if self.source not in known_sources:
+                raise ValueError(f"Unknown skill source '{self.source}'. Known sources: {', '.join(known_sources)}")
+
+            # Two sources can have a skill of the same name
+            marketplace.install_path = marketplace.install_path / self.source
+
+            # Install each skill, unless it is installed already: a spec is loaded many times.
             installed_paths = []
             for skill_name in self.skill_names:
                 try:
-                    installed_path = marketplace.install(skill_name, force=self.force)
+                    installed_path = None if self.force else marketplace.get_installed_skill_path(skill_name)
+                    if installed_path is None:
+                        try:
+                            installed_path = marketplace.install(skill_name, source_name=self.source, force=self.force)
+                        except MarketplaceError:
+                            # Another process may have installed it since
+                            installed_path = None if self.force else marketplace.get_installed_skill_path(skill_name)
+                            if installed_path is None:
+                                raise
                     installed_paths.append(installed_path)
                 except Exception as e:
                     raise ValueError(f"Failed to install skill '{skill_name}': {e}")
@@ -559,18 +574,20 @@ class MarketplaceSkillToolset(ReActToolset):
         """
         Serialize to dict, keeping only marketplace reference (not local paths).
         """
-        data = {
+        data: Dict[str, Any] = {
             "source": self.source,
             "skill_names": self.skill_names,
             "execution_config": self.execution_config.model_dump(),
         }
 
-        if self.tool_prefix:
+        if self.tool_prefix is not None:
             data["tool_prefix"] = self.tool_prefix
         if self.install_path:
             data["install_path"] = self.install_path
         if self.cache_path:
             data["cache_path"] = self.cache_path
+        if self.force:
+            data["force"] = True
 
         return data
 

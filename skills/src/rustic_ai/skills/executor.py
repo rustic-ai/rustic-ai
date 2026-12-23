@@ -120,8 +120,8 @@ class ScriptExecutor:
                 exit_code=-1,
             )
 
-        # Build command
-        cmd = interpreter + [str(script.path)]
+        # Build command. The script runs in another directory, so its path can't be relative to ours.
+        cmd = interpreter + [str(script.path.absolute())]
 
         # Prepare environment
         env = os.environ.copy()

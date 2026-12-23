@@ -409,6 +409,8 @@ properties:
 
 ### Marketplace Integration
 
+The toolset installs its skills the first time it loads, in a folder for their source, such as `/tmp/rustic-skills/anthropic/pdf`. It uses the installed ones after that. Set `force=True` to install them again each time it loads. Agents that share the install path share the skill, so this also replaces it for them.
+
 ```python
 from rustic_ai.skills import MarketplaceSkillToolset
 
@@ -478,8 +480,7 @@ else:
 ```python
 from rustic_ai.skills import parse_skill
 
-# The path must be absolute: scripts run in their own folder
-skill = parse_skill(Path("./my-skill").resolve())
+skill = parse_skill(Path("./my-skill"))
 script = skill.get_script("process_data")
 
 executor = ScriptExecutor()
@@ -782,8 +783,7 @@ composite = CompositeToolset(
 **Check:**
 1. Script has a supported extension
 2. Correct interpreter is installed
-3. Skill path is absolute
-4. Timeout is sufficient
+3. Timeout is sufficient
 
 ### Issue: Skill Not Found
 
