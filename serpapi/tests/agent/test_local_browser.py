@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from playwright.async_api import Error as PlaywrightError
@@ -269,3 +270,69 @@ class TestTabs:
         assert google is google_again and google is not bing
         assert opened == [google, bing]
         assert browser._page is main
+
+    def test_a_hidden_window_opens_tabs_in_the_background(self):
+        browser = LocalBrowser(BrowserOptions(headless=False), LOGGER)
+        main = MagicMock(is_closed=MagicMock(return_value=False))
+        cdp = MagicMock(send=AsyncMock(return_value={"windowId": 1}), detach=AsyncMock())
+        context = MagicMock(pages=[main], new_page=AsyncMock(), new_cdp_session=AsyncMock(return_value=cdp))
+        main.context = context
+        tab = MagicMock()
+
+        async def opened():
+            return tab
+
+        context.expect_page.return_value.__aenter__ = AsyncMock(side_effect=lambda: MagicMock(value=opened()))
+        context.expect_page.return_value.__aexit__ = AsyncMock(return_value=False)
+
+        with patch.object(browser, "_ensure_context", AsyncMock(return_value=context)):
+            assert asyncio.run(browser.page("google")) is tab
+
+        cdp.send.assert_awaited_with("Target.createTarget", {"url": "about:blank", "background": True})
+        context.new_page.assert_not_awaited()
+
+
+@pytest.mark.skipif(
+    os.getenv("RUSTIC_LOCAL_SERP_LIVE") != "1", reason="set RUSTIC_LOCAL_SERP_LIVE=1 to open a real Chrome window"
+)
+def test_the_real_window_stays_minimized_until_shown(tmp_path):
+    (tmp_path / "next.html").write_text("<p>second page</p>")
+    for name in ("google", "bing", "duckduckgo"):
+        (tmp_path / f"{name}.html").write_text(
+            f"<p>{name}</p><button id='ok' onclick='this.remove()'>Accept</button><a id='next' href='next.html'>Next</a>"
+        )
+
+    async def window_state(browser):
+        page = await browser.page()
+        cdp = await page.context.new_cdp_session(page)
+        try:
+            return (await cdp.send("Browser.getWindowForTarget"))["bounds"]["windowState"]
+        finally:
+            await cdp.detach()
+
+    async def check():
+        browser = LocalBrowser(
+            BrowserOptions(headless=False, user_data_dir=str(tmp_path / "profile"), navigation_timeout_s=10), LOGGER
+        )
+        try:
+            tabs = {name: browser.tab(name) for name in ("google", "bing", "duckduckgo")}
+            pages = await asyncio.gather(
+                *(tab.goto((tmp_path / f"{name}.html").as_uri(), ["#ok"]) for name, tab in tabs.items())
+            )
+            for name, page in zip(tabs, pages):
+                assert f"<p>{name}</p>" in page.html
+                assert "Accept" not in page.html
+            following = await asyncio.gather(*(tab.click_next("#next") for tab in tabs.values()))
+            assert all("second page" in page.html for page in following)
+            assert await window_state(browser) == "minimized"
+
+            await tabs["bing"].show_window()
+            await asyncio.sleep(0.5)
+            assert await window_state(browser) == "normal"
+            await tabs["bing"].hide_window()
+            await asyncio.sleep(0.5)
+            assert await window_state(browser) == "minimized"
+        finally:
+            await browser.close()
+
+    asyncio.run(check())

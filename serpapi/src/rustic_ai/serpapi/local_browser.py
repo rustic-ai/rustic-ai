@@ -150,6 +150,8 @@ class LocalBrowser:
         self._tabs: Dict[str, Page] = {}
         # Tabs searched at once all ask for the browser; only one of them may launch it.
         self._launch_lock: Optional[asyncio.Lock] = None
+        # Hidden tabs open one at a time: each takes the next page the browser reports.
+        self._tab_lock = asyncio.Lock()
         self._headless = options.headless
         self._channel = options.channel
         self._profile_suffix: Optional[str] = None
@@ -278,7 +280,8 @@ class LocalBrowser:
             page = self._tabs.get(tab)
             if page is None or page.is_closed():
                 await self.page()  # the main tab first, so a fresh headed window is minimized before tabs open
-                page = await context.new_page()
+                hidden = not self._headless and self._options.hide_window
+                page = await (self._open_hidden_tab(context) if hidden else context.new_page())
                 page.set_default_timeout(self._options.navigation_timeout_s * 1000)
                 self._tabs[tab] = page
             return page
@@ -288,6 +291,18 @@ class LocalBrowser:
             if not self._headless and self._options.hide_window:
                 await self.hide_window()
         return self._page
+
+    async def _open_hidden_tab(self, context: BrowserContext) -> Page:
+        """Open a tab in the background: `context.new_page()` would restore the minimized window."""
+        main = await self.page()
+        async with self._tab_lock:
+            cdp = await context.new_cdp_session(main)
+            try:
+                async with context.expect_page() as opened:
+                    await cdp.send("Target.createTarget", {"url": "about:blank", "background": True})
+                return await opened.value
+            finally:
+                await cdp.detach()
 
     async def close(self) -> None:
         """Close the browser; the next call that needs it launches it again."""

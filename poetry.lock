@@ -9469,7 +9469,7 @@ url = "router"
 
 [[package]]
 name = "rusticai-serpapi"
-version = "1.6.1"
+version = "1.6.2"
 description = "Rustic AI module supporting Search through SerpApi"
 optional = false
 python-versions = ">=3.13,<3.14"
