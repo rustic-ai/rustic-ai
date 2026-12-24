@@ -22,6 +22,7 @@ import pytest
 
 from rustic_ai.core.agents.testutils import ProbeAgent
 from rustic_ai.core.guild import Agent, agent
+from rustic_ai.core.guild.agent_ext.mixins.health import AgentActivity
 from rustic_ai.core.guild.builders import AgentBuilder, GuildBuilder
 from rustic_ai.core.guild.g2g import (
     REMOTE_REQUEST_FAILED_FORMAT,
@@ -42,14 +43,17 @@ from rustic_ai.core.guild.g2g import (
 from rustic_ai.core.messaging import AgentTag, GuildStackEntry, Message, Priority
 from rustic_ai.core.messaging.core.boundary_client import BoundaryClient
 from rustic_ai.core.messaging.core.message import (
+    ProcessStatus,
     RoutingDestination,
     RoutingRule,
     RoutingSlip,
 )
 from rustic_ai.core.utils import JsonDict
+from rustic_ai.core.utils.basic_class_utils import get_qualified_class_name
 
 BACKEND: tuple[str, str, JsonDict] = ("rustic_ai.core.messaging.backend", "InMemoryMessagingBackend", {})
 FORGE = AgentTag(id="forge_runtime", name="Forge")
+ACTIVITY = get_qualified_class_name(AgentActivity)
 GOLDEN = Path(__file__).parent / "golden" / "remote_request_failed_forge.json"
 
 PENDING_FIELDS = {
@@ -132,10 +136,22 @@ class Remote(BoundaryAgent):
             origin_guild_stack=list(request.origin_guild_stack),
         )
 
-    def answer(self, request: Message, payload: Optional[JsonDict] = None, format: str = "MyStateResponse") -> Message:
+    def answer(
+        self,
+        request: Message,
+        payload: Optional[JsonDict] = None,
+        format: str = "MyStateResponse",
+        status: Optional[ProcessStatus] = None,
+    ) -> Message:
         message = self.build(request, format, payload or {"result": "answered"})
+        message.process_status = status
         self.publish(message)
         return message
+
+    def activity(self, request: Message, agent_id: str, kind: str) -> Message:
+        """One of the service's agents reporting what it is doing for the request."""
+        payload = {"kind": kind, "origin_guild_id": "asking", "agent": {"id": agent_id, "name": agent_id.title()}}
+        return self.answer(request, payload, format=ACTIVITY)
 
     def target_down(self, request: Message, stack: Optional[List[GuildStackEntry]] = None) -> Message:
         message = self.build(
@@ -205,7 +221,9 @@ class Setup:
             .bootstrap(database, org_id)
         )
         self.gateway: GatewayAgent = self.asking._add_local_agent(  # type: ignore
-            gateway_spec(returned_formats=["MyStateResponse", "MyProgress"], progress_formats=["MyProgress"])
+            gateway_spec(
+                returned_formats=["MyStateResponse", "MyProgress", ACTIVITY], progress_formats=["MyProgress", ACTIVITY]
+            )
         )
         self.envoy: EnvoyAgent = self.asking._add_local_agent(  # type: ignore
             AgentBuilder(EnvoyAgent)
@@ -439,6 +457,110 @@ def test_progress_restarts_the_deadline(make_setup):
     failure = s.collector.got(REMOTE_REQUEST_FAILED_FORMAT)[0]
     assert failure.payload["reason"] == "deadline"
     assert failure.session_state == {"turn": "t1"}
+
+
+def test_an_answer_in_parts_ends_at_the_first_one_not_running(make_setup, caplog):
+    s = make_setup(deadline=30)
+    request = s.forwarded(s.ask("t1"))
+    saga_id = request.origin_guild_stack[-1].saga_id
+
+    for n in (1, 2):
+        s.remote.answer(request, {"part": n}, status=ProcessStatus.RUNNING)
+        assert wait_until(lambda: len(s.collector.got("MyStateResponse")) == n)
+        assert saga_id in s.gateway._pending, "still open"
+    s.remote.answer(request, {"part": 3}, status=ProcessStatus.COMPLETED)
+    assert wait_until(lambda: get_decided_state_key(saga_id) in s.state())
+    s.remote.answer(request, {"part": 4}, status=ProcessStatus.RUNNING)
+    assert wait_until(lambda: count_logged(caplog, "already decided (answered)") == 1)
+
+    parts = s.collector.got("MyStateResponse")
+    assert [p.payload["part"] for p in parts] == [1, 2, 3]
+    assert all(p.session_state == {"turn": "t1"} for p in parts), "each part has the turn's context"
+    assert get_saga_state_key(saga_id) not in s.state()
+
+
+def test_an_answer_in_parts_restarts_the_deadline_and_can_still_fail(make_setup):
+    s = make_setup(deadline=1.0)
+    request = s.forwarded(s.ask("t1"))
+    time.sleep(0.6)
+    s.remote.answer(request, status=ProcessStatus.RUNNING)
+    assert wait_until(lambda: len(s.collector.got("MyStateResponse")) == 1)
+    part_at = time.time()
+
+    assert wait_until(lambda: len(s.collector.got(REMOTE_REQUEST_FAILED_FORMAT)) == 1)
+    assert time.time() - part_at >= 0.9, "a deadline's worth after the part"
+
+
+def test_an_error_answer_ends_the_request(make_setup):
+    s = make_setup(deadline=30)
+    request = s.forwarded(s.ask("t1"))
+    s.remote.answer(request, status=ProcessStatus.ERROR)
+    assert wait_until(lambda: get_decided_state_key(request.origin_guild_stack[-1].saga_id) in s.state())
+
+
+def test_a_tracked_request_leaves_without_the_asking_turns_status(make_setup):
+    """The service's answers inherit the request's status, so ``running`` would keep the request open."""
+    s = make_setup(deadline=30)
+    sent = []
+    for format in ("MyStateRequest", "MyNotice"):
+        message = Message(
+            id_obj=s.probe._generate_id(Priority.NORMAL),
+            topics="outbound",
+            sender=s.probe.get_agent_tag(),
+            payload={"question": "q"},
+            format=format,
+            process_status=ProcessStatus.RUNNING,
+        )
+        s.probe._client.publish(message)
+        sent.append(message.id)
+    assert s.forwarded(sent[0]).process_status is None
+    assert s.forwarded(sent[1]).process_status == ProcessStatus.RUNNING, "an untracked message goes as it is"
+
+
+def kinds(s: Setup, agent_id: str) -> List[str]:
+    return [m.payload["kind"] for m in s.collector.got(ACTIVITY) if m.payload["agent"]["id"] == agent_id]
+
+
+@pytest.mark.parametrize("ending", ["answer", "target_down", "deadline"])
+def test_the_requests_end_reports_its_agents_idle(make_setup, caplog, ending):
+    s = make_setup(deadline=1.0 if ending == "deadline" else 30)
+    request = s.forwarded(s.ask("t1"))
+    s.remote.activity(request, "planner", "working")
+    s.remote.activity(request, "planner", "idle")
+    s.remote.activity(request, "analyst", "working")
+    assert wait_until(lambda: kinds(s, "analyst") == ["working"])
+
+    if ending == "answer":
+        s.remote.answer(request, status=ProcessStatus.RUNNING)
+        assert wait_until(lambda: len(s.collector.got("MyStateResponse")) == 1)
+        assert kinds(s, "analyst") == ["working"], "a part of the answer isn't the end"
+        s.remote.answer(request)
+    elif ending == "target_down":
+        s.remote.target_down(request)
+
+    assert wait_until(lambda: kinds(s, "analyst") == ["working", "idle"])
+    idle = s.collector.got(ACTIVITY)[-1]
+    assert idle.payload["agent"] == {"id": "analyst", "name": "Analyst"}
+    assert idle.session_state == {"turn": "t1"}
+    s.remote.activity(request, "analyst", "idle")  # its own report, too late
+    assert wait_until(lambda: count_logged(caplog, "already decided") == 1)
+    assert kinds(s, "analyst") == ["working", "idle"]
+    assert kinds(s, "planner") == ["working", "idle"], "one that had finished isn't reported again"
+    assert s.gateway._active == {}
+
+
+def test_an_agent_at_work_on_another_request_stays_working(make_setup):
+    s = make_setup(deadline=30)
+    first, second = s.forwarded(s.ask("t1")), s.forwarded(s.ask("t2"))
+    for request in (first, second):
+        s.remote.activity(request, "analyst", "working")
+    assert wait_until(lambda: kinds(s, "analyst") == ["working"] * 2)
+
+    s.remote.answer(first)
+    assert wait_until(lambda: get_decided_state_key(first.origin_guild_stack[-1].saga_id) in s.state())
+    assert kinds(s, "analyst") == ["working"] * 2
+    s.remote.answer(second)
+    assert wait_until(lambda: kinds(s, "analyst") == ["working", "working", "idle"])
 
 
 def test_untracked_format_is_never_failed(make_setup, caplog):

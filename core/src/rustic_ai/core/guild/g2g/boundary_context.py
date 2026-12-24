@@ -121,7 +121,9 @@ class BoundaryContext(ProcessContext[MDT]):
             saga_id: A saga id to record in the stack entry even when there is no session state to save,
                 so the answer can be matched to this request. Generated when omitted and there is
                 session state.
-            reply_expected: Mark the stack entry as waiting for an answer (a tracked request).
+            reply_expected: Mark the stack entry as waiting for an answer (a tracked request). The copy sent
+                has no process_status: the target's messages inherit it, and theirs says whether an answer is
+                the last.
             extra_guild_state: Further guild state entries to write in the same update as the saga state.
 
         Returns:
@@ -158,6 +160,7 @@ class BoundaryContext(ProcessContext[MDT]):
                 ),
                 "origin_guild_stack": new_stack,
                 "session_state": {},  # Clear session_state - never cross guild boundaries
+                "process_status": None if reply_expected else message.process_status,
             },
         )
 
