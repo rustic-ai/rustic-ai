@@ -9131,7 +9131,7 @@ url = "claude"
 
 [[package]]
 name = "rusticai-core"
-version = "1.5.8"
+version = "1.5.9"
 description = "Rustic AI’s modular, agentic AI framework for building human-centered, multi-agent workflows"
 optional = false
 python-versions = ">=3.13,<3.14"

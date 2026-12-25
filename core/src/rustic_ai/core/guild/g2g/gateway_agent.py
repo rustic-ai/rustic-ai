@@ -13,10 +13,11 @@ The GuildStackEntry contains guild_id and optional saga_id for session state pre
 Tracked requests (an envoy's request_formats, marked reply_expected on their stack entry) are decided
 here, once each. The first of these decides:
 
-- the answer (a returned format that isn't a progress format);
+- the answer (a returned format that isn't a progress format). A target that answers in several messages
+  marks all but the last ``running`` (``process_status``): those are passed on and the request stays open;
 - the runtime's RemoteRequestFailed for a target that is down, accepted whatever returned_formats lists;
 - the request's reply_deadline_seconds passing, counted from when it was forwarded and started again by
-  each progress reply.
+  each progress reply and each ``running`` part of an answer.
 
 The decision is recorded in memory before the next message is taken, and in guild state
 (``g2g_decided.<saga_id>``, removed after a day), so whatever arrives later for the request is dropped
@@ -24,6 +25,10 @@ with a log line. A failure is sent into this guild as a RemoteRequestFailed, as 
 the target. The gateway takes returned messages for tracked requests only once guild state has loaded,
 and on loading it rebuilds its pending requests and decisions from it and fails the overdue ones.
 Untracked formats are handled as they always were.
+
+A decided request is finished, so its target's agents are too: the gateway reports as idle those whose
+latest AgentActivity for the request said otherwise. Their own last report comes after the answer, or never
+if the target died. It keeps those reports in memory only.
 """
 
 from dataclasses import dataclass
@@ -34,6 +39,10 @@ from typing import Dict, List, Optional
 from pydantic import BaseModel, Field
 
 from rustic_ai.core.guild import agent
+from rustic_ai.core.guild.agent_ext.mixins.health import (
+    AgentActivity,
+    AgentActivityKind,
+)
 from rustic_ai.core.guild.dsl import GuildTopics
 from rustic_ai.core.guild.g2g.boundary_agent import BoundaryAgent, BoundaryAgentProps
 from rustic_ai.core.guild.g2g.boundary_context import (
@@ -49,6 +58,7 @@ from rustic_ai.core.guild.g2g.models import (
     RemoteRequestFailed,
 )
 from rustic_ai.core.messaging import ForwardHeader, GuildStackEntry, Message
+from rustic_ai.core.messaging.core.message import ProcessStatus
 from rustic_ai.core.state.models import (
     StateFetchResponse,
     StateOwner,
@@ -56,7 +66,10 @@ from rustic_ai.core.state.models import (
     StateUpdateResponse,
 )
 from rustic_ai.core.utils import JsonDict
+from rustic_ai.core.utils.basic_class_utils import get_qualified_class_name
 from rustic_ai.core.utils.gemstone_id import GemstoneID
+
+ACTIVITY_FORMAT = get_qualified_class_name(AgentActivity)
 
 # How long the record of a decided request is kept.
 DECIDED_RETENTION_SECONDS = 24 * 60 * 60
@@ -304,12 +317,15 @@ class GatewayAgent(BoundaryAgent[GatewayAgentProps]):
             )
             return
 
-        self._forward_returned(ctx)
+        self._forward_returned(ctx, keep_saga=ctx.message.format in self.config.progress_formats)
 
-    def _forward_returned(self, ctx: BoundaryContext, decided_update: Optional[JsonDict] = None) -> None:
+    def _forward_returned(
+        self, ctx: BoundaryContext, decided_update: Optional[JsonDict] = None, keep_saga: bool = False
+    ) -> None:
         """Pop this guild from the stack, restore the saga's session state and send the message into the guild.
 
         decided_update: guild state entries recording a decision, written in the same update as the saga cleanup.
+        keep_saga: leave the saga in place, for what follows.
         """
         # Pop this guild from the stack
         new_stack = list(ctx.message.origin_guild_stack)
@@ -321,10 +337,9 @@ class GatewayAgent(BoundaryAgent[GatewayAgentProps]):
         if popped_entry.saga_id:
             state_key = get_saga_state_key(popped_entry.saga_id)
             restored_session_state = self._guild_state.get(state_key)
-            # Clean up saga state after restoration using StateRefresherMixin; a progress report
-            # leaves it for the answer that follows.
+            # Clean up saga state after restoration using StateRefresherMixin, unless more follows.
             cleanup: JsonDict = dict(decided_update or {})
-            if restored_session_state is not None and ctx.message.format not in self.config.progress_formats:
+            if restored_session_state is not None and not keep_saga:
                 cleanup[state_key] = None
             if cleanup:
                 self.update_guild_state(
@@ -387,6 +402,8 @@ class GatewayAgent(BoundaryAgent[GatewayAgentProps]):
         self._pending: Dict[str, JsonDict] = {}
         self._progress_at: Dict[str, float] = {}
         self._decided: Dict[str, JsonDict] = {}
+        # By saga id, then agent id: the latest report of each of the target's agents that isn't idle.
+        self._active: Dict[str, Dict[str, JsonDict]] = {}
         self._before_load: List[Message] = []
         self._unknown: List[_HeldMessage] = []
         self._timer: Optional[threading.Timer] = None
@@ -427,6 +444,9 @@ class GatewayAgent(BoundaryAgent[GatewayAgentProps]):
         for saga_id in list(self._progress_at):
             if saga_id not in pending:
                 del self._progress_at[saga_id]
+        for saga_id in list(self._active):
+            if saga_id not in pending:
+                del self._active[saga_id]
 
     def on_state_updated(self, new_state: JsonDict, ctx: agent.ProcessContext) -> None:
         payload = ctx.payload
@@ -490,12 +510,38 @@ class GatewayAgent(BoundaryAgent[GatewayAgentProps]):
             }
             failure.setdefault("reason", "target_down")
             self._fail(saga_id, entry, failure, message)
-        elif message.format in self.config.progress_formats:
+        elif message.format in self.config.progress_formats or message.process_status == ProcessStatus.RUNNING:
             self._progress_at[saga_id] = time.time()
-            self._forward_returned(ctx)
+            self._note_activity(saga_id, message)
+            self._forward_returned(ctx, keep_saga=True)
             self._arm_timer()
         else:
+            active = self._active.pop(saga_id, {})
             self._forward_returned(ctx, self._decide(saga_id, "answered"))
+            self._report_idle(ctx, active)
+
+    def _note_activity(self, saga_id: str, message: Message) -> None:
+        """Keep the latest report of each of the target's agents, until it reports idle."""
+        if message.format != ACTIVITY_FORMAT:
+            return
+        agent_id = (message.payload.get("agent") or {}).get("id")
+        if not agent_id:
+            return
+        active = self._active.setdefault(saga_id, {})
+        if message.payload.get("kind") == AgentActivityKind.IDLE.value:
+            active.pop(agent_id, None)
+        else:
+            active[agent_id] = dict(message.payload)
+
+    def _report_idle(self, ctx: BoundaryContext, active: Dict[str, JsonDict]) -> None:
+        """Report a decided request's agents idle, in the context its answer or failure was sent in. An agent
+        still at work on another request of this guild's is left as it is."""
+        for agent_id, report in active.items():
+            if any(agent_id in others for others in self._active.values()):
+                continue
+            ctx.send_dict(
+                {**report, "kind": AgentActivityKind.IDLE.value, "reason": None}, ACTIVITY_FORMAT, forwarding=True
+            )
 
     def _decide(self, saga_id: str, outcome: str) -> JsonDict:
         """Record the decision in memory, and return the guild state update that records it."""
@@ -531,6 +577,7 @@ class GatewayAgent(BoundaryAgent[GatewayAgentProps]):
         origin.topic_published_to = topic
         ctx = self._context_for(origin)
         session_state = self._guild_state.get(get_saga_state_key(saga_id))
+        active = self._active.pop(saga_id, {})
 
         self.update_guild_state(
             ctx,
@@ -545,6 +592,7 @@ class GatewayAgent(BoundaryAgent[GatewayAgentProps]):
         ctx.set_origin_stack(stack[:-1])
         ctx.update_context(session_state or {})
         ctx.send_dict(failure, REMOTE_REQUEST_FAILED_FORMAT, forwarding=True)
+        self._report_idle(ctx, active)
 
     def _check_records(self, ctx: agent.ProcessContext) -> None:
         """Fail overdue requests and remove decision records older than the retention."""
