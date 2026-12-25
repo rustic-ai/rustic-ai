@@ -38,7 +38,6 @@ A request for the LLM to process.
 ```python
 class ChatCompletionRequest(BaseModel):
     messages: List[Union[SystemMessage, UserMessage, AssistantMessage, ToolMessage, FunctionMessage]]
-    model: Optional[str] = None  # Overrides the default model if specified
     temperature: Optional[float] = None
     max_tokens: Optional[int] = None
     tools: Optional[List[ChatCompletionTool]] = None
@@ -62,11 +61,10 @@ Sent when the LLM has generated a response:
 ```python
 class ChatCompletionResponse(BaseModel):
     id: str
-    object: str
     created: int
     model: str
-    choices: List[ChatCompletionResponseChoice]
-    usage: Optional[ChatCompletionUsage] = None
+    choices: List[Choice]
+    usage: Optional[CompletionUsage] = None
 ```
 
 The `choices` field contains the generated responses, potentially including tool calls.
@@ -164,19 +162,18 @@ The agent responds with a `ChatCompletionResponse` containing the LLM's response
 ```python
 ChatCompletionResponse(
     id="response-12345",
-    object="chat.completion",
     created=1685960528,
     model="gpt-4o",
     choices=[
-        ChatCompletionResponseChoice(
+        Choice(
             index=0,
             message=AssistantMessage(
                 content="Rustic AI is a multi-agent framework that can be used to build..."
             ),
-            finish_reason="stop"
+            finish_reason=FinishReason.stop
         )
     ],
-    usage=ChatCompletionUsage(
+    usage=CompletionUsage(
         prompt_tokens=25,
         completion_tokens=114,
         total_tokens=139

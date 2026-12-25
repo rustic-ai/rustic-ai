@@ -34,7 +34,8 @@ properties:
 ```yaml
 properties:
   request_preprocessors:
-    - kind: rustic_ai.llm_agent.plugins.request_preprocessor.SystemPromptInjector
+    # Your own subclass of rustic_ai.llm_agent.plugins.request_preprocessor.RequestPreprocessor
+    - kind: your_package.preprocessors.SystemPromptInjector
       additional_prompt: !code prompts/extra_instructions.txt
 ```
 

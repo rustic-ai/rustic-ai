@@ -24,11 +24,10 @@ The multiprocess execution engine consists of three main components:
 - **Process Health Monitoring**: Real-time monitoring of agent process status
 - **Resource Management**: Proper cleanup of processes and shared memory
 - **Fault Tolerance**: Automatic detection and handling of crashed processes
-- **Process Information**: Detailed process info including PID, status, and memory usage
-- **Cross-platform Support**: Uses 'spawn' start method for compatibility
+- **Process Information**: Each process's PID, name, status and exit code
 
 ### Integration Features
-- **Messaging Support**: Works seamlessly with socket messaging and Redis backends
+- **Messaging Support**: Works with messaging backends that cross processes, such as Redis
 - **Dependency Injection**: Full support for agent dependencies across processes
 - **Guild Integration**: Complete integration with guild lifecycle management
 - **Statistics**: Comprehensive engine and process statistics
@@ -41,40 +40,34 @@ The multiprocess execution engine consists of three main components:
 from rustic_ai.core.guild.execution.multiprocess import MultiProcessExecutionEngine
 
 # Create engine with default CPU count
-engine = MultiProcessExecutionEngine(guild_id="my-guild")
+engine = MultiProcessExecutionEngine(guild_id="my-guild", organization_id="my-org")
 
 # Create engine with specific process limit
-engine = MultiProcessExecutionEngine(guild_id="my-guild", max_processes=8)
+engine = MultiProcessExecutionEngine(guild_id="my-guild", organization_id="my-org", max_processes=8)
 ```
 
 ### With Guild
 
 ```python
-from rustic_ai.core.guild import Guild
+from rustic_ai.core.guild.builders import GuildBuilder
 from rustic_ai.core.guild.execution.multiprocess import MultiProcessExecutionEngine
-from rustic_ai.core.messaging.core.messaging_config import MessagingConfig
 
-# Create messaging config that works well with multiprocess (Redis recommended)
-messaging_config = MessagingConfig(
-    backend_module="rustic_ai.redis.messaging.backend",
-    backend_class="RedisMessagingBackend",
-    backend_config={
-        "redis_client": {
-            "host": "localhost",
-            "port": 6379,
-            "ssl": False
+# Create guild with multiprocess engine, and messaging that crosses processes (Redis recommended)
+guild = (
+    GuildBuilder("cpu_intensive_guild", "CPU Intensive Guild", "Runs each agent in its own process")
+    .set_execution_engine(MultiProcessExecutionEngine.get_qualified_class_name())
+    .set_messaging(
+        backend_module="rustic_ai.redis.messaging.backend",
+        backend_class="RedisMessagingBackend",
+        backend_config={
+            "redis_client": {
+                "host": "localhost",
+                "port": 6379,
+                "ssl": False
+            }
         }
-    }
-)
-
-# Create guild with multiprocess engine
-guild = Guild(
-    guild_id="cpu_intensive_guild",
-    execution_engine=MultiProcessExecutionEngine(
-        guild_id="cpu_intensive_guild",
-        max_processes=multiprocessing.cpu_count()
-    ),
-    messaging_config=messaging_config
+    )
+    .launch(organization_id="my-org")
 )
 
 # Launch CPU-intensive agents
@@ -88,23 +81,23 @@ for i in range(4):
 ### CPU-Intensive Workloads
 
 ```python
-from rustic_ai.core.guild import AgentBuilder
+from rustic_ai.core.guild.builders import AgentBuilder
 import multiprocessing
 
 # Create agents for parallel computation
 def create_computation_agents(guild, data_chunks):
     engine = MultiProcessExecutionEngine(
         guild_id=guild.id,
+        organization_id=guild.organization_id,
         max_processes=multiprocessing.cpu_count()
     )
     
     agents = []
     for i, chunk in enumerate(data_chunks):
-        agent_spec = (AgentBuilder()
+        agent_spec = (AgentBuilder(ComputeAgent)
             .set_name(f"compute_worker_{i}")
             .set_description(f"Process data chunk {i}")
-            .set_class_name("ComputeAgent")
-            .add_dependency("data_chunk", chunk)
+            .set_properties({"data_chunk": chunk})
             .build_spec())
         
         guild.launch_agent(agent_spec, execution_engine=engine)
@@ -140,7 +133,7 @@ print(f"Max processes: {stats['max_processes']}")
 ```python
 import time
 
-def robust_agent_management(engine, guild_id):
+def robust_agent_management(guild, engine, agent_specs):
     """Example of robust agent management with fault tolerance."""
     
     while True:
@@ -148,20 +141,12 @@ def robust_agent_management(engine, guild_id):
             # Clean up any dead processes
             engine.cleanup_dead_processes()
             
-            # Check each agent
-            agents = engine.get_agents_in_guild(guild_id)
-            for agent_id in list(agents.keys()):
-                if not engine.is_agent_running(guild_id, agent_id):
-                    print(f"Agent {agent_id} has died, restarting...")
-                    
-                    # Get the agent spec for restarting
-                    agent_spec = agents[agent_id]
-                    
-                    # Remove the dead agent
-                    engine.stop_agent(guild_id, agent_id)
-                    
-                    # Restart the agent (would need proper guild integration)
-                    # guild.launch_agent(agent_spec, execution_engine=engine)
+            # Restart the agents that died. The engine lists only the running ones,
+            # so keep the specs of those you launched.
+            for agent_spec in agent_specs:
+                if not engine.is_agent_running(guild.id, agent_spec.id):
+                    print(f"Agent {agent_spec.id} has died, restarting...")
+                    guild.launch_agent(agent_spec, execution_engine=engine)
             
             time.sleep(5)  # Check every 5 seconds
             
@@ -171,7 +156,7 @@ def robust_agent_management(engine, guild_id):
             break
         except Exception as e:
             print(f"Error in monitoring: {e}")
-            time.sleep(0.01)
+            time.sleep(5)
 ```
 
 ## Configuration Options
@@ -181,6 +166,7 @@ def robust_agent_management(engine, guild_id):
 ```python
 engine = MultiProcessExecutionEngine(
     guild_id="my-guild",
+    organization_id="my-org",
     max_processes=8,  # Maximum concurrent processes (default: CPU count)
 )
 ```
@@ -208,12 +194,14 @@ messaging_config = MessagingConfig(
 
 ### Process Start Method
 
-The engine automatically sets the multiprocessing start method to 'spawn' for better cross-platform compatibility:
+The engine uses Python's start method and doesn't change it. On Linux with Python 3.13 that is 'fork'. Set 'spawn' yourself, before you create the engine:
 
 ```python
-# This is done automatically by the engine
 import multiprocessing
-multiprocessing.set_start_method('spawn', force=True)
+
+if __name__ == "__main__":
+    multiprocessing.set_start_method('spawn')
+    # Create the engine and launch the agents here
 ```
 
 ## API Reference
@@ -222,16 +210,17 @@ multiprocessing.set_start_method('spawn', force=True)
 
 #### Constructor
 
-```python
-__init__(guild_id: str, max_processes: Optional[int] = None)
+```text
+__init__(guild_id: str, organization_id: str, max_processes: Optional[int] = None)
 ```
 
 - `guild_id`: ID of the guild this engine manages
+- `organization_id`: ID of the organization the guild runs for
 - `max_processes`: Maximum number of processes (defaults to CPU count)
 
 #### Core Methods
 
-```python
+```text
 # Agent management
 run_agent(guild_spec, agent_spec, messaging_config, machine_id, **kwargs)
 stop_agent(guild_id: str, agent_id: str)
@@ -240,7 +229,7 @@ shutdown()
 # Agent querying
 get_agents_in_guild(guild_id: str) -> Dict[str, AgentSpec]
 is_agent_running(guild_id: str, agent_id: str) -> bool
-find_agents_by_name(guild_id: str, agent_name: str) -> List[AgentSpec]
+find_agents_by_name(guild_id: str, name: str) -> List[AgentSpec]
 
 # Process management
 get_process_info(guild_id: str, agent_id: str) -> Dict
@@ -252,7 +241,7 @@ cleanup_dead_processes()
 
 #### Core Methods
 
-```python
+```text
 run()  # Start the agent process
 shutdown()  # Stop the agent process
 is_alive() -> bool  # Check if process is alive
@@ -263,7 +252,7 @@ get_process_id() -> Optional[int]  # Get process PID
 
 #### Core Methods
 
-```python
+```text
 # Agent tracking
 add_agent(guild_id: str, agent_spec: AgentSpec, wrapper: MultiProcessAgentWrapper)
 remove_agent(guild_id: str, agent_id: str)
@@ -327,8 +316,8 @@ clear()
 ### Error Handling
 
 ```python
+engine = MultiProcessExecutionEngine(guild_id=guild.id, organization_id=guild.organization_id)
 try:
-    engine = MultiProcessExecutionEngine(guild_id="my-guild")
     guild.launch_agent(agent_spec, execution_engine=engine)
 except RuntimeError as e:
     if "Maximum number of processes" in str(e):
@@ -348,51 +337,48 @@ except Exception as e:
 
 ```python
 import multiprocessing
-from rustic_ai.core.guild import Guild, AgentBuilder
+import time
+from rustic_ai.core.guild.builders import AgentBuilder, GuildBuilder
 from rustic_ai.core.guild.execution.multiprocess import MultiProcessExecutionEngine
-from rustic_ai.core.messaging.core.messaging_config import MessagingConfig
 
 def parallel_data_processing():
-    # Create Redis messaging for cross-process communication
-    messaging_config = MessagingConfig(
-        backend_module="rustic_ai.redis.messaging.backend",
-        backend_class="RedisMessagingBackend",
-        backend_config={
-            "redis_client": {
-                "host": "localhost",
-                "port": 6379,
-                "ssl": False
+    # Create guild with Redis messaging for cross-process communication
+    guild = (
+        GuildBuilder("data_processing", "Data Processing", "Processes data in parallel")
+        .set_messaging(
+            backend_module="rustic_ai.redis.messaging.backend",
+            backend_class="RedisMessagingBackend",
+            backend_config={
+                "redis_client": {
+                    "host": "localhost",
+                    "port": 6379,
+                    "ssl": False
+                }
             }
-        }
-    )
-    
-    # Create guild with multiprocess engine
-    guild = Guild(
-        guild_id="data_processing",
-        messaging_config=messaging_config
+        )
+        .launch(organization_id="my-org")
     )
     
     engine = MultiProcessExecutionEngine(
-        guild_id="data_processing",
+        guild_id=guild.id,
+        organization_id=guild.organization_id,
         max_processes=multiprocessing.cpu_count()
     )
     
     # Create worker agents for parallel processing
     for i in range(4):
-        worker_spec = (AgentBuilder()
+        worker_spec = (AgentBuilder(DataProcessingAgent)
             .set_name(f"data_worker_{i}")
             .set_description(f"Process data partition {i}")
-            .set_class_name("DataProcessingAgent")
-            .add_dependency("partition_id", i)
+            .set_properties({"partition_id": i})
             .build_spec())
         
         guild.launch_agent(worker_spec, execution_engine=engine)
     
     # Create coordinator agent
-    coordinator_spec = (AgentBuilder()
+    coordinator_spec = (AgentBuilder(CoordinatorAgent)
         .set_name("coordinator")
         .set_description("Coordinate data processing tasks")
-        .set_class_name("CoordinatorAgent")
         .build_spec())
     
     guild.launch_agent(coordinator_spec, execution_engine=engine)
@@ -402,7 +388,7 @@ def parallel_data_processing():
         while True:
             stats = engine.get_engine_stats()
             print(f"Running agents: {stats['owned_agents_count']}")
-            time.sleep(0.01)
+            time.sleep(1)
     except KeyboardInterrupt:
         print("Shutting down...")
         guild.shutdown()
@@ -416,36 +402,41 @@ def monte_carlo_simulation(num_workers=None):
         num_workers = multiprocessing.cpu_count()
     
     # Setup with Redis messaging
-    messaging_config = MessagingConfig(
-        backend_module="rustic_ai.redis.messaging.backend",
-        backend_class="RedisMessagingBackend",
-        backend_config={
-            "redis_client": {
-                "host": "localhost",
-                "port": 6379,
-                "ssl": False
+    guild = (
+        GuildBuilder("monte_carlo", "Monte Carlo", "Runs a simulation in parallel")
+        .set_messaging(
+            backend_module="rustic_ai.redis.messaging.backend",
+            backend_class="RedisMessagingBackend",
+            backend_config={
+                "redis_client": {
+                    "host": "localhost",
+                    "port": 6379,
+                    "ssl": False
+                }
             }
-        }
+        )
+        .launch(organization_id="my-org")
     )
-    guild = Guild(guild_id="monte_carlo", messaging_config=messaging_config)
-    engine = MultiProcessExecutionEngine(guild_id="monte_carlo", max_processes=num_workers)
+    # One process for each worker, and one for the aggregator
+    engine = MultiProcessExecutionEngine(
+        guild_id=guild.id, organization_id=guild.organization_id, max_processes=num_workers + 1
+    )
     
     # Create simulation workers
     for i in range(num_workers):
-        worker_spec = (AgentBuilder()
+        worker_spec = (AgentBuilder(MonteCarloWorkerAgent)
             .set_name(f"simulation_worker_{i}")
-            .set_class_name("MonteCarloWorkerAgent")
-            .add_dependency("worker_id", i)
-            .add_dependency("num_samples", 1000000 // num_workers)
+            .set_description(f"Run part {i} of the simulation")
+            .set_properties({"worker_id": i, "num_samples": 1000000 // num_workers})
             .build_spec())
         
         guild.launch_agent(worker_spec, execution_engine=engine)
     
     # Create results aggregator
-    aggregator_spec = (AgentBuilder()
+    aggregator_spec = (AgentBuilder(ResultsAggregatorAgent)
         .set_name("results_aggregator")
-        .set_class_name("ResultsAggregatorAgent")
-        .add_dependency("expected_workers", num_workers)
+        .set_description("Combine the workers' results")
+        .set_properties({"expected_workers": num_workers})
         .build_spec())
     
     guild.launch_agent(aggregator_spec, execution_engine=engine)
@@ -464,17 +455,13 @@ DeprecationWarning: This process (pid=297226) is multi-threaded, use of fork() m
 
 This warning occurs because Python's multiprocessing module defaults to using the "fork" start method on POSIX systems. In multi-threaded environments (like test suites running with pytest), fork() can cause deadlocks since only the current thread survives in the child process while other threads' locks remain held.
 
-**Solution**: The codebase is configured to use the "spawn" start method instead:
+**Solution**: Use the "spawn" start method instead:
 
 ```python
 multiprocessing.set_start_method('spawn', force=True)
 ```
 
-This creates entirely new Python interpreter processes instead of forking, avoiding the multi-threading issues. This configuration is automatically applied in:
-
-- Core tests via `rustic-ai/core/tests/conftest.py`
-- Integration tests via individual test fixtures
-- Production code examples in documentation
+This creates entirely new Python interpreter processes instead of forking, avoiding the multi-threading issues. This repository's tests set it in `conftest.py` and `core/tests/conftest.py`; your own program must set it itself.
 
 **Performance Note**: The "spawn" method is slightly slower than "fork" since it needs to create new Python interpreters, but it's much safer and more predictable in multi-threaded environments.
 
@@ -575,23 +562,25 @@ def monitor_engine_performance(engine, guild_id):
 The multiprocess execution engine works well with the Redis Messaging Backend for cross-process communication:
 
 ```python
-from rustic_ai.core.messaging.core.messaging_config import MessagingConfig
+from rustic_ai.core.guild.builders import GuildBuilder
+from rustic_ai.core.guild.execution.multiprocess import MultiProcessExecutionEngine
 
-# Create Redis messaging config for multiprocess communication
-messaging_config = MessagingConfig(
-    backend_module="rustic_ai.redis.messaging.backend",
-    backend_class="RedisMessagingBackend",
-    backend_config={
-        "redis_client": {
-            "host": "localhost",
-            "port": 6379,
-            "ssl": False
+guild = (
+    GuildBuilder("my-guild", "My Guild", "Runs each agent in its own process")
+    .set_execution_engine(MultiProcessExecutionEngine.get_qualified_class_name())
+    .set_messaging(
+        backend_module="rustic_ai.redis.messaging.backend",
+        backend_class="RedisMessagingBackend",
+        backend_config={
+            "redis_client": {
+                "host": "localhost",
+                "port": 6379,
+                "ssl": False
+            }
         }
-    }
+    )
+    .launch(organization_id="my-org")
 )
-
-engine = MultiProcessExecutionEngine(guild_id="my-guild")
-guild = Guild(guild_id="my-guild", messaging_config=messaging_config)
 
 # Agents can now communicate across processes
 # via Redis pub/sub

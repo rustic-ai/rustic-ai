@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from typing import List, Literal, Optional, Union
+from typing import ClassVar, Dict, List, Literal, Optional, Union
 
 from jsonata import Jsonata
 from pydantic import BaseModel
@@ -8,6 +8,7 @@ from rustic_ai.core.agents.commons.message_formats import ErrorMessage
 from rustic_ai.core.guild import agent
 from rustic_ai.core.guild.agent import Agent, ProcessContext
 from rustic_ai.core.guild.dsl import BaseAgentProps
+from rustic_ai.core.messaging.core.message import ExpressionType
 from rustic_ai.core.utils.cel_expr import CelExpressionEvaluator
 from rustic_ai.core.utils.json_utils import JsonDict
 
@@ -76,6 +77,8 @@ class DictFormatSelector(BaseFormatSelector):
 
 
 class JsonataFormatSelector(BaseFormatSelector):
+    expression_fields: ClassVar[Dict[str, str]] = {"jsonata_expr": ExpressionType.JSONATA}
+
     strategy: Literal["jsonata"] = "jsonata"
     jsonata_expr: str
 
@@ -86,6 +89,8 @@ class JsonataFormatSelector(BaseFormatSelector):
 
 
 class CelFormatSelector(BaseFormatSelector):
+    expression_fields: ClassVar[Dict[str, str]] = {"expression": ExpressionType.CEL}
+
     strategy: Literal["cel"] = "cel"
     expression: str
 
@@ -138,6 +143,8 @@ class DictSplitter(BaseSplitter):
 
 
 class JsonataSplitter(BaseSplitter):
+    expression_fields: ClassVar[Dict[str, str]] = {"expression": ExpressionType.JSONATA}
+
     split_type: Literal["jsonata"] = "jsonata"
     expression: str
 
@@ -152,6 +159,8 @@ class JsonataSplitter(BaseSplitter):
 
 
 class CelSplitter(BaseSplitter):
+    expression_fields: ClassVar[Dict[str, str]] = {"expression": ExpressionType.CEL}
+
     split_type: Literal["cel"] = "cel"
     expression: str
 

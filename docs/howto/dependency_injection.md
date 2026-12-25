@@ -58,7 +58,7 @@ class DatabaseResolver(DependencyResolver):
         self.connection_string = connection_string
         self._db_instance = None
 
-    def resolve(self, guild_id: str, agent_id: str = None) -> DatabaseService:
+    def resolve(self, org_id: str, guild_id: str, agent_id: str) -> DatabaseService:
         """Create or return the database service."""
         if self._db_instance is None:
             self._db_instance = DatabaseService(self.connection_string)
@@ -136,8 +136,7 @@ class QueryResponse(BaseModel):
 class DatabaseAgent(Agent[BaseAgentProps]):
     """An agent that uses a database dependency."""
 
-    def __init__(self, agent_spec: AgentSpec[BaseAgentProps]):
-        super().__init__(agent_spec)
+    def __init__(self):
         print(f"DatabaseAgent initialized with ID: {self.id}")
 
     @agent.processor(clz=QueryRequest, depends_on=["database"])
@@ -187,7 +186,7 @@ class NonCachingResolver(DependencyResolver):
     # Disable memoization to create a new instance each time
     memoize_resolution = False
 
-    def resolve(self, guild_id: str, agent_id: str = None) -> SomeService:
+    def resolve(self, org_id: str, guild_id: str, agent_id: str) -> SomeService:
         # Create a new instance every time
         return SomeService()
 ```
@@ -197,12 +196,15 @@ class NonCachingResolver(DependencyResolver):
 One of the main benefits of dependency injection is easier testing. You can create mock dependencies for testing:
 
 ```python
-from rustic_ai.testing.helpers import wrap_agent_for_testing
+from rustic_ai.core.messaging.core.message import AgentTag, Message
+from rustic_ai.core.utils.basic_class_utils import get_qualified_class_name
 from rustic_ai.core.utils.gemstone_id import GemstoneGenerator
+from rustic_ai.core.utils.priority import Priority
+from rustic_ai.testing.helpers import wrap_agent_for_testing
 
 # Create a mock resolver for testing
 class MockDatabaseResolver(DependencyResolver):
-    def resolve(self, guild_id: str, agent_id: str = None) -> DatabaseService:
+    def resolve(self, org_id: str, guild_id: str, agent_id: str) -> DatabaseService:
         """Return a mock database service for testing."""
         mock_db = DatabaseService("mock://in-memory")
         # Override the execute_query method for testing
@@ -211,9 +213,10 @@ class MockDatabaseResolver(DependencyResolver):
 
 # Test setup
 def test_database_agent():
-    # Create the agent
-    agent = AgentBuilder(DatabaseAgent) \
+    # Create the agent's specification
+    agent_spec = AgentBuilder(DatabaseAgent) \
         .set_name("TestDBAgent") \
+        .set_description("A database agent to test") \
         .build_spec()
 
     # Configure mock dependencies
@@ -226,8 +229,8 @@ def test_database_agent():
 
     # Wrap the agent for testing with mock dependencies
     test_agent, results = wrap_agent_for_testing(
-        agent,
-        dependencies=mock_dependencies
+        agent_spec,
+        dependency_map=mock_dependencies
     )
 
     # Create a test message
@@ -236,7 +239,7 @@ def test_database_agent():
         topics=["test_topic"],
         sender=AgentTag(id="test_sender", name="Tester"),
         payload=QueryRequest(query="SELECT * FROM test").model_dump(),
-        format=QueryRequest.model_json_schema()["$id"]
+        format=get_qualified_class_name(QueryRequest)
     )
 
     # Process the message
@@ -281,10 +284,10 @@ class ApiClientResolver(DependencyResolver):
         self.cache_service_key = cache_service_key
         self._api_client = None
 
-    def resolve(self, guild_id: str, agent_id: str = None) -> ApiClient:
+    def resolve(self, org_id: str, guild_id: str, agent_id: str) -> ApiClient:
         if self._api_client is None:
             # Inject another dependency using the inject method
-            cache_service = self.inject(CacheService, self.cache_service_key, guild_id, agent_id)
+            cache_service = self.inject(CacheService, self.cache_service_key, org_id, guild_id, agent_id)
             self._api_client = ApiClient(self.api_key, cache_service)
         return self._api_client
 ```
@@ -351,7 +354,7 @@ class ApiServiceResolver(DependencyResolver):
         self.base_url = base_url
         self._api_service = None
 
-    def resolve(self, guild_id: str, agent_id: str = None) -> ApiService:
+    def resolve(self, org_id: str, guild_id: str, agent_id: str) -> ApiService:
         """Create or return the API service."""
         if self._api_service is None:
             self._api_service = ApiService(self.api_key, self.base_url)
@@ -361,8 +364,7 @@ class ApiServiceResolver(DependencyResolver):
 class ApiAgent(Agent[BaseAgentProps]):
     """An agent that makes API calls using an injected API service."""
 
-    def __init__(self, agent_spec: AgentSpec[BaseAgentProps]):
-        super().__init__(agent_spec)
+    def __init__(self):
         print(f"ApiAgent initialized with ID: {self.id}")
 
     @agent.processor(clz=ApiRequest, depends_on=["api_service"])
@@ -386,5 +388,3 @@ Now that you understand dependency injection, you might want to:
 - Learn how to [manage state in agents](state_management.md)
 - Explore [creating custom guild specifications](creating_a_guild.md)
 - Understand [testing and debugging](testing_agents.md) agents with dependencies
-
-For a complete example, see the **Dependency Injection Example** - `examples/basic_agents/dependency_injection_example.py` in the examples directory. 

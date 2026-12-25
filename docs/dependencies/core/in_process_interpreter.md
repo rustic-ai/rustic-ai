@@ -20,14 +20,11 @@ The `InProcessCodeInterpreterResolver` provides a lightweight Python code execut
 - **Security**: Less isolated than other executors - use only with trusted code
 - **Stateless**: Variables don't persist between executions (by design)
 - **Resource Management**: Shares resources with the main application
+- **No Timeout**: Code runs until it ends
 
 ## Configuration
 
-The resolver has minimal configuration options:
-
-| Parameter | Type | Description | Default |
-|-----------|------|-------------|---------|
-| `timeout_seconds` | `int` | Maximum execution time in seconds | `5` |
+The resolver takes no properties.
 
 ## Usage
 
@@ -42,10 +39,7 @@ guild_builder = (
     .add_dependency_resolver(
         "code_runner",
         DependencySpec(
-            class_name="rustic_ai.core.guild.agent_ext.depends.code_execution.stateless.in_process_interpreter.InProcessCodeInterpreterResolver",
-            properties={
-                "timeout_seconds": 10
-            }
+            class_name="rustic_ai.core.guild.agent_ext.depends.code_execution.stateless.in_process_interpreter.InProcessCodeInterpreterResolver"
         )
     )
 )
@@ -56,38 +50,43 @@ guild_builder = (
 ```python
 from rustic_ai.core.guild import Agent, agent
 from rustic_ai.core.guild.agent_ext.depends.code_execution.stateless.in_process_interpreter import InProcessCodeInterpreter
+from rustic_ai.core.guild.agent_ext.depends.code_execution.stateless.models import CodeBlock
 
 class SimpleCodeAgent(Agent):
     @agent.processor(clz=SimpleCodeRequest, depends_on=["code_runner"])
     def run_simple_code(self, ctx: agent.ProcessContext, code_runner: InProcessCodeInterpreter):
-        code = ctx.payload.code
+        # The code's variables end up in locals
+        block = CodeBlock(language="python", code=ctx.payload.code)
         
         # Execute the code
-        result = code_runner.run(code)
+        [result] = code_runner.validate_and_run([block])
         
-        if result.success:
+        if result.exit_code == 0:
             ctx.send_dict({
                 "status": "success",
                 "output": result.output,
-                "result_value": result.result
+                "result_value": result.code.locals.get("result")
             })
         else:
             ctx.send_dict({
                 "status": "error",
-                "error": result.error
+                "error": str(result.exception or result.error)
             })
 ```
 
 ## Execution Results
 
-The `run()` method returns a `CodeRunResult` object with the following fields:
+`validate_and_run()` takes a list of `CodeBlock`s and returns a `CodeResult` for each, with the following fields:
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `success` | `bool` | Whether the execution was successful |
-| `error` | `str` | Error message if `success` is `False` |
+| `code` | `CodeBlock` | The block that ran. Its `locals` hold the variables the code set |
 | `output` | `str` | Captured standard output |
-| `result` | `Any` | The value of the last expression evaluated |
+| `error` | `str` | Captured standard error, or why the block was refused |
+| `exit_code` | `int` | `0` if the code ran and wrote nothing to standard error, else `1` |
+| `exception` | `Optional[CodeException]` | The exception the code raised, if any |
+
+`run()` executes a single block, and lets the code's exceptions through.
 
 ## Example: Simple Calculation
 
@@ -96,24 +95,22 @@ The `run()` method returns a `CodeRunResult` object with the following fields:
 def perform_calculation(self, ctx: agent.ProcessContext, code_runner: InProcessCodeInterpreter):
     expression = ctx.payload.expression
     
-    # Safe way to calculate expressions
-    code = f"""
-    result = {expression}
-    print(f"Calculating: {expression} = {{result}}")
-    """
+    # The expression runs as code: use it only with trusted input
+    code = f"result = {expression}\nprint('Calculated:', result)"
+    block = CodeBlock(language="python", code=code)
     
-    result = code_runner.run(code)
+    [result] = code_runner.validate_and_run([block])
     
-    if result.success:
+    if result.exit_code == 0:
         ctx.send_dict({
             "expression": expression,
-            "result": result.result,
+            "result": result.code.locals["result"],
             "calculation_log": result.output
         })
     else:
         ctx.send_dict({
             "expression": expression,
-            "error": result.error
+            "error": str(result.exception or result.error)
         })
 ```
 
@@ -126,7 +123,7 @@ The `InProcessCodeInterpreter` runs code directly in the same process as your ap
 3. **Imports**: All available Python modules can be imported
 4. **System calls**: System operations can be performed if the relevant modules are imported
 
-For executing untrusted code, use `PythonExecExecutorResolver` which provides better isolation.
+`PythonExecExecutorResolver` limits the imports and built-in functions that code can use, but it isn't safe for untrusted code either. Run untrusted code in a sandbox, such as a container.
 
 ## Use Cases
 
@@ -146,4 +143,4 @@ Choose `InProcessCodeInterpreterResolver` when:
 
 ## Related Resolvers
 
-- [PythonExecExecutorResolver](python_exec_executor.md) - For stateful, secure Python execution with better isolation 
+- [PythonExecExecutorResolver](python_exec_executor.md) - For stateful Python execution with limited imports and built-in functions 

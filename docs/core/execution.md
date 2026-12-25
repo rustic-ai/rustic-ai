@@ -32,7 +32,7 @@ Rustic AI provides four built-in execution engines and supports custom implement
 from rustic_ai.core.guild.execution import SyncExecutionEngine
 
 # Default execution - runs agents sequentially in main thread
-engine = SyncExecutionEngine(guild_id="my-guild")
+engine = SyncExecutionEngine(guild_id="my-guild", organization_id="my-org")
 ```
 
 **Key characteristics:**
@@ -46,7 +46,7 @@ engine = SyncExecutionEngine(guild_id="my-guild")
 from rustic_ai.core.guild.execution.multithreaded import MultiThreadedEngine
 
 # Concurrent execution - each agent runs in its own thread
-engine = MultiThreadedEngine(guild_id="my-guild")
+engine = MultiThreadedEngine(guild_id="my-guild", organization_id="my-org")
 ```
 
 **Key characteristics:**
@@ -60,7 +60,7 @@ engine = MultiThreadedEngine(guild_id="my-guild")
 from rustic_ai.core.guild.execution.multiprocess import MultiProcessExecutionEngine
 
 # True parallel execution - each agent runs in its own process
-engine = MultiProcessExecutionEngine(guild_id="my-guild", max_processes=8)
+engine = MultiProcessExecutionEngine(guild_id="my-guild", organization_id="my-org", max_processes=8)
 ```
 
 **Key characteristics:**
@@ -80,7 +80,7 @@ import ray
 ray.init()
 
 # Distributed execution - agents run as Ray actors
-engine = RayExecutionEngine(guild_id="my-guild")
+engine = RayExecutionEngine(guild_id="my-guild", organization_id="my-org")
 ```
 
 **Key characteristics:**
@@ -113,38 +113,43 @@ Agent wrappers encapsulate the logic for initializing, running, and shutting dow
 ### Default Engine Selection
 The default execution engine can be configured via environment variable or guild properties:
 
-```python
+```bash
 # Via environment variable
 export RUSTIC_AI_EXECUTION_ENGINE="rustic_ai.core.guild.execution.multithreaded.MultiThreadedEngine"
+```
 
+```python
 # Via guild properties
 guild_spec.properties["execution_engine"] = "rustic_ai.core.guild.execution.sync.SyncExecutionEngine"
 ```
 
 ### Example: Running Agents with Different Engines
 ```python
-from rustic_ai.core.guild import AgentBuilder, Guild
+from rustic_ai.core.guild.builders import AgentBuilder, GuildBuilder
 from rustic_ai.core.guild.execution import SyncExecutionEngine
 from rustic_ai.core.guild.execution.multithreaded import MultiThreadedEngine
 from rustic_ai.core.guild.execution.multiprocess import MultiProcessExecutionEngine
 
 # Create a guild and agent spec
-guild = Guild(...)
-agent_spec = AgentBuilder(...).set_name("Agent1").set_description("...").build_spec()
+guild = GuildBuilder("my-guild", "My Guild", "Runs agents").launch(organization_id="my-org")
+agent_spec = AgentBuilder(MyAgent).set_name("Agent1").set_description("...").build_spec()
 
+# Use one of these
 # Option 1: Use default execution engine
 guild.launch_agent(agent_spec)
 
 # Option 2: Use specific execution engine
-sync_engine = SyncExecutionEngine(guild_id=guild.id)
+sync_engine = SyncExecutionEngine(guild_id=guild.id, organization_id=guild.organization_id)
 guild.launch_agent(agent_spec, execution_engine=sync_engine)
 
 # Option 3: Use multithreaded engine
-mt_engine = MultiThreadedEngine(guild_id=guild.id)
+mt_engine = MultiThreadedEngine(guild_id=guild.id, organization_id=guild.organization_id)
 guild.launch_agent(agent_spec, execution_engine=mt_engine)
 
 # Option 4: Use multiprocess engine
-mp_engine = MultiProcessExecutionEngine(guild_id=guild.id, max_processes=4)
+mp_engine = MultiProcessExecutionEngine(
+    guild_id=guild.id, organization_id=guild.organization_id, max_processes=4
+)
 guild.launch_agent(agent_spec, execution_engine=mp_engine)
 ```
 
@@ -166,9 +171,9 @@ matching_agents = engine.find_agents_by_name(guild_id, "MyAgent")
 # Stop specific agent
 engine.stop_agent(guild_id, agent_id)
 
-# Get process/execution info (for multiprocess/Ray engines)
-process_info = engine.get_process_info(guild_id, agent_id)
-engine_stats = engine.get_engine_stats()
+# Get process info (MultiProcessExecutionEngine only)
+process_info = mp_engine.get_process_info(guild_id, agent_id)
+engine_stats = mp_engine.get_engine_stats()
 ```
 
 ### Graceful Shutdown
@@ -188,8 +193,8 @@ To create a custom execution engine, implement the `ExecutionEngine` abstract ba
 from rustic_ai.core.guild.execution.execution_engine import ExecutionEngine
 
 class CustomExecutionEngine(ExecutionEngine):
-    def __init__(self, guild_id: str):
-        super().__init__(guild_id=guild_id)
+    def __init__(self, guild_id: str, organization_id: str):
+        super().__init__(guild_id=guild_id, organization_id=organization_id)
         # Custom initialization
     
     def run_agent(self, guild_spec, agent_spec, messaging_config, machine_id, **kwargs):
@@ -242,15 +247,15 @@ For multiprocess execution, Redis messaging provides:
 The **MultiProcessExecutionEngine** provides enhanced fault tolerance:
 
 ```python
-# Automatic cleanup of dead processes
-engine.cleanup_dead_processes()
-
-# Monitor process health
-process_info = engine.get_process_info(guild_id, agent_id)
+# Check on a process
+process_info = mp_engine.get_process_info(guild.id, agent_spec.id)
 if not process_info.get('is_alive'):
-    # Handle dead process
-    engine.stop_agent(guild_id, agent_id)
-    # Optionally restart the agent
+    # Forget the dead process, then restart the agent
+    mp_engine.stop_agent(guild.id, agent_spec.id)
+    guild.launch_agent(agent_spec, execution_engine=mp_engine)
+
+# Or forget all dead processes at once
+mp_engine.cleanup_dead_processes()
 ```
 
 > See the [Guilds](guilds.md) and [Agents](agents.md) sections for how execution integrates with agent and guild lifecycles. 

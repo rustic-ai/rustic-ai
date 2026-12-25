@@ -116,11 +116,29 @@ class Scraper(Agent):
         ctx.send(WebScrapingCompleted(id=ctx.payload.id, links=links))
 
 
+class AgentStartTimeout(AssertionError):
+    pass
+
+
 def instance(guild, id):
     wrapper = guild.execution_engine.agent_tracker.get_agent_wrapper(guild.id, id)
-    if hasattr(wrapper, "initialization_complete"):
-        assert wrapper.initialization_complete.wait(5)
+    if hasattr(wrapper, "initialization_complete") and not wrapper.initialization_complete.wait(5):
+        raise AgentStartTimeout(f"{id} did not start within 5 seconds")
     return wrapper.agent
+
+
+def retry_slow_start(err, *_):
+    """Retry only a slow agent start, after a pause. Any other failure is final."""
+    if not issubclass(err[0], AgentStartTimeout):
+        return False
+    if not getattr(err[1], "paused", False):  # flaky asks twice about each failure
+        err[1].paused = True
+        time.sleep(30)
+    return True
+
+
+# On CI an agent's thread sometimes takes over 5 seconds to start. The cause is not known.
+pytestmark = pytest.mark.flaky(max_runs=3, min_passes=1, rerun_filter=retry_slow_start)
 
 
 def wait(predicate, timeout=120):

@@ -11,17 +11,11 @@ The `EnvSecretProviderDependencyResolver` provides a secure way for agents to ac
 ## Features
 
 - **Environment-Based**: Retrieves secrets from environment variables
-- **Prefix Support**: Optional prefix for environment variable names
-- **Default Values**: Fallback values for missing environment variables
-- **Caching**: Secrets are cached for efficient retrieval
-- **Guild-Specific Secrets**: Can scope secrets to specific guilds
+- **Scoped Secrets**: A secret can be set for one agent, a guild, an organization, or for all
 
 ## Configuration
 
-| Parameter | Type | Description | Default |
-|-----------|------|-------------|---------|
-| `prefix` | `str` | Prefix for environment variable names | `""` (empty string) |
-| `default_values` | `Dict[str, str]` | Default values for secrets | `{}` (empty dict) |
+The resolver takes no properties.
 
 ## Usage
 
@@ -36,13 +30,7 @@ guild_builder = (
     .add_dependency_resolver(
         "secrets",
         DependencySpec(
-            class_name="rustic_ai.core.guild.agent_ext.depends.secrets.env_secret_provider.EnvSecretProviderDependencyResolver",
-            properties={
-                "prefix": "RUSTICAI_",
-                "default_values": {
-                    "api_url": "https://api.example.com"
-                }
-            }
+            class_name="rustic_ai.core.guild.agent_ext.depends.secrets.env_secret_provider.EnvSecretProviderDependencyResolver"
         )
     )
 )
@@ -57,11 +45,11 @@ from rustic_ai.core.guild.agent_ext.depends.secrets.env_secret_provider import E
 class ApiAgent(Agent):
     @agent.processor(clz=ApiRequest, depends_on=["secrets"])
     def call_api(self, ctx: agent.ProcessContext, secrets: EnvSecretProvider):
-        # Get API key from environment variable RUSTICAI_API_KEY
+        # Get API key from the environment variable API_KEY
         api_key = secrets.get_secret("api_key")
         
-        # Get API URL from environment variable RUSTICAI_API_URL or use default
-        api_url = secrets.get_secret("api_url")
+        # Get API URL from the environment variable API_URL, or use a default
+        api_url = secrets.get_secret("api_url") or "https://api.example.com"
         
         # Use the secrets to make an API call
         response = self._make_api_call(api_url, api_key, ctx.payload.request_data)
@@ -75,17 +63,22 @@ class ApiAgent(Agent):
 
 ## Secret Retrieval
 
-The `EnvSecretProvider` class provides these methods:
+The `EnvSecretProvider` class provides this method:
 
 | Method | Description |
 |--------|-------------|
-| `get_secret(name: str) -> str` | Get a secret by name |
-| `has_secret(name: str) -> bool` | Check if a secret exists |
-| `list_available_secrets() -> List[str]` | List all available secret names (without values) |
+| `get_secret(key: str) -> Optional[str]` | Get a secret by name, or `None` if it isn't set |
 
 ## Environment Variable Naming
 
-Given a `prefix` of `"RUSTICAI_"` and a secret name `"api_key"`, the resolver will look for an environment variable named `RUSTICAI_API_KEY` (the secret name is automatically upper-cased).
+For a secret named `"api_key"`, the provider reads these environment variables, and returns the first that is set:
+
+1. `{ORGANIZATION_ID}_{GUILD_ID}_{AGENT_ID}_API_KEY`: for one agent
+2. `{ORGANIZATION_ID}_{GUILD_ID}_API_KEY`: for a guild
+3. `{ORGANIZATION_ID}_API_KEY`: for an organization
+4. `API_KEY`: for all
+
+The IDs and the secret's name are upper-cased, and otherwise used as they are.
 
 ## Security Best Practices
 
@@ -101,23 +94,27 @@ Given a `prefix` of `"RUSTICAI_"` and a secret name `"api_key"`, the resolver wi
 
 ```bash
 # Set environment variables before starting your application
-export RUSTICAI_API_KEY=your_api_key_here
-export RUSTICAI_DATABASE_URL=postgresql://user:password@localhost/db
+export API_KEY=your_api_key_here
+export DATABASE_URL=postgresql://user:password@localhost/db
 ```
 
 ### Using Guild-Specific Secrets
 
+To give a guild its own secret, put the organization's and the guild's IDs in the variable's name. For the guild `payment_guild` of the organization `acme`:
+
+```bash
+export ACME_PAYMENT_GUILD_API_KEY=the_payment_guilds_key
+```
+
+The agent's code stays the same:
+
 ```python
 @agent.processor(clz=ConfigRequest, depends_on=["secrets"])
 def handle_config(self, ctx: agent.ProcessContext, secrets: EnvSecretProvider):
-    # Get guild-specific environment variables if they exist
-    # For a guild with ID "payment_guild", will look for RUSTICAI_PAYMENT_GUILD_API_KEY
-    guild_api_key = secrets.get_guild_secret(self.guild_id, "api_key")
+    # ACME_PAYMENT_GUILD_API_KEY in payment_guild, API_KEY in guilds without their own key
+    api_key = secrets.get_secret("api_key")
     
-    # Or use a more explicit approach
-    payment_key = secrets.get_secret(f"{self.guild_id}_api_key")
-    
-    ctx.send_dict({"configured": True})
+    ctx.send_dict({"configured": api_key is not None})
 ```
 
 ### Fallback to Default Values
@@ -125,8 +122,8 @@ def handle_config(self, ctx: agent.ProcessContext, secrets: EnvSecretProvider):
 ```python
 @agent.processor(clz=ServerRequest, depends_on=["secrets"])
 def handle_server_request(self, ctx: agent.ProcessContext, secrets: EnvSecretProvider):
-    # If RUSTICAI_SERVER_URL isn't set, will use the default value
-    server_url = secrets.get_secret("server_url")
+    # get_secret returns None if SERVER_URL isn't set
+    server_url = secrets.get_secret("server_url") or "http://localhost:8080"
     
     ctx.send_dict({"server": server_url})
 ```

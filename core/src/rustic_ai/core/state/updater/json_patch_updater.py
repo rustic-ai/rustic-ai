@@ -1,7 +1,7 @@
 from typing import List, Optional
 
 import jsonpatch
-from pydantic import BaseModel, Field, JsonValue
+from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 from rustic_ai.core.state.updater.state_updater import StateUpdater
 from rustic_ai.core.utils import JsonDict
@@ -12,9 +12,12 @@ class JsonPatchOperation(BaseModel):
     A class to represent a JSON patch operation.
     """
 
+    model_config = ConfigDict(populate_by_name=True)
+
     op: str
     path: str
     value: Optional[JsonValue] = None
+    from_path: Optional[str] = Field(default=None, alias="from", description="Where move and copy read from.")
 
 
 class JsonPatchUpdate(BaseModel):
@@ -27,7 +30,8 @@ class JsonPatchUpdate(BaseModel):
     )
 
     def get_ops(self) -> list:
-        return [op.model_dump(exclude_none=True) for op in self.operations]
+        # Only what was given: a null value is a value.
+        return [op.model_dump(exclude_unset=True, by_alias=True) for op in self.operations]
 
 
 class JsonPatchUpdater(StateUpdater):

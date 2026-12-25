@@ -10,15 +10,14 @@ The `InMemoryKVStoreResolver` provides a lightweight, in-memory key-value store 
 
 ## Features
 
-- Simple key-value storage with string keys and arbitrary JSON-serializable values
+- Simple key-value storage with string keys and values of any type
 - Fast performance (RAM-based)
-- Optional namespacing for organizing keys
 - Supports basic CRUD operations
 
 ## Limitations
 
 - Data is not persisted between application restarts
-- Not suitable for sharing data across different processes
+- Each agent has its own store: it can't be used to share data between agents or processes
 - Limited to memory capacity of the host machine
 
 ## Configuration
@@ -67,12 +66,9 @@ class KVStoreAgent(Agent):
         kvstore.set("my_key", {"value": "Hello, World!"})
         value = kvstore.get("my_key")
         
-        # Namespace operations
-        kvstore.set("user:123:name", "Alice")
-        kvstore.set("user:123:email", "alice@example.com")
-        
-        # Get all keys with a prefix
-        user_data = kvstore.get_by_prefix("user:123:")
+        # Keep related values together, under one key
+        kvstore.set("user:123", {"name": "Alice", "email": "alice@example.com"})
+        user_data = kvstore.get("user:123")
         
         # Delete a key
         kvstore.delete("my_key")
@@ -86,12 +82,9 @@ The `InMemoryKVStore` class provides these primary methods:
 
 | Method | Description |
 |--------|-------------|
-| `get(key: str) -> Any` | Get a value by its key |
+| `get(key: str) -> Any` | Get a value by its key, or `None` if the key doesn't exist |
 | `set(key: str, value: Any) -> None` | Set a value for a key |
-| `delete(key: str) -> bool` | Delete a key; returns `True` if deleted, `False` if it didn't exist |
-| `get_by_prefix(prefix: str) -> Dict[str, Any]` | Get all key-value pairs where the key starts with the given prefix |
-| `exists(key: str) -> bool` | Check if a key exists |
-| `clear() -> None` | Delete all stored key-value pairs |
+| `delete(key: str) -> None` | Delete a key; raises a `KeyError` if it doesn't exist |
 
 ## Use Cases
 

@@ -83,6 +83,7 @@ agent, results = wrap_agent_for_testing(
 from rustic_ai.core.messaging.core.message import Message, AgentTag
 from rustic_ai.core.guild.dsl import GuildTopics
 from rustic_ai.core.utils.gemstone_id import GemstoneGenerator
+from rustic_ai.core.utils.priority import Priority
 from rustic_ai.core.utils.basic_class_utils import get_qualified_class_name
 
 generator = GemstoneGenerator(1)
@@ -90,7 +91,7 @@ request = ChatCompletionRequest(
     messages=[UserMessage(content="What is 15 * 23?")]
 )
 message = Message(
-    id_obj=generator.get_id(),
+    id_obj=generator.get_id(Priority.NORMAL),
     sender=AgentTag(name="test", id="test-1"),
     topics=GuildTopics.DEFAULT_TOPICS,
     payload=request.model_dump(),
@@ -220,7 +221,7 @@ class SearchToolset(ReActToolset):
         ]
     
     def execute(self, tool_name: str, args: BaseModel) -> str:
-        if tool_name == "web_search":
+        if tool_name == "web_search" and isinstance(args, SearchParams):
             # Implement search logic
             return perform_search(args.query, self.api_key)
         raise ValueError(f"Unknown tool: {tool_name}")
@@ -456,8 +457,7 @@ from rustic_ai.llm_agent.plugins.tool_call_wrapper import (
 class CachingWrapper(ToolCallWrapper):
     """Cache tool results to avoid redundant calls."""
     
-    def __init__(self):
-        self.cache = {}
+    cache: dict = {}
     
     def preprocess(
         self, agent, ctx, tool_name: str, tool_input: BaseModel
@@ -523,6 +523,7 @@ ReActAgent integrates seamlessly with the Skills module. See [Skills Documentati
 Quick example:
 
 ```python
+from pathlib import Path
 from rustic_ai.skills import SkillToolset
 
 # Load skills

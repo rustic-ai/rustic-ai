@@ -9,8 +9,8 @@ from rustic_ai.core.utils.json_utils import JsonDict
 class CodeBlock(BaseModel):
     language: str
     code: str
-    globals: JsonDict = Field(default_factory=lambda: JsonDict())
-    locals: JsonDict = Field(default_factory=lambda: JsonDict())
+    globals: JsonDict = Field(default_factory=dict)
+    locals: JsonDict = Field(default_factory=dict)
 
 
 class CodeException(BaseModel):

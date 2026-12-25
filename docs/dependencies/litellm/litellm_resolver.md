@@ -12,28 +12,30 @@ The `LiteLLMResolver` provides a unified interface for interacting with large la
 
 - **Provider Agnostic**: Consistent interface across different LLM providers
 - **Model Switching**: Easily switch between models without changing code
-- **Fallback Models**: Configure backup models for reliability
-- **Cost Tracking**: Optional tracking of token usage and costs
-- **Streaming Support**: Stream responses for real-time interaction
+- **Usage Tracking**: Each response has its token usage
 - **Async API**: Support for both synchronous and asynchronous calls
 
 ## Configuration
 
+The resolver takes:
+
 | Parameter | Type | Description | Default |
 |-----------|------|-------------|---------|
 | `model` | `str` | Model identifier (e.g., `"gpt-4"`, `"claude-3-opus"`) | Required |
-| `api_key` | `str` | API key for the model provider | `None` (uses environment variables) |
-| `organization_id` | `str` | Organization ID for API access | `None` |
+| `conf` | `dict` | More settings (`LiteLLMConf`), the main ones below | `{}` |
+
+`conf` holds:
+
+| Field | Type | Description | Default |
+|-------|------|-------------|---------|
 | `base_url` | `str` | Custom base URL for API requests | Provider's default URL |
-| `timeout` | `float` | Request timeout in seconds | `600.0` (10 minutes) |
-| `max_retries` | `int` | Maximum number of retries on failure | `2` |
-| `fallback_models` | `List[str]` | List of models to try if primary fails | `[]` |
-| `temperature` | `float` | Model temperature (0.0-2.0) | `0.7` |
-| `max_tokens` | `int` | Maximum tokens to generate | `None` (model default) |
-| `top_p` | `float` | Nucleus sampling parameter | `1.0` |
-| `frequency_penalty` | `float` | Penalty for token frequency | `0.0` |
-| `presence_penalty` | `float` | Penalty for token presence | `0.0` |
-| `extra_headers` | `Dict[str, str]` | Additional headers for API requests | `{}` |
+| `api_version` | `str` | API version | `None` |
+| `custom_llm_provider` | `str` | Provider to use, such as `"bedrock"` | `None` (from the model's name) |
+| `timeout` | `float` | Request timeout in seconds | `None` (LiteLLM's default) |
+| `messages` | `list` | Messages to send before each prompt, such as a system message | `None` |
+| `vertex_project`, `vertex_location` | `str` | Google Cloud project and region, for Vertex AI | `None` (use `VERTEXAI_PROJECT`, `VERTEXAI_LOCATION`) |
+
+Other fields are ignored. Settings such as `temperature` and `max_tokens` belong to each `ChatCompletionRequest`.
 
 ## Usage
 
@@ -51,9 +53,7 @@ guild_builder = (
             class_name="rustic_ai.litellm.agent_ext.llm.LiteLLMResolver",
             properties={
                 "model": "gpt-4",
-                "temperature": 0.5,
-                "max_tokens": 1000,
-                "fallback_models": ["gpt-3.5-turbo", "claude-instant-1"]
+                "conf": {"timeout": 60}
             }
         )
     )
@@ -65,7 +65,7 @@ guild_builder = (
 ```python
 from rustic_ai.core.guild import Agent, agent
 from rustic_ai.litellm.agent_ext.llm import LLM
-from rustic_ai.core.guild.agent_ext.depends.llm.models import ChatCompletionRequest, ChatMessage, ChatMessageRole
+from rustic_ai.core.guild.agent_ext.depends.llm.models import ChatCompletionRequest, SystemMessage, UserMessage
 
 class LLMAgent(Agent):
     @agent.processor(clz=QueryRequest, depends_on=["llm"])
@@ -75,9 +75,11 @@ class LLMAgent(Agent):
         # Create chat completion request
         request = ChatCompletionRequest(
             messages=[
-                ChatMessage(role=ChatMessageRole.SYSTEM, content="You are a helpful assistant."),
-                ChatMessage(role=ChatMessageRole.USER, content=query)
-            ]
+                SystemMessage(content="You are a helpful assistant."),
+                UserMessage(content=query)
+            ],
+            temperature=0.5,
+            max_tokens=1000
         )
         
         # Call the LLM
@@ -105,8 +107,8 @@ async def process_query_async(self, ctx: agent.ProcessContext, llm: LLM):
     # Create chat completion request
     request = ChatCompletionRequest(
         messages=[
-            ChatMessage(role=ChatMessageRole.SYSTEM, content="You are a helpful assistant."),
-            ChatMessage(role=ChatMessageRole.USER, content=query)
+            SystemMessage(content="You are a helpful assistant."),
+            UserMessage(content=query)
         ]
     )
     
@@ -146,15 +148,11 @@ Models are specified using the format defined by LiteLLM. Some examples:
 
 ## API Keys
 
-API keys can be provided in three ways (in order of precedence):
-
-1. Directly in the resolver properties (`api_key` parameter)
-2. Environment variables (e.g., `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`)
-3. LiteLLM config file (see LiteLLM documentation)
+API keys come from environment variables, such as `OPENAI_API_KEY` and `ANTHROPIC_API_KEY`. The resolver has no property for them.
 
 ## Cost Management
 
-LiteLLM provides built-in cost tracking. You can access usage information from the response:
+You can access usage information from the response:
 
 ```python
 response = llm.completion(request)
@@ -168,41 +166,48 @@ estimated_cost = total_tokens * 0.00002  # Example rate for GPT-3.5-turbo
 
 ## Error Handling
 
-The LiteLLM resolver handles common errors like rate limits, timeouts, and model-specific errors:
+A call that fails raises one of [LiteLLM's exceptions](https://docs.litellm.ai/docs/exception_mapping), which are the same for all providers:
 
 ```python
+import time
+
+import litellm
+
 try:
     response = llm.completion(request)
-    # Process response
-except Exception as e:
-    # Handle error
-    error_message = str(e)
-    if "rate limit" in error_message.lower():
-        # Handle rate limiting
-        time.sleep(5)
-        # Retry or use fallback
-    elif "context length" in error_message.lower():
-        # Handle context length exceeded
-        # Truncate input or use different model
-    else:
-        # Handle other errors
+except litellm.RateLimitError:
+    # Wait, and retry
+    time.sleep(5)
+    response = llm.completion(request)
+except litellm.ContextWindowExceededError:
+    # Keep only the system message and the last question
+    shorter = request.model_copy(update={"messages": [request.messages[0], request.messages[-1]]})
+    response = llm.completion(shorter)
 ```
+
+An agent that doesn't catch the exception sends an `ErrorMessage` instead of an answer.
 
 ## Example: Multimodal Input
 
 For models that support images (like GPT-4 Vision):
 
 ```python
-from rustic_ai.core.guild.agent_ext.depends.llm.models import ImageURL
+from rustic_ai.core.guild.agent_ext.depends.llm.models import (
+    ArrayOfContentParts,
+    ChatCompletionRequest,
+    ImageContentPart,
+    ImageUrl,
+    TextContentPart,
+    UserMessage,
+)
 
 request = ChatCompletionRequest(
     messages=[
-        ChatMessage(
-            role=ChatMessageRole.USER,
-            content=[
-                {"type": "text", "text": "What's in this image?"},
-                {"type": "image_url", "image_url": ImageURL(url="https://example.com/image.jpg")}
-            ]
+        UserMessage(
+            content=ArrayOfContentParts([
+                TextContentPart(text="What's in this image?"),
+                ImageContentPart(image_url=ImageUrl(url="https://example.com/image.jpg")),
+            ])
         )
     ]
 )

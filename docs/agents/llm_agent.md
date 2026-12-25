@@ -75,7 +75,7 @@ guild = (
     .add_dependency_resolver(
         "llm",
         DependencySpec(
-            class_name="rustic_ai.litellm.dependency.LiteLLMResolver",
+            class_name="rustic_ai.litellm.agent_ext.llm.LiteLLMResolver",
             properties={"model": "gpt-4o"}
         )
     )
@@ -242,7 +242,7 @@ class AuditingWrapper(LLMCallWrapper):
         llm: LLM,
     ) -> ChatCompletionRequest:
         # Log the request (could use self.get_dep() for a logger)
-        print(f"[AUDIT] Request to model: {request.model}")
+        print(f"[AUDIT] Request to model: {agent.config.model}")
         print(f"[AUDIT] Message count: {len(request.messages)}")
         return request
     
@@ -333,7 +333,7 @@ Plugins can declare dependencies and access them at runtime via the `get_dep()` 
 1. **Declare Dependencies**: Plugins declare required dependencies in the `depends_on` field
 2. **Configure Dependencies**: Dependencies are configured in the guild or agent `dependency_map`
 3. **Register for Agent**: List dependencies in `additional_dependencies` on the agent
-4. **Access at Runtime**: Use `self.get_dep(agent, "dependency_name")` in plugin methods
+4. **Access at Runtime**: Use `self.get_dep(agent, "dependency_name", org_id, guild_id, agent_id)` in plugin methods
 
 ### Creating a Plugin with Dependencies
 
@@ -350,18 +350,20 @@ class LoggingWrapper(LLMCallWrapper):
     depends_on: List[str] = ["logger", "config"]
     
     def preprocess(self, agent, ctx, request, llm):
-        # Access dependencies via get_dep(agent, name)
-        logger = self.get_dep(agent, "logger")
-        config = self.get_dep(agent, "config")
+        # Access dependencies via get_dep(agent, name, org_id, guild_id, agent_id)
+        logger = self.get_dep(agent, "logger", agent.get_organization(), agent.guild_id, agent.id)
+        config = self.get_dep(agent, "config", agent.get_organization(), agent.guild_id, agent.id)
         
         logger.info(f"Processing request with config: {config.name}")
         return request
     
     def postprocess(self, agent, ctx, final_prompt, llm_response, llm):
-        logger = self.get_dep(agent, "logger")
+        logger = self.get_dep(agent, "logger", agent.get_organization(), agent.guild_id, agent.id)
         logger.info("LLM call completed successfully")
         return None
 ```
+
+The IDs you pass are the ones the resolver gets, and they set the scope: all three for the agent, without `agent_id` for the guild, and only `org_id` for the organization.
 
 ### Setting Up Dependencies
 
@@ -446,7 +448,7 @@ guild = (
     GuildBuilder("demo-guild", "Demo Guild", "Guild with plugin dependencies")
     .set_dependency_map({
         "llm": DependencySpec(
-            class_name="rustic_ai.litellm.dependency.LiteLLMResolver",
+            class_name="rustic_ai.litellm.agent_ext.llm.LiteLLMResolver",
             properties={"model": "gpt-4o"}
         ),
         "logger": DependencySpec(
@@ -468,12 +470,12 @@ guild = (
 Dependencies are cached by the resolver for efficiency:
 
 - The resolver's `resolve()` method is called once per unique combination of `org_id`, `guild_id`, and `agent_id`
-- Subsequent calls to `get_dep(agent, name)` return the cached instance from the resolver
+- Subsequent calls to `get_dep()` with the same name and IDs return the cached instance from the resolver
 
 ```python
 # Both calls return the same cached instance
-logger1 = self.get_dep(agent, "logger")
-logger2 = self.get_dep(agent, "logger")
+logger1 = self.get_dep(agent, "logger", agent.get_organization(), agent.guild_id, agent.id)
+logger2 = self.get_dep(agent, "logger", agent.get_organization(), agent.guild_id, agent.id)
 assert logger1 is logger2
 ```
 
@@ -483,7 +485,7 @@ The `get_dep()` method provides clear error messages:
 
 ```python
 # ValueError if dependency not found
-plugin.get_dep(agent, "nonexistent")  # ValueError: Dependency 'nonexistent' not found...
+plugin.get_dep(agent, "nonexistent", agent.get_organization())  # ValueError: Dependency 'nonexistent' not found...
 ```
 
 ---
@@ -542,10 +544,10 @@ class AuditTrailWrapper(LLMCallWrapper):
         self._start_time = datetime.utcnow()
         
         # Get audit service and log the request
-        audit = self.get_dep(agent, "audit_service")
+        audit = self.get_dep(agent, "audit_service", agent.get_organization(), agent.guild_id, agent.id)
         audit.log_request(
             agent_id=agent.id,
-            model=request.model or "default",
+            model=agent.config.model or "default",
             message_count=len(request.messages),
             timestamp=self._start_time.isoformat()
         )
@@ -565,8 +567,8 @@ class AuditTrailWrapper(LLMCallWrapper):
         latency_ms = (end_time - self._start_time).total_seconds() * 1000
         
         # Get dependencies
-        audit = self.get_dep(agent, "audit_service")
-        metrics = self.get_dep(agent, "metrics")
+        audit = self.get_dep(agent, "audit_service", agent.get_organization(), agent.guild_id, agent.id)
+        metrics = self.get_dep(agent, "metrics", agent.get_organization(), agent.guild_id, agent.id)
         
         # Calculate token usage
         usage = llm_response.usage
@@ -618,7 +620,7 @@ guild = (
     GuildBuilder("production-guild", "Production Guild", "Production environment")
     .set_dependency_map({
         "llm": DependencySpec(
-            class_name="rustic_ai.litellm.dependency.LiteLLMResolver",
+            class_name="rustic_ai.litellm.agent_ext.llm.LiteLLMResolver",
             properties={"model": "gpt-4o"}
         ),
         "audit_service": DependencySpec(
@@ -689,75 +691,120 @@ agents:
 
 ## Testing Plugins
 
-Use the testing utilities to test plugins in isolation:
+Run the agent alone with `wrap_agent_for_testing`, with mock dependencies. Define the mock resolvers at the top level of the test module, since they are loaded by class name:
 
 ```python
-import pytest
+from rustic_ai.core.guild.agent_ext.depends.dependency_resolver import DependencyResolver
+from rustic_ai.core.guild.agent_ext.depends.llm.llm import LLM
+from rustic_ai.core.guild.agent_ext.depends.llm.models import (
+    AssistantMessage,
+    ChatCompletionRequest,
+    ChatCompletionResponse,
+    Choice,
+    FinishReason,
+    UserMessage,
+)
 from rustic_ai.core.guild.builders import AgentBuilder
 from rustic_ai.core.guild.dsl import DependencySpec
+from rustic_ai.core.messaging.core.message import AgentTag, Message
 from rustic_ai.core.utils.basic_class_utils import get_qualified_class_name
+from rustic_ai.core.utils.gemstone_id import GemstoneGenerator
+from rustic_ai.core.utils.priority import Priority
 from rustic_ai.llm_agent.llm_agent import LLMAgent
 from rustic_ai.llm_agent.llm_agent_conf import LLMAgentConfig
 from rustic_ai.testing.helpers import wrap_agent_for_testing
 
 
-class TestAuditPlugin:
-    def test_audit_wrapper_logs_requests(self):
-        """Test that the audit wrapper logs requests correctly."""
-        
-        # Create mock resolvers
-        class MockAuditService:
-            def __init__(self):
-                self.logs = []
-            
-            def log_request(self, **kwargs):
-                self.logs.append(("request", kwargs))
-            
-            def log_completion(self, entry):
-                self.logs.append(("completion", entry))
-        
-        class MockAuditResolver(DependencyResolver):
-            def resolve(self, org_id, guild_id, agent_id=None):
-                return MockAuditService()
-        
-        # Configure agent with plugin
-        config = LLMAgentConfig(
-            model="mock-model",
-            llm_request_wrappers=[AuditTrailWrapper()]
+class MockLLM(LLM):
+    def completion(self, prompt, model=None):
+        answer = Choice(index=0, message=AssistantMessage(content="Hello!"), finish_reason=FinishReason.stop)
+        return ChatCompletionResponse(id="1", created=0, model="mock-model", choices=[answer])
+
+    async def async_completion(self, prompt, model=None):
+        return self.completion(prompt, model)
+
+    @property
+    def model(self) -> str:
+        return "mock-model"
+
+    def get_config(self) -> dict:
+        return {}
+
+
+class MockLLMResolver(DependencyResolver):
+    def resolve(self, org_id, guild_id, agent_id=None):
+        return MockLLM()
+
+
+class MockAuditService:
+    def __init__(self):
+        self.logs = []
+
+    def log_request(self, **kwargs):
+        self.logs.append(("request", kwargs))
+
+    def log_completion(self, entry):
+        self.logs.append(("completion", entry))
+
+
+class MockAuditResolver(DependencyResolver):
+    def resolve(self, org_id, guild_id, agent_id=None):
+        return MockAuditService()
+
+
+class MockMetrics:
+    def record_latency(self, name, value):
+        pass
+
+    def record_counter(self, name, value):
+        pass
+
+
+class MockMetricsResolver(DependencyResolver):
+    def resolve(self, org_id, guild_id, agent_id=None):
+        return MockMetrics()
+
+
+def test_audit_wrapper_logs_requests():
+    """Test that the audit wrapper logs the request and the completion."""
+    plugin = AuditTrailWrapper()
+    agent_spec = (
+        AgentBuilder(LLMAgent)
+        .set_id("test-agent")
+        .set_name("Test Agent")
+        .set_description("Test")
+        .set_properties(LLMAgentConfig(model="mock-model", llm_request_wrappers=[plugin]))
+        .set_additional_dependencies(["audit_service", "metrics"])
+        .build_spec()
+    )
+    dependency_map = {
+        "llm": DependencySpec(class_name=get_qualified_class_name(MockLLMResolver)),
+        "audit_service": DependencySpec(class_name=get_qualified_class_name(MockAuditResolver)),
+        "metrics": DependencySpec(class_name=get_qualified_class_name(MockMetricsResolver)),
+        # LLMAgent reads attachments from it
+        "filesystem": DependencySpec(
+            class_name="rustic_ai.core.guild.agent_ext.depends.filesystem.filesystem.FileSystemResolver",
+            properties={"protocol": "memory", "path_base": "/test", "storage_options": {}},
+        ),
+    }
+    agent, results = wrap_agent_for_testing(agent_spec, dependency_map)
+
+    request = ChatCompletionRequest(messages=[UserMessage(content="Hi")])
+    agent._on_message(
+        Message(
+            id_obj=GemstoneGenerator(1).get_id(Priority.NORMAL),
+            topics=["default_topic"],
+            sender=AgentTag(id="tester", name="tester"),
+            format=get_qualified_class_name(ChatCompletionRequest),
+            payload=request.model_dump(),
         )
-        
-        agent_spec = (
-            AgentBuilder(LLMAgent)
-            .set_id("test-agent")
-            .set_name("Test Agent")
-            .set_description("Test")
-            .set_properties(config.model_dump())
-            .set_additional_dependencies(["audit_service", "metrics"])
-            .build_spec()
-        )
-        
-        # Set up mock dependencies
-        dependency_map = {
-            "llm": DependencySpec(
-                class_name="tests.mocks.MockLLMResolver"
-            ),
-            "audit_service": DependencySpec(
-                class_name=get_qualified_class_name(MockAuditResolver)
-            ),
-            "metrics": DependencySpec(
-                class_name="tests.mocks.MockMetricsResolver"
-            ),
-        }
-        
-        # Create wrapped agent for testing
-        agent, results = wrap_agent_for_testing(agent_spec, dependency_map)
-        
-        # Test the plugin
-        plugin = AuditTrailWrapper()
-        plugin._set_agent(agent)
-        
-        audit = plugin.get_dep("audit_service")
-        assert isinstance(audit, MockAuditService)
+    )
+
+    assert len(results) == 1
+
+    # The resolver cached the service that the plugin used
+    audit = plugin.get_dep(agent, "audit_service", agent.get_organization(), agent.guild_id, agent.id)
+    assert [kind for kind, _ in audit.logs] == ["request", "completion"]
 ```
 
 ---
@@ -797,7 +844,9 @@ class BasePlugin(BaseModel, ABC):
     kind: Optional[str]  # Auto-set to FQCN
     depends_on: List[str] = []  # Declared dependencies
     
-    def get_dep(self, agent: Agent, name: str) -> Any:
+    def get_dep(
+        self, agent: Agent, name: str, org_id: str, guild_id: Optional[str] = None, agent_id: Optional[str] = None
+    ) -> Any:
         """Get a resolved dependency by name."""
 ```
 

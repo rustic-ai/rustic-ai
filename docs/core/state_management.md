@@ -8,59 +8,44 @@ State is the backbone that allows agents and guilds to remember the past, reason
 3. **Observability** – A well-structured state store enables auditing, monitoring and replay-debugging.
 
 ## Scopes and Lifetimes
-| Scope | Owner | Lifetime | Typical Use-Case |
-|-------|-------|----------|------------------|
-| **Agent State** | Individual agent | Until the agent is removed | Conversation context, local counters |
-| **Guild State** | Guild | While the guild is running | Shared knowledge base, collaborative draft |
-| **Global State** | Application | Unlimited | Cross-guild configuration, global indexes |
+| Scope | Owner | Typical Use-Case |
+|-------|-------|------------------|
+| **Agent State** | One agent | Conversation context, local counters |
+| **Guild State** | The guild, shared by its agents | Shared progress, a collaborative draft |
 
-> All scopes share the same API surface but may be backed by different persistence drivers.
+Both are JSON objects. How long they last depends on the guild's state manager.
 
-## The `StateManager` Interface
-```python
-class BaseStateManager(Protocol):
-    def get(self, scope: Scope, key: str) -> Any: ...
-    def set(self, scope: Scope, key: str, value: Any) -> None: ...
-    def delete(self, scope: Scope, key: str) -> None: ...
-    def list(self, scope: Scope, prefix: str | None = None) -> dict[str, Any]: ...
-```
-Key characteristics:
-- **Transactional** – Changes can be committed or rolled back atomically.
-- **Pluggable** – Swap implementations without touching agent code.
-- **Thread-Safe** – Guarantees correctness under concurrent access.
+## How State Moves
+A guild started with `GuildBuilder.bootstrap` has a manager. One started with `launch` doesn't, and its agents' updates have no effect.
+
+The guild manager holds the state, in the guild's `StateManager`. An agent asks it for a change with a message on the state topic. The manager applies the change and announces the new state, and each agent keeps a copy to read. So a change isn't visible to the agent that asked for it until the announcement arrives.
 
 ## Built-In Back-Ends
-| Driver | Description | When to Use |
+| Class | Description | When to Use |
 |--------|-------------|------------|
-| `InMemoryStateManager` | Fast, non-persistent `dict`-based store | Unit tests, ephemeral prototypes |
-| `SQLiteStateManager` | Lightweight, file-based SQL store | Desktop apps, single-node deployments |
-| `RedisStateManager`  | Networked, in-memory store with persistence | Multi-process / Docker compose |
-| `PostgresStateManager` | Full ACID guarantees & rich querying | Production workloads, analytics |
+| `rustic_ai.core.state.manager.in_memory_state_manager.InMemoryStateManager` | Kept in memory, lost when the guild stops. The default | Tests, prototypes |
+| `rustic_ai.core.state.manager.diskcache_state_manager.DiskCacheStateManager` | Kept in a folder on disk (`cache_dir`) | One machine |
+| `rustic_ai.redis.state.manager.RedisStateManager` | Kept in Redis | Distributed guilds |
+| `rustic_ai.nats.state.manager.NATSStateManager` | Kept in NATS | Distributed guilds that already use NATS |
 
-You can add your own driver by implementing `BaseStateManager` and registering it with the DI container.
+You can add your own by extending `rustic_ai.core.state.manager.state_manager.StateManager`.
 
 ## Working with Agent State
+Every agent has these methods:
+
 ```python
-from rustic_ai.core.state import Scope
+from rustic_ai.core.state.models import StateUpdateFormat
 
 @processor(MyRequest)
 def handle(self, ctx):
-    visits = ctx.state.get(Scope.AGENT, "visits") or 0
-    ctx.state.set(Scope.AGENT, "visits", visits + 1)
+    visits = self.get_agent_state().get("visits", 0)
+    self.update_state(ctx, StateUpdateFormat.JSON_MERGE_PATCH, {"visits": visits + 1})
 ```
 
-## Concurrency & Consistency Strategies
-Depending on your chosen back-end, you may need to handle concurrent modifications.
+`get_guild_state()` and `update_guild_state()` do the same for the guild's state. Override `on_state_updated()` to act when a new state arrives.
 
-- **Optimistic Locking** – Each record carries a version; conflicting writes raise an error.
-- **Pessimistic Locking** – A write lock is held for the duration of the transaction.
-- **Event Sourcing** – Model state transitions as an append-only event log (advanced).
-
-## Snapshotting & Replay
-The state layer can periodically snapshot agent state and (optionally) persist message history. This allows you to:
-1. Pause and resume long-running guilds.
-2. Replay a conversation for debugging.
-3. Fork a guild into an *alternate timeline* for what-if analysis.
+## Concurrent Changes
+The manager applies changes one at a time, in the order they arrive. Two agents that read the same value and each write a new one still overwrite each other. Give each its own key, and change only that key with a merge patch.
 
 ## Best Practices
 1. Store *only what you need* – large payloads belong in object storage.
@@ -68,19 +53,17 @@ The state layer can periodically snapshot agent state and (optionally) persist m
 3. Version state explicitly when doing breaking changes.
 4. Tightly scope writes to prevent accidental cross-agent leakage.
 
-## Example: Pluggable Driver via Dependency Injection
+## Example: Choosing the State Manager
+Set it in the guild's properties:
+
 ```python
-from rustic_ai.core.state import RedisStateManager
-from rustic_ai.core.guild.dsl import DependencySpec
+from rustic_ai.core.guild.builders import GuildBuilder
 
-state_dep = {
-    "state_manager": DependencySpec(
-        class_name="rustic_ai.core.state.RedisStateManager",
-        properties={"redis_url": "redis://localhost:6379/0"},
-    )
-}
-
-guild_spec = GuildSpec(..., dependency_map=state_dep)
+builder = (
+    GuildBuilder(guild_name="My Guild", guild_description="Keeps its state in Redis")
+    .set_property("state_manager", "rustic_ai.redis.state.manager.RedisStateManager")
+    .set_property("state_manager_config", {"host": "localhost", "port": 6379})
+)
 ```
 
 ## Further Reading

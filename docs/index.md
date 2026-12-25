@@ -37,16 +37,19 @@ Rustic AI is built around these core components:
 
 ## Message Transformation: JSONata and CEL Support
 
-Rustic AI supports both **JSONata** and **CEL (Common Expression Language)** for message and state transformations in routing rules and transformers. Specify the desired type using the `expression_type` field (e.g., `JSONATA` or `CEL`).
+Rustic AI supports both **JSONata** and **CEL (Common Expression Language)** for message and state transformations in routing rules and transformers. Specify the desired type using the `expression_type` field (`jsonata`, the default, or `cel`).
 
 **Example:**
 ```yaml
 transformer:
-  expression_type: CEL
-  style: SIMPLE
+  expression_type: cel
   output_format: MyOutputType
-  expression: "payload.value > 10 ? 'high' : 'low'"
+  expression: "{'level': value > 10 ? 'high' : 'low'}"
 ```
+
+An `expression` sees the payload's fields as variables, and must make an object. A `handler`, a state update and a predicate see the whole message, such as `payload.value`.
+
+CEL does not mix integers and decimals inside an object: write `double(payload.value) > 2.5`, not `payload.value > 2.5`.
 
 CEL is a fast, safe expression language from Google, suitable for validation, filtering, and transformation logic. JSONata remains supported for advanced JSON querying and transformation.
 
@@ -58,7 +61,6 @@ Rustic AI integrates with popular AI tools and services:
 - [HuggingFace](agents/huggingface/index.md): Leverage HuggingFace models for text, image, and speech processing
 - [Playwright](agents/playwright/index.md): Web automation and scraping capabilities
 - [SerpAPI](agents/serpapi/index.md): Web search integration for information retrieval
-- [Marvin](agents/marvin/index.md): AI function calling and structured extraction
 - [Ray](ray/index.md): Distributed and parallel execution
 - [Chroma](dependencies/chroma/index.md): Vector database for semantic search
 - [Redis](dependencies/redis/index.md): Fast key-value storage for agent state

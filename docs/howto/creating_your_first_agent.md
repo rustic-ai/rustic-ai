@@ -36,8 +36,7 @@ from rustic_ai.core.guild.dsl import AgentSpec, BaseAgentProps
 class MyGreeterAgent(Agent[BaseAgentProps]):
     """A simple agent that responds to greeting requests."""
 
-    def __init__(self, agent_spec: AgentSpec):
-        super().__init__(agent_spec)
+    def __init__(self):
         print(f"Greeter Agent initialized with ID: {self.id}")
 
     @agent.processor(clz=GreetRequest)
@@ -56,7 +55,7 @@ class MyGreeterAgent(Agent[BaseAgentProps]):
 Let's break down what's happening here:
 
 1. Our agent inherits from `Agent[BaseAgentProps]` - this uses the most basic agent properties.
-2. The `__init__` method initializes the agent with the provided `AgentSpec`.
+2. The `__init__` method takes no arguments. The agent's ID, name and properties (`self.config`) are already set when it runs.
 3. The `@agent.processor(clz=GreetRequest)` decorator registers our `greet` method as a handler for `GreetRequest` messages.
 4. Inside the handler, we:
    - Extract the name from the request payload
@@ -79,18 +78,20 @@ greeter_spec = AgentBuilder(MyGreeterAgent) \
 
 ## Step 4: Testing Your Agent
 
-You can test your agent directly without launching a full guild:
+You can test your agent directly without launching a full guild. `wrap_agent_for_testing`, from the `rusticai-testing` package, creates the agent and collects the messages it sends:
 
 ```python
 from rustic_ai.core.messaging.core.message import Message, AgentTag
+from rustic_ai.core.utils.basic_class_utils import get_qualified_class_name
 from rustic_ai.core.utils.priority import Priority
 from rustic_ai.core.utils.gemstone_id import GemstoneGenerator
+from rustic_ai.testing.helpers import wrap_agent_for_testing
 
 # Create a generator for message IDs
 gemstone_gen = GemstoneGenerator(machine_id=1)
 
-# Create the agent instance
-greeter_agent = MyGreeterAgent(greeter_spec)
+# Create the agent instance, and the list its messages go to
+greeter_agent, results = wrap_agent_for_testing(greeter_spec)
 
 # Create a test message
 message = Message(
@@ -103,6 +104,9 @@ message = Message(
 
 # Process the message
 greeter_agent._on_message(message)
+
+# Check the response
+assert results[0].payload["greeting"] == "Hello, World!"
 ```
 
 ## Step 5: Using Your Agent in a Guild
@@ -120,7 +124,7 @@ greeter_spec = AgentBuilder(MyGreeterAgent) \
 
 # Create and launch a guild
 guild = GuildBuilder("greeting_guild", "Greeting Guild", "A guild with a greeter agent") \
-    .add_agent_spec(greeter_spec)
+    .add_agent_spec(greeter_spec) \
     .launch(organization_id="myawesomeorgid")
 
 ...
@@ -142,11 +146,10 @@ class GreeterAgentProps(BaseAgentProps):
     include_emoji: bool = True
 
 class MyGreeterAgent(Agent[GreeterAgentProps]):
-    def __init__(self, agent_spec: AgentSpec[GreeterAgentProps]):
-        super().__init__(agent_spec)
-        # Access props through agent_spec
-        self.default_greeting = agent_spec.props.default_greeting
-        self.include_emoji = agent_spec.props.include_emoji
+    def __init__(self):
+        # The agent's properties are in self.config
+        self.default_greeting = self.config.default_greeting
+        self.include_emoji = self.config.include_emoji
 
     @agent.processor(clz=GreetRequest)
     def greet(self, ctx: agent.ProcessContext[GreetRequest]):
@@ -176,5 +179,3 @@ Now that you've created your first agent, you might want to:
 - Learn how to [create a guild with multiple agents](creating_a_guild.md)
 - Understand [state management in agents](state_management.md)
 - Explore [dependency injection](dependency_injection.md)
-
-For a complete example, see the **Hello World Agent** - `examples/hello_world/hello_world_agent.py` in the examples directory. 

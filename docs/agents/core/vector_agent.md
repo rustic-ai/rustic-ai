@@ -22,6 +22,7 @@ The `VectorAgent` requires:
 
 - **vectorstore**: A vector database implementation for storing embeddings
 - **textsplitter**: A text splitting implementation for breaking documents into chunks
+- **filesystem**: The filesystem that linked documents are read from
 - **embeddings**: An embeddings provider for converting text to vectors
 
 ## Message Types
@@ -34,10 +35,7 @@ A request to index documents for later retrieval:
 
 ```python
 class IngestDocuments(BaseModel):
-    links: List[MediaLink]  # List of documents to ingest
-    namespace: Optional[str] = None  # Optional namespace for organizing documents
-    metadata: Optional[Dict[str, Any]] = None  # Additional metadata for all documents
-    chunk_metadata: Optional[Dict[str, Any]] = None  # Metadata for individual chunks
+    documents: List[Document | MediaLink]  # Documents, or links to text files on the guild's filesystem
 ```
 
 #### VectorSearchQuery
@@ -47,9 +45,9 @@ A request to search for documents by similarity:
 ```python
 class VectorSearchQuery(BaseModel):
     query: str  # The search query text
-    namespace: Optional[str] = None  # Namespace to search within
-    limit: int = 5  # Maximum number of results to return
-    filter: Optional[Dict[str, Any]] = None  # Filter criteria for search
+    id: str = ""  # Comes back as the results' query_id
+    k: int = 1  # Maximum number of results to return
+    metadata_filter: Optional[Dict[str, str]] = None  # Return only chunks whose metadata has these values
 ```
 
 ### Output Messages
@@ -60,41 +58,39 @@ The results of a vector search:
 
 ```python
 class VectorSearchResults(BaseModel):
+    query_id: Optional[str] = None  # The id of the query
     query: str  # The original query
-    results: List[Document]  # The matching documents
-    namespace: Optional[str] = None  # The namespace that was searched
+    results: List[VectorSearchResult]  # The matching chunks
 ```
 
-Each `Document` includes:
-- content: The text content
-- metadata: Document metadata
-- score: Similarity score to the query
+Each `VectorSearchResult` has:
+- document: The chunk, a `Document` with its `content` and `metadata`
+- score: Its similarity score to the query
 
-#### IngestCompleted
+#### UpsertResponse
 
-Sent when document ingestion is completed:
+Sent when the documents are stored:
 
 ```python
-class IngestCompleted(BaseModel):
-    namespace: Optional[str] = None  # The namespace documents were added to
-    count: int  # Number of documents ingested
-    chunk_count: int  # Number of chunks created from documents
+class UpsertResponse(BaseModel):
+    succeeded: List[str]  # The ids of the chunks that were stored
+    failed: List[str]  # The ids of those that weren't
 ```
 
 ## Behavior
 
 ### Document Ingestion
 
-1. The agent receives an `IngestDocuments` message with document links
+1. The agent receives an `IngestDocuments` message with documents, or links to them
 2. For each document:
-   - The content is loaded from the file or URL
+   - A link is loaded from the filesystem. A link to anything else, or to a file that isn't text, is skipped with a warning
    - The text is split into chunks using the text splitter dependency. A
      splitter built on `EmbeddingsFittedSplitterResolver` (both LangChain
      splitters are) keeps its chunks within the input limit of the embeddings
      the vector store uses, when both are under the key `embeddings`
    - Each chunk is converted to embeddings using the embeddings dependency
    - The embeddings are stored in the vector store with associated metadata
-3. The agent emits an `IngestCompleted` message with statistics
+3. The agent emits an `UpsertResponse` message with the ids of the chunks
 
 ### Vector Search
 
@@ -141,9 +137,9 @@ vector_agent_spec = (
 )
 
 # Add dependencies and agent to guild
-guild_builder.add_dependency("vectorstore", vectorstore)
-guild_builder.add_dependency("embeddings", embeddings)
-guild_builder.add_dependency("textsplitter", textsplitter)
+guild_builder.add_dependency_resolver("vectorstore", vectorstore)
+guild_builder.add_dependency_resolver("embeddings", embeddings)
+guild_builder.add_dependency_resolver("textsplitter", textsplitter)
 guild_builder.add_agent_spec(vector_agent_spec)
 ```
 
@@ -159,21 +155,21 @@ documents = [
         url="docs/introduction.md",
         name="Introduction",
         on_filesystem=True,
-        mimetype="text/markdown"
+        mimetype="text/markdown",
+        metadata={"source": "official_docs"}  # Each chunk keeps it
     ),
     MediaLink(
         url="docs/api_reference.md",
         name="API Reference",
         on_filesystem=True,
-        mimetype="text/markdown"
+        mimetype="text/markdown",
+        metadata={"source": "official_docs"}
     )
 ]
 
 # Create ingestion request
 ingest_request = IngestDocuments(
-    links=documents,
-    namespace="documentation",
-    metadata={"source": "official_docs", "version": "1.0"}
+    documents=documents
 )
 
 # Send to the agent
@@ -188,8 +184,8 @@ from rustic_ai.core.agents.indexing.vector_agent import VectorSearchQuery
 # Create search query
 search_query = VectorSearchQuery(
     query="How do I create a custom agent?",
-    namespace="documentation",
-    limit=3
+    k=3,
+    metadata_filter={"source": "official_docs"}
 )
 
 # Send to the agent

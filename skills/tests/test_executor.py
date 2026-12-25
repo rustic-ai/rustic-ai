@@ -1,5 +1,7 @@
 """Tests for skills executor."""
 
+from pathlib import Path
+
 from rustic_ai.skills.executor import (
     ExecutionConfig,
     ExecutionResult,
@@ -77,6 +79,16 @@ class TestScriptExecutor:
         assert result.success
         assert "Hello from Python" in result.output
         assert result.exit_code == 0
+
+    def test_execute_script_with_a_relative_path(self, temp_dir, monkeypatch):
+        """The script runs in its own folder, so its path must not depend on ours."""
+        (temp_dir / "scripts").mkdir()
+        (temp_dir / "scripts" / "hello.py").write_text("print('hello')")
+        monkeypatch.chdir(temp_dir)
+
+        script = SkillScript(name="hello", path=Path("scripts/hello.py"), extension=".py")
+
+        assert ScriptExecutor().execute(script).output == "hello\n"
 
     def test_execute_shell_script(self, temp_dir):
         """Test executing a shell script."""

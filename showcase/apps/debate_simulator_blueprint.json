@@ -35,9 +35,6 @@
             "actor_1": "Elon Musk",
             "actor_2": "Mark Zuckerberg"
         },
-        "guild_state": {
-            "claims": []
-        },
         "agents": [
             {
                 "id": "actor_1_agent",
@@ -120,7 +117,7 @@
                     "message_format": "rustic_ai.core.guild.agent_ext.depends.llm.models.ChatCompletionResponse",
                     "destination": null,
                     "transformer": {
-                        "style": "simple",
+                        "style": "content_based_router",
                         "handler": "({\"format\": \"rustic_ai.core.ui_protocol.types.TextFormat\", \"payload\": {\"text\": $split(payload.choices[0].message.content, '**Belief:**')[1]}})"
                     },
                     "route_times": 5
@@ -164,7 +161,7 @@
                     "message_format": "rustic_ai.core.guild.agent_ext.depends.llm.models.ChatCompletionResponse",
                     "destination": null,
                     "transformer": {
-                        "style": "simple",
+                        "style": "content_based_router",
                         "handler": "({\"format\": \"rustic_ai.core.ui_protocol.types.TextFormat\", \"payload\": {\"text\": $split(payload.choices[0].message.content, '**Belief:**')[1]}})"
                     },
                     "route_times": 5

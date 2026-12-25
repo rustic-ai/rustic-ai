@@ -1,5 +1,5 @@
 from functools import partial
-from typing import Dict, List, Optional, Tuple, TypeVar
+from typing import Any, Dict, List, Optional, Tuple, TypeVar
 from unittest.mock import MagicMock
 
 from pydantic import BaseModel
@@ -109,6 +109,7 @@ def wrap_agent_for_testing(
             forwarding: bool = False,
             error_message: bool = False,
             reason: Optional[str] = None,
+            **_routing: Any,  # Where the message goes: this wrapper records it wherever that is.
         ) -> List[GemstoneID]:
             id_obj = self.agent._generate_id(self.message.priority)
 

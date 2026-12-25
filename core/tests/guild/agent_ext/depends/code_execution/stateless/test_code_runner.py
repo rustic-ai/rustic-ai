@@ -1,3 +1,5 @@
+import sys
+
 import pytest
 
 from rustic_ai.core.guild.agent_ext.depends.code_execution.stateless import (
@@ -159,3 +161,26 @@ class TestCodeRunner:
         assert "y" in result_vars  # Verify local variable 'y' exists
         assert result_vars["x"] == 42
         assert result_vars["y"] == 84
+
+    def test_globals_and_locals_are_optional(self, interpreter: CodeRunner):
+        first = CodeBlock(language="python", code="x = 1")
+        second = CodeBlock(language="python", code="print('x' in locals())")
+
+        results = interpreter.validate_and_run([first, second])
+
+        assert first.locals == {"x": 1}
+        assert results[1].output.strip() == "False"
+
+    def test_code_that_raises_leaves_the_process_as_it_was(self, interpreter: CodeRunner):
+        stdout, stderr = sys.stdout, sys.stderr
+        block = CodeBlock(language="python", code="1 / 0", globals={"y": 10}, locals={})
+
+        try:
+            with pytest.raises(ZeroDivisionError):
+                interpreter.run(block)
+            left = (sys.stdout, sys.stderr)
+        finally:
+            sys.stdout, sys.stderr = stdout, stderr
+
+        assert left == (stdout, stderr)
+        assert block.globals == {"y": 10}

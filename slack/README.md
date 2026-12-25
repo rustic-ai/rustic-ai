@@ -283,7 +283,7 @@ SlackInviteToChannelRequest(
 
 The guild is defined in `slack_guild.json` with:
 
-- **2 agents**: SlackConnector + SlackLLM
+- **4 agents**: SlackSocketMode, SlackEventHandler, SlackConnector and SlackLLM
 - **3 tools** for LLM:
   - `send_message` → SlackSendMessageRequest
   - `list_channels` → SlackListChannelsRequest
@@ -295,25 +295,13 @@ The guild is defined in `slack_guild.json` with:
 
 ## Token Management
 
-### Environment Variable (Primary)
+### Environment Variable
 
 ```bash
 export SLACK_BOT_TOKEN="xoxb-your-token"
 ```
 
-SlackConnector checks `SLACK_BOT_TOKEN` first.
-
-### Guild State (Fallback)
-
-```python
-# Set in guild state
-await guild.set_state("slack_bot_token", "xoxb-new-token")
-
-# Clear cache to reload
-slack_connector = guild._agents_by_name["SlackConnector"]
-slack_connector._clients.clear()
-slack_connector._token = None
-```
+SlackConnector reads the token only from `SLACK_BOT_TOKEN`, when it makes its first Slack call, and keeps it. To change the token, set the variable and restart the guild.
 
 ## Socket Mode vs HTTP Webhooks
 

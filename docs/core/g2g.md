@@ -456,11 +456,18 @@ guild_b._add_local_agent(gateway_b)
 ### Sending a Request
 
 ```python
-# From an agent in Guild A, publish to the outbound topic
+# A route in Guild A sends the agent's requests to the outbound topic
+guild_a_builder.add_route(RoutingRule.model_validate({
+    "agent": {"name": "MyAgent"},
+    "message_format": "myapp.messages.Request",
+    "destination": {"topics": "outbound"},
+    "route_times": -1,
+}))
+
+# In the agent, send the request
 ctx.send_dict(
     payload={"request_id": "123", "query": "Hello"},
     format="myapp.messages.Request",
-    topics="outbound",
 )
 
 # Flow:
@@ -534,11 +541,10 @@ Instead of manual correlation tracking, leverage the automatic saga pattern:
 
 ```python
 # Good: Use session_state for automatic correlation
+ctx.update_context({"correlation_id": "abc123", "user_context": user_data})
 ctx.send_dict(
     payload={"query": "search term"},
     format="myapp.messages.Request",
-    topics="outbound",
-    session_state={"correlation_id": "abc123", "user_context": user_data},
 )
 
 # Avoid: Manual correlation tracking
@@ -609,33 +615,28 @@ GuildStackEntry(
 
 ### Usage Example
 
-Session state is automatically preserved when you include it in your outbound message:
+Session state is preserved automatically. Add to it with `ctx.update_context` before you send the request. A route takes the request to the envoy's topic, as in [Sending a Request](#sending-a-request):
 
 ```python
 @agent.processor(QueryRequest)
-def initiate_query(self, ctx: ProcessContext, request: QueryRequest):
+def initiate_query(self, ctx: ProcessContext[QueryRequest]):
     # Save context that should be preserved across the G2G call
+    ctx.update_context({
+        "step": "awaiting_response",
+        "timestamp": time.time(),
+    })
     ctx.send_dict(
-        payload={"query": request.query},
+        payload={"query": ctx.payload.query},
         format="myapp.messages.Request",
-        topics="outbound",
-        session_state={
-            "user_id": request.user_id,
-            "correlation_id": request.correlation_id,
-            "step": "awaiting_response",
-            "timestamp": time.time(),
-        }
     )
 
 @agent.processor(QueryResponse)
-def handle_response(self, ctx: ProcessContext, response: QueryResponse):
+def handle_response(self, ctx: ProcessContext[QueryResponse]):
     # session_state is automatically restored!
-    state = ctx.message.session_state
-    user_id = state.get("user_id")
-    correlation_id = state.get("correlation_id")
-    
+    state = ctx.get_context()
+
     # Continue processing with original context
-    logger.info(f"Response for user {user_id}, correlation {correlation_id}")
+    logger.info(f"Step {state.get('step')}, asked at {state.get('timestamp')}")
 ```
 
 ### Key Points

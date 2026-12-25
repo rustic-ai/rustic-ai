@@ -59,7 +59,7 @@ guild_spec = (
             properties={"model": "gpt-5-nano"}
         )
     })
-    .build()
+    .build_spec()
 )
 ```
 
@@ -75,6 +75,7 @@ from rustic_ai.core.guild.agent_ext.depends.llm.models import (
 from rustic_ai.core.messaging.core.message import Message, AgentTag
 from rustic_ai.core.guild.dsl import GuildTopics
 from rustic_ai.core.utils.gemstone_id import GemstoneGenerator
+from rustic_ai.core.utils.priority import Priority
 from rustic_ai.core.utils.basic_class_utils import get_qualified_class_name
 
 # For testing
@@ -91,7 +92,7 @@ request = ChatCompletionRequest(
     ]
 )
 message = Message(
-    id_obj=generator.get_id(),
+    id_obj=generator.get_id(Priority.NORMAL),
     sender=AgentTag(name="test", id="test-1"),
     topics=GuildTopics.DEFAULT_TOPICS,
     payload=request.model_dump(),
@@ -199,7 +200,7 @@ properties:
     source: anthropic
     skill_names:
       - pdf
-      - csv
+      - xlsx
 ```
 
 ## Advanced Patterns
@@ -294,6 +295,7 @@ def create_agent_for_task(task_type: str) -> AgentSpec:
         AgentBuilder(ReActAgent)
         .set_id(f"{task_type}_agent")
         .set_name(f"{task_type.title()} Agent")
+        .set_description(f"Agent for {task_type} tasks")
         .set_properties(
             ReActAgentConfig(
                 model="gpt-4",
@@ -323,7 +325,9 @@ from rustic_ai.core.guild.dsl import DependencySpec
 # Setup: Install skills
 marketplace = SkillMarketplace()
 marketplace.install("pdf")
-marketplace.install("web-search")
+# The pre-configured source has no web search skill: add one that does
+marketplace.add_source(name="my-skills", source_type="github", location="myorg/agent-skills")
+marketplace.install("web-search", source_name="my-skills")
 
 # Create toolset
 toolset = SkillToolset.from_paths([
@@ -368,7 +372,7 @@ guild_spec = (
             properties={"model": "gpt-4"}
         )
     })
-    .build()
+    .build_spec()
 )
 
 # Test the agent
@@ -381,6 +385,7 @@ from rustic_ai.core.guild.agent_ext.depends.llm.models import (
 from rustic_ai.core.messaging.core.message import Message, AgentTag
 from rustic_ai.core.guild.dsl import GuildTopics
 from rustic_ai.core.utils.gemstone_id import GemstoneGenerator
+from rustic_ai.core.utils.priority import Priority
 from rustic_ai.core.utils.basic_class_utils import get_qualified_class_name
 
 agent, results = wrap_agent_for_testing(
@@ -402,7 +407,7 @@ Analyze the research paper in paper.pdf and:
     ]
 )
 message = Message(
-    id_obj=generator.get_id(),
+    id_obj=generator.get_id(Priority.NORMAL),
     sender=AgentTag(name="test", id="test-1"),
     topics=GuildTopics.DEFAULT_TOPICS,
     payload=request.model_dump(),
@@ -572,7 +577,7 @@ print([s.name for s in installed])
 from rustic_ai.skills import ExecutionConfig
 
 toolset = SkillToolset.from_path(
-    path=Path("./skill"),
+    skill_path=Path("./skill"),
     execution_config=ExecutionConfig(timeout_seconds=120)
 )
 ```

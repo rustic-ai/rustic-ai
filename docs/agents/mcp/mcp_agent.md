@@ -119,15 +119,15 @@ class ErrorMessage(BaseModel):
 ```
 
 Common error types:
-- `UnsupportedMcpServer`: Request sent to wrong server
-- `MCPClientNotFound`: MCP client initialization failed
+- `ToolDiscoveryFailed`: The agent could not list the server's tools, for example because it could not connect
+- `ToolNotAllowed`: The server doesn't offer the requested tool
 - `ErrorProcessingMCPRequest`: Tool execution failed
 
 ## Behavior
 
-1. **Initialization**: The agent spawns or connects to the MCP server based on configuration
+1. **Initialization**: The agent spawns or connects to the MCP server on the first request, based on configuration
 2. **Request Processing**: When a `CallToolRequest` is received:
-   - Validates that the server name matches
+   - Checks that the server offers the tool
    - Calls the specified tool with the provided arguments
    - Returns results via `CallToolResponse` or errors via `ErrorMessage`
 3. **Shutdown**: Cleanly disconnects from the MCP server when the agent stops
@@ -137,29 +137,31 @@ Common error types:
 ### Basic Agent Setup
 
 ```python
-from rustic_ai.core.guild.builders import AgentBuilder
+from rustic_ai.core.guild.builders import AgentBuilder, GuildBuilder
 from rustic_ai.mcp.agent import MCPAgent
+from rustic_ai.mcp.models import MCPAgentConfig, MCPClientType, MCPServerConfig
 
 # Configure the Notion MCP agent
-notion_agent_spec = {
-    "id": "notion_mcp_agent",
-    "name": "Notion Agent",
-    "description": "Handles Notion operations via MCP",
-    "class_name": "rustic_ai.mcp.agent.MCPAgent",
-    "properties": {
-        "server": {
-            "type": "stdio",
-            "command": "npx",
-            "args": ["-y", "@notionhq/notion-mcp-server"],
-            "env": {
-                "NOTION_TOKEN": "your_notion_integration_token"
-            }
-        }
-    }
-}
+notion_agent_spec = (
+    AgentBuilder(MCPAgent)
+    .set_id("notion_mcp_agent")
+    .set_name("Notion Agent")
+    .set_description("Handles Notion operations via MCP")
+    .set_properties(
+        MCPAgentConfig(
+            server=MCPServerConfig(
+                type=MCPClientType.STDIO,
+                command="npx",
+                args=["-y", "@notionhq/notion-mcp-server"],
+                env={"NOTION_TOKEN": "your_notion_integration_token"},
+            )
+        )
+    )
+    .build_spec()
+)
 
 # Add to guild
-guild_builder.add_agent_spec(notion_agent_spec)
+guild_builder = GuildBuilder("workspace_guild", "Workspace", "Works with Notion").add_agent_spec(notion_agent_spec)
 ```
 
 ### Calling MCP Tools
@@ -173,8 +175,8 @@ request = CallToolRequest(
     arguments={"query": "my workspace"}
 )
 
-# Send to the MCP agent
-client.publish("default_topic", request)
+# Send to the MCP agent, from another agent's message handler
+ctx.send(request)
 ```
 
 ### Multiple MCP Servers
@@ -183,32 +185,41 @@ You can run multiple MCP agents in the same guild, each connecting to a differen
 
 ```python
 # Notion agent for workspace management
-notion_agent = {
-    "id": "notion_agent",
-    "class_name": "rustic_ai.mcp.agent.MCPAgent",
-    "properties": {
-        "server": {
-            "type": "stdio",
-            "command": "npx",
-            "args": ["-y", "@notionhq/notion-mcp-server"],
-            "env": {"NOTION_TOKEN": "token1"}
-        }
-    }
-}
+notion_agent = (
+    AgentBuilder(MCPAgent)
+    .set_id("notion_agent")
+    .set_name("Notion Agent")
+    .set_description("Manages the workspace")
+    .set_properties(
+        MCPAgentConfig(
+            server=MCPServerConfig(
+                type=MCPClientType.STDIO,
+                command="npx",
+                args=["-y", "@notionhq/notion-mcp-server"],
+                env={"NOTION_TOKEN": "token1"},
+            )
+        )
+    )
+    .build_spec()
+)
 
 # Playwright agent for web scraping
-playwright_agent = {
-    "id": "playwright_agent",
-    "class_name": "rustic_ai.mcp.agent.MCPAgent",
-    "properties": {
-        "server": {
-            "type": "stdio",
-            "command": "npx",
-            "args": ["-y", "@playwright/mcp@latest"],
-            "env": {}
-        }
-    }
-}
+playwright_agent = (
+    AgentBuilder(MCPAgent)
+    .set_id("playwright_agent")
+    .set_name("Playwright Agent")
+    .set_description("Reads web pages")
+    .set_properties(
+        MCPAgentConfig(
+            server=MCPServerConfig(
+                type=MCPClientType.STDIO,
+                command="npx",
+                args=["-y", "@playwright/mcp@latest"],
+            )
+        )
+    )
+    .build_spec()
+)
 
 guild_builder.add_agent_spec(notion_agent)
 guild_builder.add_agent_spec(playwright_agent)
@@ -237,10 +248,12 @@ Server-side `list_tools` is never called — the local declarations are the cont
     "tools": [
         {
             "name": "domains_suggest",
+            "description": "Suggest domain names",
             "parameter_class": "rustic_ai.mcp.connectors.godaddy.DomainsSuggestInput"
         },
         {
             "name": "domains_check_availability",
+            "description": "Check whether domain names are available",
             "parameter_class": "rustic_ai.mcp.connectors.godaddy.DomainsCheckAvailabilityInput"
         }
     ]
@@ -250,7 +263,7 @@ Server-side `list_tools` is never called — the local declarations are the cont
 Each `MCPToolDeclaration` has:
 - `name`: tool name as exposed by the MCP server
 - `parameter_class`: either a pydantic ``BaseModel`` subclass or its fully-qualified class name defining the argument schema. Resolution is validated at config-load time, so misspellings or non-`BaseModel` classes fail immediately.
-- `description`: optional human/LLM-facing description
+- `description`: human/LLM-facing description (required)
 
 ### Pre-generated Connector Schemas
 
@@ -283,10 +296,12 @@ config = BoundMCPAgentConfig(
     tools=[
         MCPToolDeclaration(
             name="domains_suggest",
+            description="Suggest domain names",
             parameter_class=DomainsSuggestInput,
         ),
         MCPToolDeclaration(
             name="domains_check_availability",
+            description="Check whether domain names are available",
             parameter_class=get_qualified_class_name(DomainsCheckAvailabilityInput),
         ),
     ],
@@ -351,36 +366,41 @@ The available tools depend on the MCP server you connect to. To discover tools:
 MCP servers often require API keys or configuration via environment variables. Set these in the `env` field of the server configuration:
 
 ```python
-"env": {
-    "NOTION_TOKEN": "secret_...",
-    "API_KEY": "your_key",
-    "DATABASE_URL": "postgresql://..."
-}
+MCPServerConfig(
+    type=MCPClientType.STDIO,
+    command="npx",
+    args=["-y", "@notionhq/notion-mcp-server"],
+    env={
+        "NOTION_TOKEN": "secret_...",
+        "API_KEY": "your_key",
+        "DATABASE_URL": "postgresql://..."
+    }
+)
 ```
 
 ## Error Handling
 
-The agent provides detailed error messages:
+A failed call is answered with an `ErrorMessage` that says what went wrong:
 
 ```python
-# Server name mismatch
+# The server doesn't offer the tool
 ErrorMessage(
     agent_type="rustic_ai.mcp.agent.MCPAgent",
-    error_type="UnsupportedMcpServer",
-    error_message="Unsupported mcp server playwright. This agent is connected to: notion"
+    error_type="ToolNotAllowed",
+    error_message="Tool 'invalid_tool' is not offered by the MCP server. Available tools: ['API-post-page', 'API-post-search']"
 )
 
 # Tool execution failure
-CallToolResponse(
-    results=[],
-    is_error=True,
-    error="Tool 'invalid_tool' not found on server 'notion'"
+ErrorMessage(
+    agent_type="rustic_ai.mcp.agent.MCPAgent",
+    error_type="ErrorProcessingMCPRequest",
+    error_message="Error calling tool API-post-page: ..."
 )
 ```
 
 ## Best Practices
 
-1. **Server Naming**: Use descriptive server names that match the service (e.g., "notion", "github", "playwright")
+1. **Agent Naming**: Use descriptive agent names that match the service (e.g., "notion", "github", "playwright")
 2. **Error Recovery**: Handle `ErrorMessage` responses in your orchestrator or downstream agents
 3. **Environment Security**: Use secrets management for API tokens, don't hardcode them
 4. **Connection Management**: The agent automatically manages server connections and reconnection
@@ -396,7 +416,6 @@ You can build custom MCP servers using the MCP SDK and connect them via the MCPA
 ```python
 {
     "server": {
-        "name": "custom_server",
         "type": "stdio",
         "command": "python",
         "args": ["/path/to/your/mcp_server.py"],

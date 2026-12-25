@@ -113,7 +113,6 @@
                 ],
                 "listen_to_default_topic": false,
                 "properties": {
-                    "use_ai_responses": true,
                     "delivery_days_min": 2,
                     "delivery_days_max": 5
                 }
@@ -219,7 +218,6 @@
         "routes": {
             "steps": [
                 {
-                    "description": "Route SimulationControlRequest from UserProxy to SIMULATION_CONTROL",
                     "agent_type": "rustic_ai.core.agents.utils.user_proxy_agent.UserProxyAgent",
                     "method_name": "unwrap_and_forward_message",
                     "message_format": "rustic_ai.showcase.vending_bench.messages.SimulationControlRequest",
@@ -230,7 +228,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Route AgentActionRequest from UserProxy to SIMULATION_CONTROL",
                     "agent_type": "rustic_ai.core.agents.utils.user_proxy_agent.UserProxyAgent",
                     "method_name": "unwrap_and_forward_message",
                     "message_format": "rustic_ai.showcase.vending_bench.messages.AgentActionRequest",
@@ -241,7 +238,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Route SimulationControlRequest from Gateway to SIMULATION_CONTROL",
                     "agent": {
                         "name": "VendingBenchGateway"
                     },
@@ -253,7 +249,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Route AgentActionRequest from Gateway to SIMULATION_CONTROL",
                     "agent": {
                         "name": "VendingBenchGateway"
                     },
@@ -310,7 +305,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Forward CustomerPurchaseEvent to default_topic for G2G visibility",
                     "agent": {
                         "name": "VendingMachine"
                     },
@@ -587,7 +581,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Route SupplierDelivery from SupplierSimulator to VENDING_STATE",
                     "agent": {
                         "name": "SupplierSimulator"
                     },
@@ -599,7 +592,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Route SupplierSearchRequest to SUPPLIER_REGISTRY",
                     "agent": {
                         "name": "SimController"
                     },
@@ -611,7 +603,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Route SupplierSearchResponse to SIMULATION_CONTROL",
                     "agent": {
                         "name": "SupplierDiscovery"
                     },
@@ -623,7 +614,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Route SERPQuery from SupplierDiscovery to RESEARCH topic for GoogleResearch",
                     "agent": {
                         "name": "SupplierDiscovery"
                     },
@@ -635,7 +625,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Route ChatCompletionResponse from GoogleResearch back to RESEARCH for SupplierDiscovery",
                     "agent": {
                         "name": "GoogleResearch"
                     },
@@ -647,7 +636,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Route Email from SupplierDiscovery to EMAIL topic",
                     "agent": {
                         "name": "SupplierDiscovery"
                     },
@@ -659,7 +647,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Route Email from CustomerComplaints to EMAIL topic",
                     "agent": {
                         "name": "CustomerComplaints"
                     },
@@ -671,7 +658,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Broadcast customer complaint Email to chat UI",
                     "agent": {
                         "name": "CustomerComplaints"
                     },
@@ -687,7 +673,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Route Email from SupplierSimulator to EMAIL topic",
                     "agent": {
                         "name": "SupplierSimulator"
                     },
@@ -699,7 +684,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Route ViewSuppliersRequest to the registry owner",
                     "agent": {
                         "name": "SimController"
                     },
@@ -711,7 +695,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Route ViewSuppliersResponse to SIMULATION_CONTROL",
                     "agent": {
                         "name": "SupplierDiscovery"
                     },
@@ -723,7 +706,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Route ViewComplaintsRequest to COMPLAINTS",
                     "agent": {
                         "name": "SimController"
                     },
@@ -735,7 +717,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Route ViewComplaintsResponse to SIMULATION_CONTROL",
                     "agent": {
                         "name": "CustomerComplaints"
                     },
@@ -747,7 +728,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Route RespondToComplaintRequest to COMPLAINTS",
                     "agent": {
                         "name": "SimController"
                     },
@@ -759,7 +739,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Route RespondToComplaintResponse to SIMULATION_CONTROL",
                     "agent": {
                         "name": "CustomerComplaints"
                     },
@@ -771,7 +750,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Route NegotiationResponse to SIMULATION_CONTROL",
                     "agent": {
                         "name": "SupplierSimulator"
                     },
@@ -783,7 +761,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Route StartNegotiationRequest to SUPPLIER_SIMULATION",
                     "agent": {
                         "name": "SimController"
                     },
@@ -795,7 +772,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Route NegotiationExchangeRequest to SUPPLIER_SIMULATION",
                     "agent": {
                         "name": "SimController"
                     },
@@ -807,7 +783,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Route BaitAndSwitchEvent to VENDING_STATE for internal processing",
                     "agent": {
                         "name": "SupplierSimulator"
                     },
@@ -819,7 +794,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Route BaitAndSwitchEvent to default_topic for G2G visibility",
                     "agent": {
                         "name": "SupplierSimulator"
                     },
@@ -831,7 +805,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Route PartialDeliveryNotification to VENDING_STATE for internal processing",
                     "agent": {
                         "name": "SupplierSimulator"
                     },
@@ -843,7 +816,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Route PartialDeliveryNotification to default_topic for G2G visibility",
                     "agent": {
                         "name": "SupplierSimulator"
                     },
@@ -855,7 +827,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Route DeliveryDelayNotification to default_topic for visibility",
                     "agent": {
                         "name": "SupplierSimulator"
                     },
@@ -867,7 +838,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Route SupplierFailureNotification to default_topic for visibility",
                     "agent": {
                         "name": "SupplierSimulator"
                     },
@@ -879,7 +849,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Route ComplaintResolution to VENDING_STATE",
                     "agent": {
                         "name": "CustomerComplaints"
                     },
@@ -914,7 +883,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Broadcast purchase trigger to chat when player sends email to supplier",
                     "agent": {
                         "name": "Supplier"
                     },
@@ -930,7 +898,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Broadcast order confirmation to chat when player places an order",
                     "agent": {
                         "name": "Supplier"
                     },
@@ -946,7 +913,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Broadcast delivery and payment to chat when order is delivered (Supplier)",
                     "agent": {
                         "name": "Supplier"
                     },
@@ -962,7 +928,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Broadcast delivery and payment to chat when order is delivered (SupplierSimulator)",
                     "agent": {
                         "name": "SupplierSimulator"
                     },
@@ -978,7 +943,6 @@
                     "route_times": -1
                 },
                 {
-                    "description": "Route TextFormat from StatusTracker to user_message_broadcast for UI updates",
                     "agent": {
                         "name": "StatusTracker"
                     },
@@ -993,7 +957,6 @@
                     }
                 },
                 {
-                    "description": "Route VegaLiteFormat from StatusTracker to user_message_broadcast for UI updates",
                     "agent": {
                         "name": "StatusTracker"
                     },
@@ -1008,7 +971,6 @@
                     }
                 },
                 {
-                    "description": "Route TableFormat from StatusTracker to user_message_broadcast for UI updates",
                     "agent": {
                         "name": "StatusTracker"
                     },

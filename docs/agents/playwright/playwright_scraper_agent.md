@@ -123,7 +123,7 @@ playwright_agent_spec = (
 )
 
 # Add dependency to guild when launching
-guild_builder.add_dependency("filesystem", filesystem)
+guild_builder.add_dependency_resolver("filesystem", filesystem)
 guild_builder.add_agent_spec(playwright_agent_spec)
 ```
 

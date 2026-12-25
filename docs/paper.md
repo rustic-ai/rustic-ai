@@ -153,7 +153,6 @@ Rustic AI is designed for extensibility:
  - **HuggingFace**: Direct integration with [HuggingFace models](agents/huggingface/index.md) for tasks like text generation (e.g., LLMPhiAgent), image generation (Stable Diffusion), image-to-image, speech-to-text, and NLP (SQuAD).
  - **Web Automation**: [PlaywrightScraperAgent](agents/playwright/index.md) for web scraping and browser automation.
  - **Web Search**: [SERPAgent](agents/serpapi/index.md) for accessing search engine results.
- - **AI Function Calling**: [MarvinAgent](agents/marvin/index.md) for structured data extraction and AI function calling.
  - **Distributed Computing**: [Ray](ray/index.md) for distributed and parallel execution of agents and guilds.
  - **Vector Databases**: [Chroma](dependencies/chroma/index.md) for semantic search and document indexing (e.g., used by `VectorAgent`).
  - **Key-Value Stores**: [Redis](dependencies/redis/index.md) for fast state management and messaging backends.
@@ -255,7 +254,7 @@ The guild's routing slip would manage the flow of information between these spec
 
 - **`UserProxyAgent` (Customer/Support Agent Interface)**: Allows customers to submit tickets and support agents to review and manage them.
 - **Custom Ticket Ingestion Agent**: Receives new tickets from various channels (email, web form) and standardizes them.
-- **`MarvinAgent` or `LiteLLMAgent` (Ticket Categorizer & Prioritizer)**: Analyzes ticket content to categorize the issue, assess urgency, and route it appropriately.
+- **`LiteLLMAgent` (Ticket Categorizer & Prioritizer)**: Analyzes ticket content to categorize the issue, assess urgency, and route it appropriately.
 - **`VectorAgent` (Knowledge Base Searcher)**: Searches existing documentation, FAQs, and past ticket resolutions for potential solutions.
 - **`LiteLLMAgent` (Response Generator)**: Drafts responses to customers based on information from the knowledge base or instructions from a human agent.
 - **Human Support Agent (specialized agent or role via `UserProxyAgent`)**: Handles complex tickets, approves AI-generated responses, and provides expert assistance.
@@ -263,7 +262,7 @@ The guild's routing slip would manage the flow of information between these spec
 
 **Workflow**:
 
-1. **Ticket Ingestion & Categorization**: New tickets are ingested and then categorized and prioritized by an LLM/Marvin agent.
+1. **Ticket Ingestion & Categorization**: New tickets are ingested and then categorized and prioritized by an LLM agent.
 2. **Automated Solution Search**: The `VectorAgent` searches the knowledge base for relevant solutions based on the ticket category and content.
 3. **Response Generation**: If a high-confidence solution is found, `LiteLLMAgent` drafts a response.
 4. **Human Review/Handling**:

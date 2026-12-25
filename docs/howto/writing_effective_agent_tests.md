@@ -7,9 +7,9 @@ This guide provides practical advice and patterns for writing effective tests fo
 When examining tests across the Rustic AI ecosystem (including specialized agents like PlaywrightAgent, SERPAgent, and LiteLLMAgent), several effective patterns emerge:
 
 1. **Isolation testing** with `wrap_agent_for_testing`
-2. **Integration testing** with probe agents
+2. **Integration testing** with `run_guild`
 3. **Targeted dependency mocking** for external service dependencies
-4. **Async testing** with `asyncio` for agents with asynchronous operations
+4. **Waiting for messages** instead of sleeping
 5. **Environment setup and cleanup** using pytest fixtures
 6. **Conditional tests** that skip when external service credentials aren't available
 
@@ -26,8 +26,14 @@ from rustic_ai.core.guild.builders import AgentBuilder
 from rustic_ai.core.messaging.core.message import AgentTag, Message
 from rustic_ai.core.utils.priority import Priority
 from rustic_ai.core.utils.basic_class_utils import get_qualified_class_name
+from rustic_ai.core.utils.gemstone_id import GemstoneGenerator
 from rustic_ai.testing.helpers import wrap_agent_for_testing
-from rustic_ai.your_module.agent import YourServiceAgent, ServiceRequest, ServiceResponse
+from your_module.agent import YourServiceAgent, ServiceRequest, ServiceResponse
+
+@pytest.fixture
+def generator():
+    # Generates message IDs
+    return GemstoneGenerator(machine_id=1)
 
 class TestYourServiceAgent:
     # Test with real API if credentials are available
@@ -35,7 +41,7 @@ class TestYourServiceAgent:
         os.getenv("YOUR_API_KEY") is None, 
         reason="YOUR_API_KEY environment variable not set"
     )
-    def test_with_real_api(self):
+    def test_with_real_api(self, generator):
         # Create and wrap the agent
         agent, results = wrap_agent_for_testing(
             AgentBuilder(YourServiceAgent)
@@ -67,7 +73,7 @@ class TestYourServiceAgent:
         assert response.data is not None
     
     # Test with mocked API
-    def test_with_mocked_api(self):
+    def test_with_mocked_api(self, generator):
         # Mock the external service
         with patch("your_module.service.Client.call_api") as mock_api:
             # Configure the mock
@@ -105,40 +111,27 @@ class TestYourServiceAgent:
 
 ## Testing Asynchronous Agents
 
-For agents that perform asynchronous operations (like web scraping or API calls), your tests need to account for the asynchronous nature:
+Agents with asynchronous handlers (like web scraping or API calls) are tested like any other. `_on_message` returns when the handler is done, so there is no need to wait, or for an asynchronous test:
 
 ```python
-import asyncio
-import pytest
-
 from rustic_ai.core.guild.builders import AgentBuilder
 from rustic_ai.testing.helpers import wrap_agent_for_testing
-from rustic_ai.your_module.agent import AsyncAgent
+from your_module.agent import AsyncAgent
 
 class TestAsyncAgent:
-    @pytest.mark.asyncio  # Requires pytest-asyncio
-    async def test_async_operation(self, generator):
+    def test_async_operation(self, generator):
         # Create and wrap the agent
         agent, results = wrap_agent_for_testing(
             AgentBuilder(AsyncAgent)
             .set_name("TestAsyncAgent")
             .set_id("test_agent")
+            .set_description("Test Async Agent")
             .build_spec(),
         )
         
         # Create and send a test message
-        # ... code to create message ...
+        message = create_message(generator)
         agent._on_message(message)
-        
-        # Wait for async operations to complete
-        # This is important! We need to give the async operations time to run
-        tries = 0
-        while True:
-            await asyncio.sleep(0.5)  # Wait a bit
-            tries += 1
-            # Exit when we get the expected results or timeout
-            if len(results) > 0 or tries > 10:
-                break
         
         # Now perform assertions
         assert len(results) > 0
@@ -169,6 +162,7 @@ def test_agent_with_dependencies(generator):
         AgentBuilder(YourAgent)
         .set_id("test_agent")
         .set_name("TestAgent")
+        .set_description("Test Agent")
         .build_spec(),
         {"filesystem": filesystem},  # Inject dependencies here
     )
@@ -176,14 +170,15 @@ def test_agent_with_dependencies(generator):
     # Create and send a test message
     # ... code to create and send message ...
     
-    # You can even access and test the injected dependency
-    fs = filesystem.to_resolver().resolve(agent.guild_id, "GUILD_GLOBAL")
+    # You can even access and test the injected dependency.
+    # Leave out agent.id if the agent depends on "filesystem:guild".
+    fs = filesystem.to_resolver().get_or_resolve(agent.get_organization(), agent.guild_id, agent.id)
     assert fs.exists(some_path)
 ```
 
 ## Testing Agent Error Handling
 
-Good agent tests not only verify correct behavior but also proper error handling:
+Good agent tests not only verify correct behavior but also proper error handling. When a handler raises an exception, the agent sends an `ErrorMessage` with the exception's text in `error_message`:
 
 ```python
 def test_error_handling():
@@ -192,6 +187,7 @@ def test_error_handling():
         AgentBuilder(YourAgent)
         .set_name("TestAgent")
         .set_id("test_agent")
+        .set_description("Test Agent")
         .build_spec(),
     )
     
@@ -202,7 +198,7 @@ def test_error_handling():
     # Verify agent produces appropriate error response
     assert len(results) == 1
     assert results[0].is_error_message
-    assert "Invalid input" in results[0].payload.get("error", "")
+    assert "Invalid input" in results[0].payload["error_message"]
     
     # 2. Test when a dependency fails
     with patch("some_dependency.method") as mock_dep:
@@ -215,78 +211,76 @@ def test_error_handling():
         # Verify agent handles dependency failure gracefully
         assert len(results) == 1
         assert results[0].is_error_message
-        assert "Dependency failed" in results[0].payload.get("error", "")
+        assert "Dependency failed" in results[0].payload["error_message"]
 ```
 
-## Integration Testing with Probe Agent
+## Integration Testing with `run_guild`
 
-The `ProbeAgent` is a powerful tool for testing agent interactions within a guild:
+`run_guild` runs a whole guild, and lets the test talk to it as its user does. See [Testing Agents](testing_agents.md#integration-testing-with-multiple-agents) for all it can do:
 
 ```python
-import pytest
-import time
-
-from rustic_ai.core.agents.testutils.probe_agent import ProbeAgent
 from rustic_ai.core.guild.builders import AgentBuilder, GuildBuilder
+from rustic_ai.testing.guild import run_guild
 
-@pytest.fixture
-def test_guild():
-    # Create a guild for testing
-    guild = GuildBuilder("test_guild", "Test Guild", "Guild for testing").launch(add_probe=True)
+def test_agent_interaction():
+    # Create a guild with your test agents
+    agent1_spec = AgentBuilder(Agent1Class).set_name("Agent1").set_description("First agent").build_spec()
+    agent2_spec = AgentBuilder(Agent2Class).set_name("Agent2").set_description("Second agent").build_spec()
+    guild_builder = (
+        GuildBuilder("test_guild", "Test Guild", "Guild for testing")
+        .add_agent_spec(agent1_spec)
+        .add_agent_spec(agent2_spec)
+    )
     
-    # Add your test agents
-    agent1_spec = AgentBuilder(Agent1Class).set_name("Agent1").build_spec()
-    agent2_spec = AgentBuilder(Agent2Class).set_name("Agent2").build_spec()
-    
-    guild.launch_agent(agent1_spec)
-    guild.launch_agent(agent2_spec)
-    
-    # Get the probe agent
-    probe_agent: ProbeAgent = guild._add_local_agent(probe_spec)  # type: ignore
-    
-    # Return guild and probe agent
-    try:
-        yield guild, probe_agent
-    finally:
-        # Always clean up
-        guild.shutdown()
-
-def test_agent_interaction(test_guild):
-    guild, probe_agent = test_guild
-    
-    # Send an initial message to trigger interaction
-    probe_agent.publish("default_topic", StartMessage(data="test"))
-    
-    # Wait for messages to be processed
-    time.sleep(0.01)
-    
-    # Get all messages captured by the probe
-    messages = probe_agent.get_messages()
-    
-    # Verify the correct sequence of interactions
-    assert len(messages) >= 2
-    assert messages[0].sender.id == "agent1"
-    assert messages[1].sender.id == "agent2"
-    # ... more detailed assertions about message content ...
+    # The agents talk on the default topic, so listen to it. The guild is stopped at the end.
+    with run_guild(guild_builder, listen_to=["default_topic"]) as guild:
+        # Send an initial message to trigger interaction
+        guild.send(StartMessage(data="test"))
+        
+        # Wait for the last message
+        [result] = guild.wait_for(FinalResult, topic="default_topic")
+        assert result.sender.name == "Agent2"
+        
+        # Verify that the first agent answered too, and that no agent failed
+        assert len(guild.messages(IntermediateResult, topic="default_topic")) == 1
+        assert guild.errors() == []
 ```
 
 ## Testing LLM-based Agents
 
-For agents that use language models (like LiteLLMAgent), you can use the mock_response pattern:
+For agents that use language models (like LLMAgent), you can use the mock_response pattern:
 
 ```python
 from rustic_ai.core.guild.agent_ext.depends.llm.models import (
-    ChatCompletionRequest, SystemMessage, UserMessage
+    ChatCompletionRequest, UserMessage
 )
+from rustic_ai.core.guild.builders import AgentBuilder
+from rustic_ai.core.guild.dsl import DependencySpec
+from rustic_ai.core.messaging.core.message import AgentTag, Message
+from rustic_ai.core.utils.basic_class_utils import get_qualified_class_name
+from rustic_ai.core.utils.priority import Priority
+from rustic_ai.llm_agent.llm_agent import LLMAgent
+from rustic_ai.testing.helpers import wrap_agent_for_testing
 
-def test_llm_agent(probe_agent, guild):
-    # Create and add the LLM agent to the guild
-    agent = AgentBuilder(LLMAgent) \
-        .set_name("Test LLM Agent") \
-        .set_id("llm_agent") \
-        .build_spec()
-    
-    guild._add_local_agent(agent)
+def test_llm_agent(generator, tmp_path):
+    # Create and wrap the LLM agent, with the dependencies it needs
+    agent, results = wrap_agent_for_testing(
+        AgentBuilder(LLMAgent)
+        .set_name("Test LLM Agent")
+        .set_id("llm_agent")
+        .set_description("Test LLM Agent")
+        .build_spec(),
+        {
+            "llm": DependencySpec(
+                class_name="rustic_ai.litellm.agent_ext.llm.LiteLLMResolver",
+                properties={"model": "gpt-4o"},
+            ),
+            "filesystem": DependencySpec(
+                class_name="rustic_ai.core.guild.agent_ext.depends.filesystem.FileSystemResolver",
+                properties={"path_base": str(tmp_path), "protocol": "file", "storage_options": {}},
+            ),
+        },
+    )
     
     # Create a request with a mock response to avoid real API calls
     chat_completion_request = ChatCompletionRequest(
@@ -295,37 +289,38 @@ def test_llm_agent(probe_agent, guild):
     )
     
     # Send the request
-    probe_agent.publish_dict(
-        guild.DEFAULT_TOPIC,
-        chat_completion_request,
-        format=ChatCompletionRequest,
+    agent._on_message(
+        Message(
+            topics="default_topic",
+            sender=AgentTag(id="testerId", name="tester"),
+            format=get_qualified_class_name(ChatCompletionRequest),
+            payload=chat_completion_request.model_dump(),
+            id_obj=generator.get_id(Priority.NORMAL),
+        )
     )
     
-    time.sleep(0.01)  # Wait for processing
-    
     # Check the results
-    messages = probe_agent.get_messages()
-    assert len(messages) == 1
-    assert "Paris" in messages[0].payload["choices"][0]["message"]["content"]
+    assert len(results) == 1
+    assert "Paris" in results[0].payload["choices"][0]["message"]["content"]
 ```
 
 ## Common Testing Pitfalls and Solutions
 
-### 1. Race Conditions in Async Tests
+### 1. Race Conditions
 
-**Problem**: Tests sometimes pass, sometimes fail due to timing issues.
+**Problem**: Tests of a guild sometimes pass, sometimes fail due to timing issues.
 
-**Solution**: Use `asyncio.sleep()` with retries to wait for operations to complete:
+**Solution**: Wait for what you expect, instead of sleeping. If it doesn't come in time, the test fails with what the guild sent:
 
 ```python
-# Instead of a fixed sleep time:
-tries = 0
-while True:
-    await asyncio.sleep(0.2)
-    tries += 1
-    # Exit condition based on expected state
-    if len(results) > 0 or tries > 10:  # Timeout after 10 tries
-        break
+with run_guild(guild_builder) as guild:
+    guild.send(StartMessage(data="test"))
+    
+    # Wait for a message
+    [result] = guild.wait_for(FinalResult, timeout=30)
+    
+    # Wait for anything else
+    guild.wait_until(lambda: output_file.exists())
 ```
 
 ### 2. Resource Cleanup in Tests
@@ -359,6 +354,7 @@ def resource_fixture():
 )
 def test_with_external_service():
     # Test that requires external service
+    ...
 ```
 
 ## Best Practices Summary

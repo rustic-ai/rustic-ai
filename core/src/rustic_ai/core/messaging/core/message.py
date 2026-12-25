@@ -18,10 +18,12 @@ from typing import (
 )
 
 from jsonata import Jsonata
+from jsonata.jexception import JException
 from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    ValidationInfo,
     computed_field,
     field_serializer,
     field_validator,
@@ -98,6 +100,25 @@ class AgentTag(BaseModel):
         return True
 
 
+class ExpressionError(Exception):
+    """An expression in a spec failed while running. Evaluating to nothing is not a failure.
+
+    Its text can quote the message the expression ran on, so it is for the log. ``kind`` never does.
+    """
+
+    @property
+    def kind(self) -> str:
+        """What went wrong, without any of the message's content: a JSONata error code or an exception's name."""
+        return expression_error_kind(self.__cause__ or self)
+
+
+def expression_error_kind(error: BaseException) -> str:
+    """See ``ExpressionError.kind``."""
+    if isinstance(error, JException):
+        return f"JSONata error {error.error} at character {error.location}"
+    return type(error).__name__
+
+
 class ProcessEntry(BaseModel):
     """
     Represents an entry for agent and previous message in the message history.
@@ -153,9 +174,28 @@ class Transformer(BaseModel, ABC):
 
         Returns:
             Optional[MessageRoutable]:
-                The transformed message content. If None, the transformer didn't work and the message should not be published.
+                The transformed message content. If None, the transformer dropped the message on purpose.
+
+        Raises:
+            ExpressionError: If the transformer failed.
         """
         pass
+
+
+def _parsed_at_load(expression: Optional[str], info: ValidationInfo) -> Optional[str]:
+    """Refuses a broken JSONata expression. A CEL one is left to the authoring check: loading has never refused
+    CEL for being broken CEL, and a guild that lives with one must still open."""
+    if expression is not None and info.data.get("expression_type") != ExpressionType.CEL:
+        errors = Jsonata(expression).errors
+        if errors:
+            raise ValueError(f"Invalid expression: {expression} with errors: {errors}")
+    return expression
+
+
+def _origin_for_expression(origin: "Message") -> JsonDict:
+    """What a route's expression sees as ``origin``: the message being answered, with the topic it came in on."""
+    seen = origin.model_dump(include={"id", "sender", "recipient_list", "payload", "format"})
+    return seen | {"topic": origin.topic_published_to}
 
 
 class PayloadTransformer(Transformer):
@@ -166,12 +206,8 @@ class PayloadTransformer(Transformer):
 
     @field_validator("expression")
     @classmethod
-    def validate_expression(cls, v):
-        if v is not None:
-            expr = Jsonata(v)
-            if expr.errors:
-                raise ValueError(f"Invalid expression: {v} with errors: {expr.errors}")
-        return v
+    def validate_expression(cls, v, info: ValidationInfo):
+        return _parsed_at_load(v, info)
 
     def transform(
         self, origin: "Message", agent_state: JsonDict, guild_state: JsonDict, routable: "MessageRoutable"
@@ -195,14 +231,15 @@ class PayloadTransformer(Transformer):
 
             if evaluated is None:
                 return None
+            if not isinstance(evaluated, dict):
+                raise TypeError(f"a payload must be an object, not {type(evaluated).__name__}")
             routable.payload = evaluated
 
             if self.output_format:
                 routable.format = self.output_format
 
         except Exception as e:
-            logging.error(f"Error in transformer: {e}")
-            return None
+            raise ExpressionError(str(e)) from e
 
         return routable
 
@@ -215,12 +252,8 @@ class FunctionalTransformer(Transformer):
 
     @field_validator("handler")
     @classmethod
-    def validate_handler(cls, v):
-        if v is not None:
-            expr = Jsonata(v)
-            if expr.errors:
-                raise ValueError(f"Invalid expression: {v} with errors: {expr.errors}")
-        return v
+    def validate_handler(cls, v, info: ValidationInfo):
+        return _parsed_at_load(v, info)
 
     def transform(
         self, origin: "Message", agent_state: JsonDict, guild_state: JsonDict, routable: "MessageRoutable"
@@ -234,9 +267,7 @@ class FunctionalTransformer(Transformer):
             if self.handler:
                 current_dict = routable.model_dump()
                 input = {
-                    "origin": origin.model_dump(
-                        include={"id", "sender", "topic", "recipient_list", "payload", "format"}
-                    ),
+                    "origin": _origin_for_expression(origin),
                     "agent_state": agent_state,
                     "guild_state": guild_state,
                 } | current_dict
@@ -265,8 +296,7 @@ class FunctionalTransformer(Transformer):
             else:
                 return None
         except Exception as e:
-            logging.error(f"Error in transformer: {e}")
-            return None
+            raise ExpressionError(str(e)) from e
 
         return routable
 
@@ -318,14 +348,15 @@ class StateTransformer(BaseModel):
     ) -> Optional[StateUpdate]:
         """
         Apply the transformer to the state of an agent or guild.
+
+        Raises:
+            ExpressionError: If the expression failed, or made something that isn't a state update.
         """
         try:
             if self.state_update:
                 current_dict = routed.model_dump()
                 input = {
-                    "origin": origin.model_dump(
-                        include={"id", "sender", "topic", "recipient_list", "payload", "format"}
-                    ),
+                    "origin": _origin_for_expression(origin),
                     "agent_state": agent_state,
                     "guild_state": guild_state,
                     "untransformed": untransformed.model_dump(),
@@ -348,8 +379,7 @@ class StateTransformer(BaseModel):
             else:
                 return None
         except Exception as e:
-            logging.error(f"Error in transformer: {e}")
-            return None
+            raise ExpressionError(str(e)) from e
 
 
 class RoutingOrigin(BaseModel):
@@ -590,7 +620,7 @@ class RoutingRule(BaseModel):
         if routing_destination.topics:
             routable.topics = routing_destination.topics
 
-        if routing_destination.priority:
+        if routing_destination.priority is not None:
             routable.priority = routing_destination.priority
 
         if routing_destination.recipient_list:

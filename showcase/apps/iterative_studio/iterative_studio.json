@@ -274,8 +274,7 @@
                     "storage_options": {
                         "auto_mkdir": true
                     }
-                },
-                "scope": "guild"
+                }
             }
         },
         "routes": {

@@ -112,7 +112,7 @@ simple_llm_agent_spec = (
 )
 
 # Add dependency to guild when launching
-guild_builder.add_dependency("llm", llm_dependency)
+guild_builder.add_dependency_resolver("llm", llm_dependency)
 guild_builder.add_agent_spec(simple_llm_agent_spec)
 ```
 

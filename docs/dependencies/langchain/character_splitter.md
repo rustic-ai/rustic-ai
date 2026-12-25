@@ -5,7 +5,7 @@ The `CharacterSplitterResolver` provides a text splitting service that divides t
 ## Overview
 
 - **Type**: `DependencyResolver[TextSplitter]`
-- **Provided Dependency**: `CharacterTextSplitter`
+- **Provided Dependency**: `CharacterSplitter`
 - **Package**: `rustic_ai.langchain.agent_ext.text_splitter.character_splitter`
 
 ## Features
@@ -13,8 +13,7 @@ The `CharacterSplitterResolver` provides a text splitting service that divides t
 - **Character-Based Splitting**: Split text at specified separator characters
 - **Configurable Chunk Size**: Control the approximate size of each text chunk
 - **Chunk Overlap**: Define overlap between chunks to maintain context
-- **Multiple Separators**: Use different separators with priority ordering
-- **Metadata Retention**: Preserve document metadata across splits
+- **Regular Expressions**: Split at a pattern instead of a fixed separator
 
 ## Configuration
 
@@ -68,30 +67,25 @@ guild_builder = (
 
 ```python
 from rustic_ai.core.guild import Agent, agent
-from rustic_ai.langchain.agent_ext.text_splitter.character_splitter import CharacterTextSplitter
+from rustic_ai.langchain.agent_ext.text_splitter.character_splitter import CharacterSplitter
 from rustic_ai.core.agents.commons.media import Document
 
 class TextProcessingAgent(Agent):
     @agent.processor(clz=DocumentChunkRequest, depends_on=["text_splitter"])
-    def split_document(self, ctx: agent.ProcessContext, text_splitter: CharacterTextSplitter):
-        # Create a document
-        document = Document(
-            id="doc1",
-            text=ctx.payload.text,
-            metadata={"source": ctx.payload.source}
-        )
-        
-        # Split the document into smaller chunks
-        chunks = text_splitter.split_document(document)
+    def split_document(self, ctx: agent.ProcessContext, text_splitter: CharacterSplitter):
+        # Split the text, and make a Document of each chunk
+        chunks = [
+            Document(content=chunk, metadata={"source": ctx.payload.source, "chunk_index": index})
+            for index, chunk in enumerate(text_splitter.split(ctx.payload.text))
+        ]
         
         # Each chunk is a Document object with its own ID and metadata
         ctx.send_dict({
-            "original_id": document.id,
             "chunk_count": len(chunks),
             "chunks": [
                 {
                     "id": chunk.id,
-                    "text": chunk.text,
+                    "text": chunk.content,
                     "metadata": chunk.metadata
                 }
                 for chunk in chunks
@@ -99,10 +93,10 @@ class TextProcessingAgent(Agent):
         })
         
     @agent.processor(clz=TextChunkRequest, depends_on=["text_splitter"])
-    def split_text(self, ctx: agent.ProcessContext, text_splitter: CharacterTextSplitter):
+    def split_text(self, ctx: agent.ProcessContext, text_splitter: CharacterSplitter):
         # Split raw text (without creating a Document)
         text = ctx.payload.text
-        chunks = text_splitter.split_text(text)
+        chunks = text_splitter.split(text)
         
         ctx.send_dict({
             "chunk_count": len(chunks),
@@ -112,50 +106,43 @@ class TextProcessingAgent(Agent):
 
 ## API Reference
 
-The `CharacterTextSplitter` class provides these primary methods:
+The `CharacterSplitter` class provides this method:
 
 | Method | Description |
 |--------|-------------|
-| `split_text(text: str) -> List[str]` | Split a single text string into chunks |
-| `split_documents(documents: List[Document]) -> List[Document]` | Split multiple Document objects |
-| `split_document(document: Document) -> List[Document]` | Split a single Document object |
-| `create_documents(texts: List[str], metadatas: List[Dict] = None) -> List[Document]` | Create Document objects from texts |
+| `split(text: str) -> List[str]` | Split text into chunks |
 
 ## Working with Document Objects
 
-When splitting Document objects, important points to note:
-
-1. The original document's metadata is preserved in each chunk
-2. Each chunk gets a unique ID (based on the original ID with a suffix)
-3. Additional metadata is added to track the chunk's position and content:
-   - `chunk_index`: The position of the chunk in the sequence
-   - `start_index`: The character position in the original text where the chunk starts
+The splitter takes and returns plain text. To store chunks in a vector store, make a `Document` of each one, as above. Copy the metadata you need into it: the original document's metadata isn't added for you. A `Document` without an `id` gets a unique one.
 
 ## Example: Processing Large Documents for RAG
 
 ```python
 @agent.processor(clz=PrepareForRAGRequest, depends_on=["text_splitter", "vectorstore"])
-def prepare_for_rag(self, ctx: agent.ProcessContext, text_splitter: CharacterTextSplitter, vectorstore: VectorStore):
-    # Convert input text to a Document
-    document = Document(
-        id=f"doc-{uuid.uuid4()}",
-        text=ctx.payload.text,
-        metadata={
-            "source": ctx.payload.source,
-            "author": ctx.payload.author,
-            "date": ctx.payload.date
-        }
-    )
-    
-    # Split into manageable chunks
-    chunks = text_splitter.split_document(document)
+def prepare_for_rag(self, ctx: agent.ProcessContext, text_splitter: CharacterSplitter, vectorstore: VectorStore):
+    # Split into manageable chunks, each with the metadata of the whole text
+    document_id = f"doc-{uuid.uuid4()}"
+    chunks = [
+        Document(
+            id=f"{document_id}-{index}",
+            content=chunk,
+            metadata={
+                "source": ctx.payload.source,
+                "author": ctx.payload.author,
+                "date": ctx.payload.date,
+                "chunk_index": index
+            }
+        )
+        for index, chunk in enumerate(text_splitter.split(ctx.payload.text))
+    ]
     
     # Store chunks in vector database for later retrieval
     result = vectorstore.upsert(chunks)
     
     ctx.send_dict({
         "processed": True,
-        "document_id": document.id,
+        "document_id": document_id,
         "chunk_count": len(chunks),
         "success_count": len(result.succeeded),
         "failed_count": len(result.failed)
@@ -164,24 +151,26 @@ def prepare_for_rag(self, ctx: agent.ProcessContext, text_splitter: CharacterTex
 
 ## Custom Separators
 
-You can use different separators with varying priorities:
+The splitter uses one separator. It can be a regular expression, for example to split after each sentence:
 
 ```python
 DependencySpec(
     class_name="rustic_ai.langchain.agent_ext.text_splitter.character_splitter.CharacterSplitterResolver",
     properties={
-        "separator": ["\n\n", "\n", ". ", ", "],  # Try these separators in order
-        "chunk_size": 800,
-        "chunk_overlap": 150
+        "conf": {
+            "separator": r"(?<=[.!?])\s+",  # The space after a sentence
+            "is_separator_regex": True,
+            "keep_separator": True,
+            "chunk_size": 800,
+            "chunk_overlap": 150
+        }
     }
 )
 ```
 
-With this configuration, the splitter will:
-1. First try to split on blank lines (`"\n\n"`)
-2. If chunks are still too large, split on newlines (`"\n"`)
-3. If still too large, split on sentence endings (`. `)
-4. If still too large, split on commas (`, `)
+With this configuration, the splitter cuts the text into sentences, then joins them into chunks of at most 800 characters.
+
+To try several separators in order, use the [RecursiveSplitterResolver](recursive_splitter.md).
 
 ## When to Use Character Splitting
 

@@ -144,8 +144,6 @@ name: pdf-processor
 description: Extract text and metadata from PDF documents
 allowed-tools: Read, Write
 model: gpt-4
-version: 1.0.0
-author: YourName
 ---
 
 # PDF Processor Skill
@@ -182,12 +180,10 @@ When the user asks to process a PDF:
 ### Script Example
 
 ```python
-#!/usr/bin/env python3
 """Extract text from PDF files."""
 
-import sys
 import json
-from pathlib import Path
+import os
 
 def extract_text(file_path: str) -> str:
     """Extract text from PDF."""
@@ -195,8 +191,8 @@ def extract_text(file_path: str) -> str:
     pass
 
 if __name__ == "__main__":
-    # Read arguments from stdin (JSON)
-    args = json.loads(sys.stdin.read())
+    # Read arguments from the SKILL_ARGS environment variable (JSON)
+    args = json.loads(os.environ.get("SKILL_ARGS", "{}"))
     
     # Execute
     result = extract_text(args["file_path"])
@@ -225,7 +221,8 @@ marketplace.add_source(
 marketplace.add_source(
     name="local",
     source_type="local",
-    location="/path/to/skills"
+    location="/path/to/skills",
+    skills_path=""  # The skills are directly in this folder (default: its "skills" subfolder)
 )
 
 # Add custom Git repository
@@ -249,13 +246,17 @@ pdf_skills = [s for s in skills if "pdf" in s.name.lower()]
 # Install a skill
 marketplace.install("pdf")
 
-# Install with custom location
-marketplace.install("pdf", install_path=Path("/custom/path"))
+# Install again, over the installed one
+marketplace.install("pdf", force=True)
+
+# Install to a custom location (default: /tmp/rustic-skills)
+custom = SkillMarketplace(install_path=Path("/custom/path"))
+custom.install("pdf")
 
 # List installed skills
 installed = marketplace.list_installed()
 for skill in installed:
-    print(f"{skill.name} v{skill.metadata.version}")
+    print(f"{skill.name}: {skill.description}")
 ```
 
 ### Pre-configured Sources
@@ -296,14 +297,14 @@ print(f"Instructions:\n{skill.instructions}")
 
 # Enumerate scripts
 for script in skill.scripts:
-    print(f"Script: {script.name} ({script.language})")
+    print(f"Script: {script.name} ({script.extension})")
     print(f"  Path: {script.path}")
-    print(f"  Executable: {script.executable}")
+    print(f"  Interpreter: {script.interpreter}")
 
 # Enumerate references
 for ref in skill.references:
     print(f"Reference: {ref.name}")
-    print(f"  Content: {ref.content[:100]}...")
+    print(f"  Content: {ref.load()[:100]}...")
 
 # Get specific script
 process_script = skill.get_script("process_data")
@@ -321,8 +322,8 @@ metadata = SkillParser.parse_metadata_only(Path("./my-skill"))
 
 print(f"Name: {metadata.name}")
 print(f"Description: {metadata.description}")
-print(f"Version: {metadata.version}")
-print(f"Author: {metadata.author}")
+print(f"Allowed tools: {metadata.allowed_tools}")
+print(f"Model: {metadata.model}")
 ```
 
 ### Skill Models
@@ -341,17 +342,14 @@ metadata = SkillMetadata(
     name="my-skill",
     description="Does something useful",
     allowed_tools=["Read", "Write"],
-    model="gpt-4",
-    version="1.0.0",
-    author="YourName"
+    model="gpt-4"
 )
 
 # SkillScript - Executable script
 script = SkillScript(
     name="process",
     path=Path("scripts/process.py"),
-    language="python",
-    executable=True
+    extension=".py"
 )
 
 # SkillDefinition - Complete skill
@@ -411,13 +409,15 @@ properties:
 
 ### Marketplace Integration
 
+The toolset installs its skills the first time it loads, in a folder for their source, such as `/tmp/rustic-skills/anthropic/pdf`. It uses the installed ones after that. Set `force=True` to install them again each time it loads. Agents that share the install path share the skill, so this also replaces it for them.
+
 ```python
 from rustic_ai.skills import MarketplaceSkillToolset
 
 # Auto-install and load skills
 toolset = MarketplaceSkillToolset(
     source="anthropic",
-    skill_names=["pdf", "csv"],
+    skill_names=["pdf", "xlsx"],
 )
 
 # Use with ReActAgent
@@ -433,7 +433,7 @@ config = ReActAgentConfig(
 from rustic_ai.skills import SkillToolset, ExecutionConfig
 
 toolset = SkillToolset.from_path(
-    path=Path("/tmp/rustic-skills/pdf"),
+    skill_path=Path("/tmp/rustic-skills/pdf"),
     execution_config=ExecutionConfig(
         timeout_seconds=60,
         max_output_bytes=10 * 1024 * 1024,  # 10MB
@@ -510,9 +510,8 @@ if result.success:
     output = result.output
     duration = result.duration_ms
 else:
-    error = result.error
+    error = result.error  # Standard error, unless capture_stderr is off in ExecutionConfig
     exit_code = result.exit_code
-    stderr = result.error if result.capture_stderr else None
 ```
 
 ## Advanced Usage
@@ -538,8 +537,7 @@ metadata = SkillMetadata(
 script = SkillScript(
     name="my_script",
     path=Path("scripts/my_script.py"),
-    language="python",
-    executable=True
+    extension=".py"
 )
 
 skill = SkillDefinition(
@@ -554,31 +552,34 @@ skill = SkillDefinition(
 
 ### Tool Prefix for Skill Names
 
-Prevent name collisions across skills:
+A tool is named after its skill and script, so names don't collide across skills. For a single skill, you can choose the prefix:
 
 ```python
-toolset = SkillToolset.from_paths(
-    paths=[
-        Path("/tmp/rustic-skills/pdf"),
-        Path("/tmp/rustic-skills/csv"),
-    ],
-    tool_prefix="skill_"  # Tools become: skill_extract_text, skill_parse_csv
-)
+# Several skills: each has its own prefix, as in pdf_extract_text and csv_parse_csv
+toolset = SkillToolset.from_paths([
+    Path("/tmp/rustic-skills/pdf"),
+    Path("/tmp/rustic-skills/csv"),
+])
+
+# One skill: extract_text becomes docs_extract_text
+toolset = SkillToolset.from_path(Path("/tmp/rustic-skills/pdf"), tool_prefix="docs_")
 ```
 
 ### Error Handling in Scripts
 
 ```python
 #!/usr/bin/env python3
-import sys
 import json
+import os
+import sys
 
 try:
-    args = json.loads(sys.stdin.read())
+    args = json.loads(os.environ.get("SKILL_ARGS", "{}"))
     result = process_data(args)
     print(json.dumps({"success": True, "result": result}))
 except Exception as e:
-    print(json.dumps({"success": False, "error": str(e)}))
+    # The agent gets what a failed script writes to stderr
+    print(json.dumps({"success": False, "error": str(e)}), file=sys.stderr)
     sys.exit(1)
 ```
 
@@ -677,14 +678,14 @@ def test_skill_with_react_agent():
 
 - Use lowercase with hyphens: `pdf-processor`, `web-search`
 - Be descriptive but concise
-- Avoid version numbers in names (use metadata)
+- Avoid version numbers in names
 
 ### 2. Script Design
 
-- **Accept JSON from stdin** for arguments
+- **Read arguments as JSON** from the `SKILL_ARGS` environment variable (not set when there are none)
 - **Print results to stdout** (JSON or plain text)
 - **Exit with non-zero code** on errors
-- **Use stderr** for logging/debugging
+- **Use stderr** for errors and logging (the agent gets it only when the script fails)
 - **Keep scripts focused** on single tasks
 
 ### 3. Documentation
@@ -715,8 +716,8 @@ def test_skill_with_react_agent():
 
 ```python
 # extract_and_analyze.py
-import sys
 import json
+import os
 
 def extract(file_path):
     # Extract data
@@ -727,7 +728,7 @@ def analyze(data):
     pass
 
 if __name__ == "__main__":
-    args = json.loads(sys.stdin.read())
+    args = json.loads(os.environ.get("SKILL_ARGS", "{}"))
     
     # Step 1: Extract
     data = extract(args["file_path"])
@@ -742,16 +743,19 @@ if __name__ == "__main__":
     }))
 ```
 
-### Pattern 2: Streaming Results
+### Pattern 2: Printing Results in Chunks
+
+The agent gets the whole output when the script ends.
 
 ```python
 # stream_process.py
-import sys
 import json
+import os
+import sys
 
-args = json.loads(sys.stdin.read())
+args = json.loads(os.environ.get("SKILL_ARGS", "{}"))
 
-# Process in chunks, stream results
+# Process in chunks, print each result
 for chunk in process_in_chunks(args["input"]):
     print(json.dumps({"chunk": chunk}))
     sys.stdout.flush()
@@ -777,10 +781,9 @@ composite = CompositeToolset(
 ### Issue: Script Not Executing
 
 **Check:**
-1. Script has execute permissions
+1. Script has a supported extension
 2. Correct interpreter is installed
-3. Script path is correct in SKILL.md
-4. Timeout is sufficient
+3. Timeout is sufficient
 
 ### Issue: Skill Not Found
 
@@ -794,7 +797,7 @@ composite = CompositeToolset(
 
 **Check:**
 1. Toolset includes the skill
-2. Script is marked as a tool in SKILL.md
+2. Script is in the skill's `scripts/` folder
 3. Tool name doesn't conflict with others
 4. ReActAgent has correct toolset config
 

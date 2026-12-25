@@ -36,6 +36,7 @@ class LiteLLM(LLM):
                 "extract_tool_calls",
                 "skip_chat_response_on_tool_call",
                 "retries_on_tool_parse_error",
+                "stream",  # The whole answer is returned, so streaming it here would gain nothing
             },
         )
 
@@ -48,7 +49,7 @@ class LiteLLM(LLM):
 
         messages_dict = [m.model_dump(exclude_none=True) for m in all_messages]
 
-        tools: List[ChatCompletionTool] = self.tool_manager.tools if self.tool_manager else []
+        tools: List[ChatCompletionTool] = list(self.tool_manager.tools) if self.tool_manager else []
         if prompt.tools:
             tools.extend(prompt.tools)
 
@@ -105,10 +106,9 @@ class LiteLLM(LLM):
 class LiteLLMResolver(DependencyResolver[LLM]):
     memoize_resolution: bool = False
 
-    def __init__(self, model: str, conf: dict = {}):
+    def __init__(self, model: str, conf: Optional[dict] = None):
         super().__init__()
-        conf["model"] = model
-        self.props = LiteLLMConf.model_validate(conf)
+        self.props = LiteLLMConf.model_validate({**(conf or {}), "model": model})
         self.LiteLLM = LiteLLM(self.props)
 
     def resolve(self, org_id: str, guild_id: str, agent_id: str) -> LLM:

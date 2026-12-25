@@ -9131,7 +9131,7 @@ url = "claude"
 
 [[package]]
 name = "rusticai-core"
-version = "1.5.9"
+version = "1.5.10"
 description = "Rustic AI’s modular, agentic AI framework for building human-centered, multi-agent workflows"
 optional = false
 python-versions = ">=3.13,<3.14"
@@ -9244,7 +9244,7 @@ url = "langchain"
 
 [[package]]
 name = "rusticai-litellm"
-version = "1.5.2"
+version = "1.5.3"
 description = "Rustic AI module leveraging LiteLLM for LLMs"
 optional = false
 python-versions = ">=3.13,<3.14"
@@ -9491,7 +9491,7 @@ url = "serpapi"
 
 [[package]]
 name = "rusticai-showcase"
-version = "1.5.4"
+version = "1.5.5"
 description = "Module that showcases Rustic AI capabilities"
 optional = false
 python-versions = ">=3.13,<3.14"
@@ -9526,7 +9526,7 @@ url = "showcase"
 
 [[package]]
 name = "rusticai-skills"
-version = "0.5.3"
+version = "0.5.4"
 description = "Agent Skills support for Rustic AI - load, parse, and execute skills from the Agent Skills ecosystem"
 optional = false
 python-versions = ">=3.13,<3.14"
@@ -9577,7 +9577,7 @@ url = "slack"
 
 [[package]]
 name = "rusticai-testing"
-version = "1.5.3"
+version = "1.5.4"
 description = "Test Utilities for Rustic AI Framework"
 optional = false
 python-versions = ">=3.13,<3.14"

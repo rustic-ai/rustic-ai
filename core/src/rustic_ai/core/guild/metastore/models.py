@@ -190,7 +190,7 @@ class GuildRoutes(SQLModel, table=True):
             }
 
         destination = None
-        if self.destination_topics or recipient_list or self.destination_priority:
+        if self.destination_topics or recipient_list or self.destination_priority is not None:
             destination_topics: Optional[Union[str, List[str]]] = (
                 self.destination_topics if self.destination_topics else None
             )

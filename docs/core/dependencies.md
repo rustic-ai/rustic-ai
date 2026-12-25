@@ -16,7 +16,7 @@ A Pydantic model that defines a dependency with:
 
 ### DependencyResolver
 An abstract base class that all resolvers must implement:
-- Defines an abstract `resolve(guild_id, agent_id)` method that creates/returns the actual dependency
+- Defines an abstract `resolve(org_id, guild_id, agent_id)` method that creates/returns the actual dependency
 - Provides built-in caching via `get_or_resolve()` (controlled by `memoize_resolution` flag)
 - Enables hierarchical dependency resolution through `inject()`
 
@@ -76,7 +76,7 @@ agent_spec = (
 1. **Lookup** – At agent boot, the DI system reads the `dependency_map` and locates the specified resolver class
 2. **Instantiate** – The resolver is instantiated with the provided properties from the DependencySpec
 3. **Resolve** – Resolver's `resolve()` method is called to create or retrieve the concrete resource
-4. **Cache** – Results are cached based on guild_id and agent_id for efficient reuse
+4. **Cache** – Results are cached by organization, guild and agent ID for efficient reuse
 5. **Shared Access** – Guild-level dependencies are shared by all agents requesting them
 
 ```python
@@ -86,7 +86,7 @@ class MyDatabaseResolver(DependencyResolver):
         self._url = url
         self._engine = None
 
-    def resolve(self, guild_id: str, agent_id: str = None):
+    def resolve(self, org_id: str, guild_id: str, agent_id: str):
         if not self._engine:
             self._engine = create_database_engine(self._url)
         return self._engine
@@ -94,7 +94,7 @@ class MyDatabaseResolver(DependencyResolver):
 
 ### Caching and Memoization
 By default, dependency resolvers cache their resolved dependencies:
-- The cache is a two-level dictionary keyed by `guild_id` and `agent_id`
+- The cache is a dictionary keyed by organization, guild and agent ID
 - Guild-level dependencies use the special `GUILD_GLOBAL` constant as the agent_id
 - The `memoize_resolution` class attribute can be set to `False` to disable caching
 
@@ -115,9 +115,8 @@ mock_deps = {
 
 # Wrap agent for testing with mock dependencies
 test_agent, results = wrap_agent_for_testing(
-    my_agent,
-    gemstone_generator,
-    dependencies=mock_deps
+    my_agent_spec,
+    dependency_map=mock_deps
 )
 ```
 

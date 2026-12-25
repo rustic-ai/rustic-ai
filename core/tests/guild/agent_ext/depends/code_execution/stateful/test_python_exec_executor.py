@@ -1,3 +1,5 @@
+import sys
+
 import pytest
 
 from rustic_ai.core.guild.agent_ext.depends.code_execution.stateful import (
@@ -151,3 +153,105 @@ def test_default_imports_available(executor_with_imports):
     assert "[1, 2, 3]" in result.stdout  # json.dumps result
     assert result.stderr == ""
     assert result.exception is None
+
+
+def run(executor, code: str) -> str:
+    """What the code prints, or why it failed."""
+    result = executor.run(CodeSnippet(language="python", code=code))
+    return result.stdout.strip() if result.exception is None else result.exception.message
+
+
+@pytest.fixture
+def package(tmp_path, monkeypatch):
+    """A package whose submodules nothing has imported yet."""
+    root = tmp_path / "exec_pkg"
+    (root / "sub").mkdir(parents=True)
+    (root / "__init__.py").write_text("")
+    (root / "sub" / "__init__.py").write_text("NAME = 'sub'\n")
+    (root / "sub" / "deep.py").write_text("NAME = 'deep'\n")
+    (root / "other.py").write_text("NAME = 'other'\n")
+    monkeypatch.syspath_prepend(tmp_path)
+    yield
+    for name in [name for name in sys.modules if name.partition(".")[0] == "exec_pkg"]:
+        del sys.modules[name]
+
+
+def test_a_default_import_can_be_a_submodule_or_a_name_in_a_module(package):
+    executor = PythonExecExecutor(
+        default_imports={"deep": "exec_pkg.sub.deep", "day": "datetime.date", "gone": "exec_pkg.missing"}
+    )
+
+    assert run(executor, "print(deep.NAME, day(2026, 1, 2))") == "deep 2026-01-02"
+    assert run(executor, "gone") == "name 'gone' is not defined"
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "from exec_pkg.sub import NAME\nprint(NAME)",
+        "from exec_pkg import sub\nprint(sub.NAME)",
+        "from exec_pkg.sub.deep import NAME\nprint('sub' if NAME == 'deep' else NAME)",
+    ],
+)
+def test_a_whitelisted_submodule_can_be_imported(package, code):
+    assert run(PythonExecExecutor(whitelisted_imports={"exec_pkg.sub"}), code) == "sub"
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "import exec_pkg",
+        "import exec_pkg.other",
+        "from exec_pkg import other",
+        "from exec_pkg import sub, other",
+        "from exec_pkg import *",
+        "import exec_pkg.subway",
+        "from exec_pkg import subway",
+        "from exec_pkg.subway import NAME",
+    ],
+)
+def test_a_whitelisted_submodule_allows_nothing_beside_it(package, code):
+    assert "is not allowed" in run(PythonExecExecutor(whitelisted_imports={"exec_pkg.sub"}), code)
+
+
+def test_importing_a_whitelisted_submodule_by_its_full_name_says_what_to_write(package):
+    # It would hand over the whole package.
+    message = run(PythonExecExecutor(whitelisted_imports={"exec_pkg.sub"}), "import exec_pkg.sub")
+
+    assert "from exec_pkg.sub import" in message
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "__import__('os', None, None, iter(()))",
+        "__import__('os', fromlist=(name for name in ()))",
+        "__package__ = 'xml'\nfrom .dom import minidom",
+        "class Name(str):\n    def partition(self, _):\n        return ('dom', '', '')\n__import__(Name('os'))",
+    ],
+)
+def test_calling_the_import_function_does_not_get_past_the_whitelist(code):
+    message = run(PythonExecExecutor(whitelisted_imports={"dom"}), code)
+
+    assert "not allowed" in message or message == "Import names must be strings"
+
+
+def test_importing_a_whitelisted_submodule_does_not_give_its_package(package):
+    executor = PythonExecExecutor(whitelisted_imports={"exec_pkg.sub"})
+
+    assert run(executor, "found = __import__('exec_pkg', fromlist=('sub',))\nprint(found.sub.NAME)") == "sub"
+    assert "has no attribute '__path__'" in run(executor, "found.__path__")
+
+
+def test_functions_see_imports_and_earlier_variables(executor_with_imports):
+    assert (
+        run(executor_with_imports, "import math\nbase = 2\ndef area(r):\n    return base * math.floor(m.pi * r)") == ""
+    )
+    assert run(executor_with_imports, "print(area(1))") == "6"
+    assert run(executor_with_imports, "base = 3\nprint(area(1), [base * n for n in (1, 2)])") == "9 [3, 6]"
+
+
+def test_functions_have_only_the_allowed_builtins(executor):
+    run(executor, "def read():\n    return open('x')")
+
+    assert run(executor, "read()") == "name 'open' is not defined"

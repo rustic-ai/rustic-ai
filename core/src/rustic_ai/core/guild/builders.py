@@ -38,6 +38,7 @@ from rustic_ai.core.guild.dsl import KeyConstants as GSKC
 from rustic_ai.core.guild.dsl import RuntimePredicate
 from rustic_ai.core.guild.execution import SyncExecutionEngine
 from rustic_ai.core.guild.metaprog.constants import MetaclassConstants
+from rustic_ai.core.guild.spec_check import SpecCheck, SpecCheckError
 from rustic_ai.core.messaging import (
     Client,
     MessagingConfig,
@@ -83,12 +84,15 @@ def _json_escape_template_values(value: Any) -> Any:
     return value
 
 
-def _render_json_template(template: str, configuration: dict) -> str:
+def render_json_template(template: str, configuration: dict) -> str:
     raw_variables = _MUSTACHE_VARIABLE.sub(r"{{{\1}}}", template)
     return chevron.render(
         raw_variables,
         _json_escape_template_values(configuration),
     )
+
+
+_render_json_template = render_json_template  # The old name, which the store apps' tests import.
 
 
 class OriginFilterKeys(StrEnum):
@@ -351,6 +355,8 @@ class GuildBuilder:
             KeyConstants.GATEWAY: None,
         }
 
+        # The dictionary this builder was made from, if any.
+        self._spec_as_written: Optional[dict] = None
         self.required_fields_set = {
             KeyConstants.NAME: guild_name is not None,
             KeyConstants.DESCRIPTION: guild_description is not None,
@@ -488,6 +494,9 @@ class GuildBuilder:
             guild_description=spec_dict.get(KeyConstants.DESCRIPTION),
         )
 
+        # Building drops the settings no model has, so validate_deployable() looks for them here.
+        builder._spec_as_written = spec_dict
+
         # Set the properties and agents from the parsed dictionary.
         builder.guild_spec_dict[KeyConstants.PROPERTIES] = spec_dict.get(KeyConstants.PROPERTIES, {})
         builder.guild_spec_dict[KeyConstants.DEPENDENCY_MAP] = spec_dict.get(KeyConstants.DEPENDENCY_MAP, {})
@@ -505,13 +514,13 @@ class GuildBuilder:
             updated_agents = []
             updated_routes = []
             for agent_spec in spec_dict.get(KeyConstants.AGENTS, []):
-                transformed_agent_json = _render_json_template(json.dumps(agent_spec), configuration)
+                transformed_agent_json = render_json_template(json.dumps(agent_spec), configuration)
                 agent_spec_with_config = AgentSpec.model_validate(json.loads(transformed_agent_json))
                 updated_agents.append(agent_spec_with_config)
             routing_slip_dict = spec_dict.get(KeyConstants.ROUTES, {})
             if routing_slip_dict:
                 for routing_rule in routing_slip_dict.get("steps"):
-                    transformed_rule_json = _render_json_template(json.dumps(routing_rule), configuration)
+                    transformed_rule_json = render_json_template(json.dumps(routing_rule), configuration)
                     routing_rule_with_spec = RoutingRule.model_validate(json.loads(transformed_rule_json))
                     updated_routes.append(routing_rule_with_spec)
 
@@ -611,6 +620,8 @@ class GuildBuilder:
             GuildBuilder: The current GuildBuilder instance.
         """
         self.guild_spec_dict[KeyConstants.ROUTES] = routes
+        if self._spec_as_written:
+            self._spec_as_written = {k: v for k, v in self._spec_as_written.items() if k != KeyConstants.ROUTES}
         return self
 
     def add_route(self, route: RoutingRule) -> "GuildBuilder":
@@ -683,8 +694,13 @@ class GuildBuilder:
 
     def validate_deployable(self) -> GuildSpec:
         """
-        Build the GuildSpec and strictly validate that every agent's class (and
-        the classes of nested typed props) is importable in the current environment.
+        Build the GuildSpec and strictly validate it: every agent's class (and the
+        classes of nested typed props) must be importable in the current environment,
+        and the spec must have none of the mistakes ``SpecCheck`` finds, such as a
+        broken expression or a route for an agent that isn't in the guild.
+
+        Settings nothing reads are found only when this builder was made from a file,
+        a string or a dictionary: a GuildSpec or AgentSpec has already dropped them.
 
         Agent-spec deserialization is tolerant by default: an agent whose package is
         not installed degrades to an opaque props container rather than raising, so
@@ -699,9 +715,16 @@ class GuildBuilder:
 
         Raises:
             pydantic.ValidationError: If any agent's class is not importable.
+            SpecCheckError: If the spec has mistakes. It lists them all.
         """
-        guild_spec = self.build_spec()
-        return GuildSpec.model_validate(guild_spec.model_dump(), context={"require_agent_class": True})
+        built = self.build_spec().model_dump()
+        guild_spec = GuildSpec.model_validate(built, context={"require_agent_class": True})
+
+        problems = SpecCheck(self._spec_as_written).unknown_settings() if self._spec_as_written else []
+        problems += SpecCheck(built).problems()
+        if problems:
+            raise SpecCheckError(problems)
+        return guild_spec
 
     @classmethod
     def from_spec(cls, guild_spec: GuildSpec) -> "GuildBuilder":
