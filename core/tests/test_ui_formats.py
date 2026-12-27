@@ -24,9 +24,9 @@ from rustic_ai.core.ui_protocol.types import (
 
 # What Studio shows in a chat: `supportedElements.ts` in rustic-ui. Forge gives Studio the class name alone.
 STUDIO_FORMATS = """
-    AudioFormat CalendarFormat CanvasFormat CodeFormat FilesWithTextFormat FormFormat ImageFormat LocationFormat
-    MarkdownFormat MermaidFormat PerspectiveFormat PlotlyGraphFormat PromptsFormat QuestionFormat TableFormat
-    TextCarouselFormat TextFormat VegaLiteFormat VideoFormat WeatherFormat
+    AudioFormat CalendarFormat CanvasFormat CodeFormat FilesWithTextFormat FormFormat ImageFormat LayoutFormat
+    LocationFormat MarkdownFormat MermaidFormat PerspectiveFormat PlotlyGraphFormat PromptsFormat QuestionFormat
+    TableFormat TextCarouselFormat TextFormat VegaLiteFormat VideoFormat WeatherFormat
 """.split()
 
 

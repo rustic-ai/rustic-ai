@@ -5,6 +5,7 @@ from rustic_ai.core.guild.agent_ext.depends.llm.models import ChatCompletionResp
 from rustic_ai.core.messaging import MessageConstants
 from rustic_ai.core.messaging.core import JsonDict
 from rustic_ai.core.ui_protocol.types import (
+    LAYOUT_WIRE_FORMAT,
     AudioFormat,
     CalendarEvent,
     CalendarFormat,
@@ -15,6 +16,10 @@ from rustic_ai.core.ui_protocol.types import (
     FormFormat,
     FormSchema,
     ImageFormat,
+    KeptPart,
+    LayoutFormat,
+    LayoutPart,
+    LayoutPartUpdate,
     LocationFormat,
     MermaidFormat,
     PlotlyGraphFormat,
@@ -413,3 +418,63 @@ class UiComponentAgent(Agent):
         )
 
         ctx.send_dict(payload=text_msg_2.model_dump(), format="updateTextFormat")
+
+        # LayoutFormat: several components in one message, then an update to one part,
+        # then a replacement that keeps both parts and adds a question.
+        layout_id = "test_layout"
+        readings = [{"minute": minute, "bar": bar} for minute, bar in enumerate([3.2, 3.4, 3.9, 4.1], start=1)]
+        layout_msg = LayoutFormat(
+            update_id=layout_id,
+            title="Layout format example",
+            description="A chart and a table side by side.",
+            arrangement="columns",
+            widths=[2, 1],
+            parts=[
+                LayoutPart.of(
+                    "pressure",
+                    VegaLiteFormat(
+                        title="Pressure, bar",
+                        spec={
+                            "width": "container",
+                            "mark": "line",
+                            "data": {"values": readings},
+                            "encoding": {
+                                "x": {"field": "minute", "type": "quantitative"},
+                                "y": {"field": "bar", "type": "quantitative"},
+                            },
+                        },
+                    ),
+                ),
+                LayoutPart.of(
+                    "alarms",
+                    TableFormat(title="Alarms", data=[{"time": "10:09:59", "alarm": "Pressure above 4 bar"}]),
+                ),
+            ],
+        )
+        ctx.send_dict(payload=layout_msg.to_wire(), format=LAYOUT_WIRE_FORMAT)
+
+        layout_update = LayoutPartUpdate.of(
+            layout_id,
+            "alarms",
+            TableFormat(data=[{"time": "10:10:30", "alarm": "Pressure above 4 bar"}]),
+            UpdateType.APPEND,
+        )
+        ctx.send_dict(payload=layout_update.to_wire(), format=LAYOUT_WIRE_FORMAT)
+
+        layout_replacement = LayoutFormat(
+            update_id=layout_id,
+            update_type=UpdateType.REPLACE,
+            title="Layout format example",
+            description="The same chart and table, kept, with a question added below.",
+            arrangement="stack",
+            parts=[
+                LayoutPart.layout(
+                    "signals", "columns", [KeptPart(id="pressure"), KeptPart(id="alarms")], widths=[2, 1]
+                ),
+                LayoutPart.of(
+                    "stop-1",
+                    QuestionFormat(title="Stop the pump?", options=["Stop the pump", "Keep it running"]),
+                ),
+            ],
+        )
+        ctx.send_dict(payload=layout_replacement.to_wire(), format=LAYOUT_WIRE_FORMAT)
