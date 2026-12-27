@@ -77,11 +77,12 @@ jobs:
           SKIP_EXPENSIVE_TESTS: true
           RUN_NATS_TESTS: "true"
         run: |
-          # Full-suite workers each import the ML dependency graph. Keep one
-          # test process on the hosted runner and retain per-test diagnostics.
+          # Run in parallel. The test script sizes the workers to the runner:
+          # two fewer than its cores, and at most one for each 4 GiB of memory,
+          # since every worker imports the ML dependency graph.
           free -m
           df -h .
-          tox -e test-seq
+          tox -e test
 
       - name: Save Cache
         if: matrix.os == 'ubuntu-24.04' && matrix.python-versions == '3.13.12'
