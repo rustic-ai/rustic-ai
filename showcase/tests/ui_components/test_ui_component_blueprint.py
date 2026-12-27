@@ -78,8 +78,8 @@ class TestUiComponentBlueprint:
         # QuestionFormat, FormFormat, CodeFormat, CalendarFormat, WeatherFormat,
         # LocationFormat, ImageFormat, MermaidFormat, PlotlyGraphFormat,
         # VegaLiteFormat, TableFormat, PerspectiveFormat, AudioFormat, VideoFormat, ChatCompletionResponse
-        # updateTextFormat(2)
-        assert len(messages) == 22, f"Expected 22 messages, got {len(messages)}"
+        # updateTextFormat(2), updateLayoutFormat(3)
+        assert len(messages) == 25, f"Expected 25 messages, got {len(messages)}"
 
         # Helper function to get messages by format
         def get_messages_by_format(format_class):
@@ -234,5 +234,15 @@ class TestUiComponentBlueprint:
         assert update_msg_payload_1["updateId"] == update_msg_payload_2["updateId"]
         assert update_msg_payload_1["updateType"] is None
         assert update_msg_payload_2["updateType"] == UpdateType.APPEND
+
+        # Verify the layout: the layout itself, an update to one part, and a replacement that keeps parts
+        layout, part_update, replacement = [m.payload for m in get_messages_by_format_name("updateLayoutFormat")]
+        assert {layout["updateId"], part_update["updateId"], replacement["updateId"]} == {"test_layout"}
+        assert layout["arrangement"] == "columns"
+        assert [part["format"] for part in layout["parts"]] == ["VegaLiteFormat", "TableFormat"]
+        assert (part_update["partId"], part_update["updateType"]) == ("alarms", "append")
+        assert replacement["updateType"] == "replace"
+        assert replacement["parts"][0]["data"]["parts"] == [{"id": "pressure"}, {"id": "alarms"}]
+        assert replacement["parts"][1]["format"] == "QuestionFormat"
 
         guild.shutdown()

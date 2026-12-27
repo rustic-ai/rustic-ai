@@ -195,7 +195,15 @@ class QuestionResponse(BaseModel):
         ```
     """
 
+    model_config = ConfigDict(
+        alias_generator=to_camel, serialize_by_alias=True, validate_by_name=True, validate_by_alias=True
+    )
+
     data: Union[str, int]
+    in_reply_to: Optional[str] = None
+    """What was answered: the message's ID, or the layout's `update_id` for a question inside a layout."""
+    part_id: Optional[str] = None
+    """The `id` of the answered part, for a question inside a layout."""
 
 
 class FormSchema(BaseModel):
@@ -237,7 +245,19 @@ class FormResponse(BaseModel):
         ```
     """
 
-    model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+        alias_generator=to_camel,
+        serialize_by_alias=True,
+        validate_by_name=True,
+        validate_by_alias=True,
+    )
+
+    in_reply_to: Optional[str] = None
+    """What was answered: the message's ID, or the layout's `update_id` for a form inside a layout."""
+    part_id: Optional[str] = None
+    """The `id` of the answered part, for a form inside a layout."""
 
 
 class CodeFormat(DataFormat):
@@ -840,3 +860,264 @@ class CanvasFormat(DataFormat):
 
     component: str
     model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
+
+
+# --- Layout ---------------------------------------------------------------------------------------------------------
+
+LAYOUT_MAX_PARTS = 12
+"""Parts in one layout."""
+LAYOUT_MAX_COLUMNS = 3
+LAYOUT_MAX_DEPTH = 2
+"""How many levels down a layout can be nested."""
+LAYOUT_MAX_TOTAL_PARTS = 40
+"""Parts in the whole message, nested layouts included."""
+
+LAYOUT_FORMAT = "LayoutFormat"
+LAYOUT_WIRE_FORMAT = "updateLayoutFormat"
+"""The format to send a `LayoutFormat` or a `LayoutPartUpdate` under."""
+
+# Formats a part may use, with the model that checks the part's data.
+LAYOUT_PART_FORMATS: Dict[str, type[BaseModel]] = {
+    "TextFormat": TextFormat,
+    "MarkdownFormat": MarkdownFormat,
+    "TableFormat": TableFormat,
+    "VegaLiteFormat": VegaLiteFormat,
+    "MermaidFormat": MermaidFormat,
+    "CodeFormat": CodeFormat,
+    "FormFormat": FormFormat,
+    "QuestionFormat": QuestionFormat,
+}
+# Formats whose component adds appended data to what it shows.
+LAYOUT_APPENDABLE_FORMATS = frozenset({"TextFormat", "MarkdownFormat", "TableFormat", "VegaLiteFormat"})
+# Formats that take an answer. Their `id` is their identity, so they are not updated.
+LAYOUT_ANSWERABLE_FORMATS = frozenset({"FormFormat", "QuestionFormat"})
+
+_layout_config = ConfigDict(
+    alias_generator=to_camel, serialize_by_alias=True, validate_by_name=True, validate_by_alias=True
+)
+
+
+def _layout_dump(model: BaseModel) -> Dict[str, Any]:
+    return model.model_dump(mode="json", by_alias=True, exclude_none=True, exclude_unset=True)
+
+
+def _content_dump(content: DataFormat) -> Dict[str, Any]:
+    """A part's content as it would go out on its own: defaults stay, as a form's `type: object` must."""
+    return content.model_dump(mode="json", by_alias=True, exclude_none=True)
+
+
+def _check_layout_chart(data: Dict[str, Any]) -> None:
+    spec = data.get("spec")
+    spec_data = spec.get("data") if isinstance(spec, dict) else None
+    if isinstance(spec_data, dict) and "url" in spec_data:
+        raise ValueError("a chart part carries its data in spec.data.values; spec.data.url is not loaded in a layout")
+
+
+class LayoutPart(BaseModel):
+    """One component in a layout.
+
+    Example:
+        ```python
+        part = LayoutPart.of("alarms", TableFormat(title="Alarms", data=[{"time": "10:09", "alarm": "Pressure"}]))
+        ```
+    """
+
+    model_config = _layout_config
+
+    id: str = Field(min_length=1)
+    """Unique across the whole message, nested layouts included."""
+    format: str
+    """The name of a message format, such as `TableFormat`."""
+    data: Dict[str, JsonValue]
+    """What that format takes, without `updateId` or `updateType`."""
+    label: Optional[str] = None
+    """The tab's name or the section's heading. Required in `tabs` and `sections`."""
+    open: Optional[bool] = None
+    """Sections only: whether the section starts open."""
+
+    @classmethod
+    def of(cls, id: str, content: DataFormat, label: Optional[str] = None, open: Optional[bool] = None) -> "LayoutPart":
+        """Builds a part from a format object."""
+        return cls(id=id, format=type(content).__name__, data=_content_dump(content), label=label, open=open)
+
+    @classmethod
+    def layout(
+        cls,
+        id: str,
+        arrangement: Literal["stack", "columns", "tabs", "sections"],
+        parts: "list[Union[LayoutPart, KeptPart]]",
+        label: Optional[str] = None,
+        open: Optional[bool] = None,
+        widths: Optional[list[int]] = None,
+        title: Optional[str] = None,
+    ) -> "LayoutPart":
+        """Builds a nested layout as a part."""
+        body = LayoutBody(arrangement=arrangement, parts=parts, widths=widths, title=title)
+        return cls(id=id, format=LAYOUT_FORMAT, data=_layout_dump(body), label=label, open=open)
+
+    @model_validator(mode="after")
+    def _check_part(self) -> "LayoutPart":
+        for key in ("updateId", "updateType", "update_id", "update_type"):
+            if key in self.data:
+                raise ValueError(f"a part's data has no {key}; the layout carries it")
+        if self.format == LAYOUT_FORMAT:
+            LayoutBody.model_validate(self.data)
+        elif self.format in LAYOUT_PART_FORMATS:
+            LAYOUT_PART_FORMATS[self.format].model_validate(self.data)
+            if self.format == "VegaLiteFormat":
+                _check_layout_chart(self.data)
+        else:
+            raise ValueError(f"{self.format} can't be a part of a layout")
+        return self
+
+
+class KeptPart(BaseModel):
+    """In a replacement layout: keep the part with this id as it is now, with its data, updates and answer.
+
+    Example:
+        ```python
+        kept = KeptPart(id="pressure")
+        ```
+    """
+
+    model_config = ConfigDict(extra="forbid", **_layout_config)
+
+    id: str = Field(min_length=1)
+    label: Optional[str] = None
+    open: Optional[bool] = None
+
+
+class LayoutBody(BaseModel):
+    """The arrangement and parts of a layout. A nested layout is this, with no ID of its own."""
+
+    model_config = _layout_config
+
+    title: Optional[str] = None
+    description: Optional[str] = None
+    arrangement: Literal["stack", "columns", "tabs", "sections"]
+    widths: Optional[list[int]] = None
+    """Columns only: one whole number from 1 to 3 per part. Left out, the columns are equal."""
+    parts: list[Union[LayoutPart, KeptPart]] = Field(min_length=1, max_length=LAYOUT_MAX_PARTS)
+
+    @model_validator(mode="after")
+    def _check_body(self) -> "LayoutBody":
+        count = len(self.parts)
+        if self.arrangement == "columns" and not 2 <= count <= LAYOUT_MAX_COLUMNS:
+            raise ValueError(f"columns takes 2 to {LAYOUT_MAX_COLUMNS} parts, got {count}")
+        if self.widths is not None:
+            if self.arrangement != "columns":
+                raise ValueError("widths is for columns only")
+            if len(self.widths) != count or any(not 1 <= width <= 3 for width in self.widths):
+                raise ValueError("widths needs one whole number from 1 to 3 per part")
+        if self.arrangement in ("tabs", "sections"):
+            for part in self.parts:
+                if isinstance(part, LayoutPart) and not part.label:
+                    raise ValueError(f"part {part.id} needs a label in {self.arrangement}")
+        return self
+
+
+def _walk_layout(body: LayoutBody, depth: int = 0):
+    for part in body.parts:
+        yield part, depth
+        if isinstance(part, LayoutPart) and part.format == LAYOUT_FORMAT:
+            yield from _walk_layout(LayoutBody.model_validate(part.data), depth + 1)
+
+
+class LayoutFormat(LayoutBody, DataFormat):
+    """Format that arranges existing components in one message, as a stack, columns, tabs or sections.
+
+    Rustic Studio groups a layout with its updates and answers by `update_id`, which the app chooses. Send it
+    under the format `updateLayoutFormat`, from the first message:
+    `ctx.send_dict(payload=layout.to_wire(), format=LAYOUT_WIRE_FORMAT)`.
+
+    Sending a complete layout again with the same `update_id` and `update_type=UpdateType.REPLACE` replaces
+    the one shown. In a replacement, a `KeptPart` keeps a part as it is.
+
+    Example:
+        ```python
+        layout = LayoutFormat(
+            update_id="pump-7-signals-s1",
+            title="Pump 7",
+            arrangement="columns",
+            widths=[2, 1],
+            parts=[
+                LayoutPart.of("pressure", VegaLiteFormat(
+                    title="Pressure, bar",
+                    spec={"mark": "line", "data": {"values": []}}
+                )),
+                LayoutPart.of("alarms", TableFormat(title="Alarms", data=[])),
+            ],
+        )
+        ```
+    """
+
+    # The layout's ID. Required, and chosen by the app.
+    update_id: str = Field(min_length=1)  # type: ignore[assignment]
+
+    @model_validator(mode="after")
+    def _check_layout(self) -> "LayoutFormat":
+        if self.update_type == UpdateType.APPEND:
+            raise ValueError("a complete layout replaces the one shown; to add to one part, send a LayoutPartUpdate")
+        seen: set[str] = set()
+        for part, depth in _walk_layout(self):
+            if part.id in seen:
+                raise ValueError(f"part id {part.id} is used twice")
+            seen.add(part.id)
+            if depth > LAYOUT_MAX_DEPTH:
+                raise ValueError(f"a layout can be nested {LAYOUT_MAX_DEPTH} levels down, no deeper")
+            if len(seen) > LAYOUT_MAX_TOTAL_PARTS:
+                raise ValueError(f"a message holds at most {LAYOUT_MAX_TOTAL_PARTS} parts in all")
+            if isinstance(part, KeptPart) and self.update_type is None:
+                raise ValueError(f"part {part.id} has no format: only a replacement layout can keep a part")
+        return self
+
+    def to_wire(self) -> Dict[str, Any]:
+        """The dictionary to send, with the names Studio reads and unset fields left out."""
+        return _layout_dump(self)
+
+
+class LayoutPartUpdate(BaseModel):
+    """New data for one part of a layout. Send it under the format `updateLayoutFormat`.
+
+    Example:
+        ```python
+        update = LayoutPartUpdate.of(
+            "pump-7-signals-s1",
+            "alarms",
+            TableFormat(data=[{"time": "10:09", "alarm": "Pressure above 4 bar"}]),
+            UpdateType.APPEND,
+        )
+        ```
+    """
+
+    model_config = _layout_config
+
+    update_id: str = Field(min_length=1)
+    """The layout's `update_id`."""
+    part_id: str = Field(min_length=1)
+    update_type: UpdateType
+    data: Dict[str, JsonValue]
+
+    @classmethod
+    def of(cls, update_id: str, part_id: str, content: DataFormat, update_type: UpdateType) -> "LayoutPartUpdate":
+        """Builds an update from a format object, and refuses one Studio would not apply."""
+        name = type(content).__name__
+        if name not in LAYOUT_PART_FORMATS:
+            raise ValueError(f"{name} can't be a part of a layout")
+        if name in LAYOUT_ANSWERABLE_FORMATS:
+            raise ValueError(
+                f"{name} takes an answer, so it isn't updated: replace the layout with a part that has a new id"
+            )
+        if update_type == UpdateType.APPEND and name not in LAYOUT_APPENDABLE_FORMATS:
+            raise ValueError(f"{name} can be replaced but not appended to")
+        data = _content_dump(content)
+        if name == "VegaLiteFormat":
+            _check_layout_chart(data)
+            if update_type == UpdateType.REPLACE and set(data.get("spec", {})) <= {"data"}:
+                # Studio makes the replacement the chart's whole definition once an append follows it.
+                raise ValueError("a chart replace carries the whole spec, not only its data")
+        return cls(update_id=update_id, part_id=part_id, update_type=update_type, data=data)
+
+    def to_wire(self) -> Dict[str, Any]:
+        """The dictionary to send, with the names Studio reads."""
+        return _layout_dump(self)

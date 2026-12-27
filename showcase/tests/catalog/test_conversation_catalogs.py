@@ -217,7 +217,7 @@ def test_debate_runs_without_fact_checks_when_no_key_is_set(conversation, monkey
 def test_ui_catalog_routes_all_component_messages_through_user_entry(conversation):
     _, probe, calls = conversation("ui_component_blueprint.json")
     send(probe, "Show components", raw=True)
-    wait_until(lambda: len([m for m in outputs(probe) if m.sender.id != "entry"]) == 22)
+    wait_until(lambda: len([m for m in outputs(probe) if m.sender.id != "entry"]) == 25)
     assert not calls
     assert all(m.process_status == "completed" for m in outputs(probe) if m.sender.id != "entry")
     assert len({m.format for m in outputs(probe)}) >= 18
